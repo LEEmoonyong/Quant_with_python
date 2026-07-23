@@ -90,7 +90,7 @@
 - [ ] `src/qus/adapters/kis/ws.py`: 웹소켓 + 지수백오프 재연결 + 구독 자동 복구 + 하트비트
 - [ ] `src/qus/adapters/kis/codec.py`: 응답 → 도메인 모델 변환
 - [ ] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리** + reconciliation 루프
-- [ ] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세
+- [x] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세 (v2 IEX/SIP, 재연결+구독복구, Decimal 가격)
 - [ ] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세 + `is_delayed` 판정
 - [ ] `src/qus/cli.py paper` 명령
 - [ ] **모의투자 계좌로 최소 4주 무중단 운영**

@@ -1226,6 +1226,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "pyyaml" },
     { name = "structlog" },
+    { name = "websockets" },
     { name = "yfinance" },
 ]
 
@@ -1254,6 +1255,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "structlog", specifier = ">=24.1" },
     { name = "ta-lib", marker = "extra == 'talib'", specifier = ">=0.4.28" },
+    { name = "websockets", specifier = ">=13" },
     { name = "yfinance", specifier = ">=1.5.1" },
 ]
 provides-extras = ["talib"]

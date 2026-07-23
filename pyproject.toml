@@ -19,6 +19,8 @@ dependencies = [
     "pyarrow>=25.0.0",
     "httpx>=0.28.1",
     "yfinance>=1.5.1",
+    # 실시간 시세·주문 웹소켓. 어댑터(alpaca_feed/kis) 전용, core 에서는 금지 (D-001).
+    "websockets>=13",
 ]
 
 [project.optional-dependencies]
