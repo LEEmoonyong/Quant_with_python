@@ -1,0 +1,260 @@
+# DECISIONS.md — 확정된 설계 결정 (ADR)
+
+> 이 문서는 `SPEC.md` / `ARCHITECTURE.md` / `CLAUDE.md` 를 **덮어쓴다.**
+> 충돌하는 기존 서술이 있으면 여기가 우선이며, 해당 문서를 이 내용에 맞게 수정한다.
+
+---
+
+## D-001. `core/` 순수성 규칙의 정확한 범위
+
+**규칙 #1을 아래로 대체한다.**
+
+`src/qus/core/` 는 다음만 import 할 수 있다:
+- 파이썬 표준 라이브러리
+- `numpy`
+- 프로젝트 내부 `src/qus/core/` 하위 모듈
+
+`pandas` 조차 `core/` 에서 제외한다. 도메인 객체는 `Bar` 리스트이지 DataFrame이 아니다.
+pandas가 필요하다고 느껴지면 그건 어댑터/리서치 계층의 일이다.
+
+**결과: `pandas_market_calendars` 는 `core/` 에 들어갈 수 없다. → D-002 로 해결.**
+
+---
+
+## D-002. MarketCalendar 는 포트로 분리 (Claude Code 제안 (a) 채택)
+
+`core/clock.py` 는 **캘린더 데이터를 갖지 않는다.** 순수 시간 계산만 한다.
+
+```python
+# src/qus/core/ports.py 에 추가
+
+class MarketCalendar(Protocol):
+    """미국 주식 거래 캘린더. 휴장일·조기폐장·서머타임을 아는 유일한 존재."""
+
+    def is_trading_day(self, day: date) -> bool: ...
+
+    def session_bounds(self, day: date) -> tuple[datetime, datetime] | None:
+        """해당 거래일의 (정규장 개장, 폐장) UTC. 휴장일이면 None.
+        조기폐장일(추수감사절 다음날 등)은 단축된 폐장 시각을 반환한다."""
+
+    def next_session_open(self, after: datetime) -> datetime: ...
+    def previous_close(self, before: datetime) -> datetime: ...
+
+    def sessions_between(self, start: date, end: date) -> list[date]: ...
+```
+
+- 구현: `src/qus/adapters/calendar/pmc_calendar.py` — `pandas_market_calendars` 의 `XNYS` 사용
+- 테스트용 구현: `tests/fakes/fixed_calendar.py` — 고정 세션을 반환하는 가짜. **core 단위 테스트는 이것만 쓴다.**
+
+`core/clock.py` 에 남는 것:
+```python
+def floor_to_timeframe(ts: datetime, tf: Timeframe) -> datetime: ...
+def next_bar_open(ts: datetime, tf: Timeframe) -> datetime: ...
+def ensure_utc(ts: datetime) -> datetime:   # naive 면 예외
+```
+
+**Phase 0 DoD 수정**: "`core/` 에 numpy 외 외부 import 0개" + "`MarketCalendar` 포트가 정의되어 있고 가짜 구현으로 `core` 테스트가 통과한다".
+`pmc_calendar.py` 구현 자체는 **Phase 1** 로 미룬다.
+
+---
+
+## D-003. Protocol vs ABC — 판단 기준 확정
+
+Claude Code의 해석이 맞다. 규칙을 아래로 명확화한다.
+
+| 종류 | 방식 | 이유 |
+|---|---|---|
+| **포트** (어댑터가 구현, `core`가 소비) | `typing.Protocol` | 어댑터가 core를 import하지 않아도 됨 |
+| **도메인 베이스 클래스** (공통 로직 보유) | `ABC` + `@abstractmethod` | 상속으로 코드 재사용이 목적 |
+
+`Strategy` 는 후자다. `on_start` / `on_fill` 기본 구현, 파라미터 검증, `warmup_bars` 계산 같은 공유 로직을 담으므로 **ABC 가 맞다.**
+
+`CLAUDE.md §6` 의 "ABC 상속 금지" → **"포트는 Protocol로 정의한다. ABC는 공통 로직을 가진 도메인 베이스 클래스에만 쓴다."** 로 교체.
+
+---
+
+## D-004. 패키지 경로 확정
+
+**정답은 `src/qus/` 이다.** Claude Code의 읽기가 맞다.
+
+- `CLAUDE.md` 의 `src/core/` → `src/qus/core/` 로 전부 수정
+- `ROADMAP.md` 의 `adapters/...` → `src/qus/adapters/...`
+- 문서에서 경로를 축약하지 않는다. 앞으로 항상 전체 경로로 쓴다.
+
+---
+
+## D-005. 설정 위치와 우선순위
+
+**우선순위: `.env` > `config/settings.yaml` > 코드 기본값.** (Claude Code 제안 채택)
+
+다만 **우선순위 규칙만으로는 부족하다. 중복 자체를 없앤다.**
+
+| 항목 | 사는 곳 | 이유 |
+|---|---|---|
+| 비밀키, 계좌번호, HTS ID | `.env` **만** | 커밋 금지 대상 |
+| 환경 스위치 (`KIS_ENV`, `MARKET_DATA_PROVIDER`) | `.env` **만** | 머신마다 다름 |
+| 안전 게이트 (`LIVE_TRADING_ENABLED`, `KILL_SWITCH_FILE`) | `.env` **만** | 실수로 커밋되면 안 되는 스위치 |
+| 리스크 수치, 비용, 실행 파라미터 | `config/settings.yaml` **만** | 버전 관리 대상. 언제 왜 바꿨는지 git log에 남아야 함 |
+| 전략 파라미터 | `config/strategies/*.yaml` **만** | |
+
+→ **`.env.example` 에서 `RISK_*` 키를 전부 삭제한다.** 리스크 값이 두 군데 있으면 어느 쪽이 적용됐는지 사고 후에 알게 된다.
+
+**설정 코드 위치**: `src/qus/config.py` (core 바깥). Claude Code 제안대로.
+`config.py` 는 pydantic-settings로 `.env` + YAML을 병합해 **평범한 frozen dataclass** 로 변환하고, `core/` 에는 그 dataclass만 넘긴다. core는 pydantic을 모른다.
+
+```python
+# src/qus/config.py
+class Settings(BaseSettings): ...        # pydantic, 여기서만
+def load_risk_limits() -> RiskLimits:    # core/risk.py 의 frozen dataclass 반환
+```
+
+시작 시 **유효 설정 전체를 한 번 로그에 출력**한다(비밀은 마스킹). "어떤 값으로 돌고 있는지 모르는 상태"를 만들지 않는다.
+
+---
+
+## D-006. 리스크 규칙 #8 추가 (삭제하지 않는다)
+
+`RISK_MAX_ORDER_NOTIONAL_USD` 는 **가장 중요한 안전장치 중 하나다.** SPEC §5에 8번으로 정식 편입한다.
+
+```
+8. 1회 주문 최대 금액 : 기본 USD 1,000. 초과 주문은 사이징 단계에서 무조건 거부(축소 아님).
+```
+
+"축소가 아니라 거부"인 이유: 사이징 버그로 10,000주가 계산됐을 때 1,000달러어치로 깎아서 내보내면 **버그가 조용히 통과한다.** 거부하고 시끄럽게 실패해야 한다.
+
+위치는 `config/settings.yaml` 의 `risk.max_order_notional_usd`. (D-005에 따라 `.env`에서 제거)
+
+추가로 SPEC §5 목록 전체에 붙일 원칙:
+> 리스크 검사는 **전부 통과해야 주문이 나간다(AND 조건).** 하나라도 거부하면 주문 없음.
+> 거부 사유는 반드시 구조화 로그에 기록한다. 조용히 무시하지 않는다.
+
+---
+
+## D-007. Decimal ↔ float 경계 (Claude Code 제안 채택 + 강화)
+
+**원칙: `Decimal` 은 "돈이 되는 숫자", `float` 는 "판단에 쓰는 숫자".**
+
+| 대상 | 타입 |
+|---|---|
+| 가격, 수량, 수수료, 현금, 손익, 주문 지정가 | `Decimal` |
+| 지표값, 비중, 상관계수, 통계, 신호 강도 | `float` |
+
+**변환은 정확히 두 곳에서만 일어난다:**
+
+1. `adapters/indicators/*.py` 진입부 — `Decimal → float`
+   (`IndicatorSet` 구현체가 `Sequence[Decimal]` 을 받아 내부에서 변환. 포트 시그니처를 `Sequence[Decimal]` 로 수정한다. core가 float 변환을 하지 않게.)
+2. `core/sizing.py` — `float(비중) × Decimal(자산) → Decimal(수량)`, `quantize()` 로 즉시 정밀도 고정
+
+**금지**: 지표 출력값(`float`)을 주문 지정가로 그대로 쓰는 것.
+지정가는 반드시 `Bar.close` 나 호가의 `Decimal` 에서 나온다. 예: "SMA 값에 주문" 같은 로직이 필요하면 `Decimal(str(sma_value)).quantize(TICK)` 를 명시적으로 거친다.
+
+`core/` 에 `float(` 캐스팅이 등장하면 리뷰 대상. 단위 테스트로 `sizing` 결과가 항상 `Decimal` 임을 검증한다.
+
+---
+
+## D-008. 라이브 일봉/주봉 — **틱으로 만들지 않는다** ★가장 중요★
+
+Claude Code가 지적한 것이 맞고, 이건 원래 설계의 결함이다. 틱으로 집계한 D1은 백테스트의 수정종가 기반 D1과 다르다. 그 상태로 Phase 5에 들어가면 백테스트와 실전이 다른 데이터를 보게 된다.
+
+**봉 소스를 타임프레임에 따라 이원화한다.**
+
+```mermaid
+graph LR
+    subgraph INTRADAY["M1 / M3 / M5 / M15 / H1"]
+        T[Tick Stream] --> AGG[BarAggregator] --> B1[Bar is_final=True]
+    end
+    subgraph DAILY["D1 / W1"]
+        C[MarketCalendar 폐장 감지] --> W[대기 N분] --> V[Vendor REST 일봉] --> R[BarRepository upsert] --> B2[Bar is_final=True]
+    end
+    B1 --> S[Strategy.on_bar]
+    B2 --> S
+```
+
+**규칙:**
+
+| 타임프레임 | 봉 생성 방식 | 발행 시점 |
+|---|---|---|
+| M1 ~ H1 | `TickAggregatedBarSource` (BarAggregator) | 봉 경계 도달 시 |
+| D1 | `ScheduledBarSource` — 폐장 후 벤더 일봉 조회 | 정규장 마감 + 지연시간(기본 30분) |
+| W1 | D1 리샘플 (주 마지막 거래일 마감 후) | 주간 마지막 거래일 D1 확정 후 |
+
+- `core/ports.py` 에 `BarSource(Protocol)` 를 추가하고 두 구현이 이를 만족시킨다. `LiveEngine` 은 `BarSource` 만 알며 어느 쪽인지 모른다.
+- D1 조회 지연시간을 두는 이유: 폐장 직후 벤더 일봉은 **미확정이거나 수정 전 값**일 수 있다. `config/settings.yaml` 의 `data.daily_bar_delay_min: 30`.
+- **D1 전략의 실행 타이밍**: 폐장 후 신호 발생 → 주문은 **다음 거래일 시가 부근**에 제출. SimBroker의 "봉 t 신호 → 봉 t+1 시가 체결" 모델과 정확히 일치한다.
+- D1 봉은 **수정주가 기준**. 분할·배당 발생일에는 과거 봉 전체가 재조정되므로, `BarRepository` 에 `resync_adjusted(symbol)` 를 두고 주 1회 실행한다.
+- 정합성 테스트: 라이브에서 저장한 D1 봉과 다음날 벤더에서 재조회한 D1 봉이 일치하는지 자동 검증. 불일치 시 경보.
+
+**Phase 3 DoD 에 추가**: `ScheduledBarSource` 구현 및 D1 경로 테스트.
+**Phase 5 는 D1 전략으로 시작**하므로 이 경로가 M1 경로보다 먼저 안정화되어야 한다.
+
+---
+
+## D-009. 과거 데이터 벤더 — 일봉과 분봉을 분리
+
+Alpaca 무료 티어로 10년치 일봉은 무리다. 목적별로 나눈다.
+
+| 용도 | 소스 | 비고 |
+|---|---|---|
+| **깊은 과거 일봉 (10년+)** | **Stooq** (키 불필요, 수정주가 제공) | 1차. `pandas_datareader` 또는 CSV 직접 |
+| 일봉 폴백 | `yfinance` | Stooq 결측 시. 비공식 API라 폴백으로만 |
+| 최근 일봉 / 라이브 D1 | Alpaca REST | 매일 증분 |
+| 분봉 (최근 몇 년) | Alpaca REST | 무료 범위 내 |
+| 분봉 (장기·고품질) | Polygon / Databento | **유료. 분봉 전략을 실전 투입할 때만.** 지금은 보류 |
+
+**Phase 1 DoD 수정:**
+> ~~AAPL 일봉 10년치~~ → **AAPL 일봉 10년치가 로컬에 저장되고, 저장된 각 봉에 `source` 컬럼이 있으며, 두 벤더가 겹치는 구간에서 종가가 0.5% 이내로 일치한다.**
+
+**Parquet 스키마에 컬럼 추가:**
+```
+ts, open, high, low, close, volume, adj_close, source, ingested_at
+```
+`source` 없이는 나중에 "이 구간 데이터가 왜 이상하지"를 추적할 수 없다.
+
+**Phase 1 에 태스크 추가:**
+- [ ] `adapters/data/stooq_rest.py` — 깊은 일봉 백필
+- [ ] 벤더 교차검증 스크립트: 겹치는 구간 종가 비교, 괴리 리포트
+
+---
+
+## D-010. TA-Lib — 기본을 순수 파이썬으로. 사전 승인.
+
+Claude Code 말이 맞다. TA-Lib은 C 컴파일이 필요해 환경에 따라 설치가 막힌다. **설치 실패가 Phase 2를 통째로 세우는 위험을 미리 제거한다.**
+
+`IndicatorSet` 구현체를 두 개 둔다:
+
+| 구현 | 의존성 | 역할 |
+|---|---|---|
+| `NumpyIndicators` | numpy만 | **기본값.** 항상 동작 |
+| `TalibIndicators` | TA-Lib (선택 설치) | 속도가 필요할 때 |
+
+- `pyproject.toml` 에서 TA-Lib은 optional extra: `uv sync --extra talib`
+- 선택 규칙: `config/settings.yaml` 의 `indicators.impl: numpy | talib`, 기본 `numpy`
+- **교차검증 테스트**: TA-Lib이 설치된 환경에서는 두 구현의 출력이 동일 입력에 대해 `1e-9` 이내로 일치하는지 자동 검증. 설치 안 되어 있으면 `skip`.
+- 구현 시 주의: TA-Lib의 EMA/RSI는 **와일더 스무딩** 을 쓴다. `NumpyIndicators` 도 같은 공식을 써야 한다. 단순 지수평활로 구현하면 값이 미묘하게 달라져 백테스트 결과가 갈린다. 이 부분에 반드시 주석과 테스트를 남긴다.
+
+`CLAUDE.md §5` 의 "지표: TA-Lib" → **"지표: `NumpyIndicators` 기본, TA-Lib은 optional extra"** 로 교체.
+
+---
+
+## 문서 수정 지시 요약
+
+Claude Code는 아래를 실제로 수행한다:
+
+1. `CLAUDE.md` 규칙 #1 → D-001 문구로 교체 (pandas도 제외)
+2. `CLAUDE.md` 의 모든 `src/core/`, `adapters/` → `src/qus/...` 전체 경로로 수정
+3. `CLAUDE.md §6` ABC 문구 → D-003 문구로 교체
+4. `CLAUDE.md §5` 지표 항목 → D-010 문구로 교체
+5. `SPEC.md §5` 에 리스크 규칙 8번 추가 + AND 조건 원칙 추가
+6. `SPEC.md §4.3` 시세/데이터 소스 표를 D-009 표로 교체
+7. `SPEC.md §4.4` Parquet 스키마에 `adj_close, source, ingested_at` 추가
+8. `ARCHITECTURE.md §4` 에 `MarketCalendar`, `BarSource` 포트 추가
+9. `ARCHITECTURE.md §4` 의 `IndicatorSet` 시그니처를 `Sequence[Decimal]` 로 수정
+10. `ARCHITECTURE.md` 에 §12 "Decimal/float 경계" 절 신설 (D-007)
+11. `ARCHITECTURE.md` 에 §13 "봉 소스 이원화" 절 신설 (D-008 다이어그램 포함)
+12. `.env.example` 에서 `RISK_*` 키 삭제, `config/settings.yaml` 로 이동
+13. `config/settings.yaml` 에 `risk.max_order_notional_usd`, `data.daily_bar_delay_min`, `indicators.impl` 추가
+14. `ROADMAP.md` Phase 0 DoD → D-002 문구로 수정, `pmc_calendar.py` 를 Phase 1로 이동
+15. `ROADMAP.md` Phase 1 DoD → D-009 문구로 수정, Stooq 태스크 2개 추가
+16. `ROADMAP.md` Phase 3 에 `ScheduledBarSource` 태스크 추가
+
+수정 후 문서 간 모순이 남아있지 않은지 스스로 재검토하고, 남은 질문이 있으면 다시 보고한다.

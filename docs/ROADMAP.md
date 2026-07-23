@@ -1,0 +1,131 @@
+# ROADMAP.md — 실행 계획
+
+> `docs/DECISIONS.md` 가 이 문서보다 우선한다. 충돌하면 그쪽이 정답이다.
+> **규칙: Phase를 건너뛰지 않는다.** 각 Phase의 "완료 조건(DoD)"을 전부 만족해야 다음으로 간다.
+> 태스크를 끝낼 때마다 이 파일의 체크박스를 갱신하고, `CLAUDE.md`의 "현재 상태"를 수정한다.
+> 각 Phase 시작 시 Claude Code 세션을 새로 시작(`/clear`)하고 이 문서의 해당 Phase만 읽는 것을 권장.
+
+---
+
+## Phase 0 — 뼈대 (예상 1~2일)
+
+- [ ] `uv init`, `pyproject.toml` (Python 3.11, ruff, mypy, pytest, structlog, pydantic-settings, numpy / talib는 optional extra)
+- [ ] `docs/ARCHITECTURE.md` §2 디렉터리 구조 그대로 빈 패키지 생성
+- [ ] `src/qus/core/errors.py`
+- [ ] `src/qus/core/models.py`: Timeframe, Bar, Tick, Signal, Order, Fill, Position + Enum 전부
+- [ ] `src/qus/core/ports.py` (Protocol 시그니처만, 구현 없음. `MarketCalendar`·`BarSource` 포함)
+- [ ] `src/qus/core/clock.py`: **순수 시간 계산만** — `floor_to_timeframe`, `next_bar_open`, `ensure_utc`. 캘린더 데이터 없음 (D-002)
+- [ ] `tests/fakes/fixed_calendar.py`: 고정 세션을 반환하는 가짜 `MarketCalendar`. core 테스트는 이것만 쓴다
+- [ ] `src/qus/config.py`: 설정 로더 + `.env` + `config/settings.yaml` 병합 → frozen dataclass (D-005)
+- [ ] CI 대용 검사 스크립트 = ruff + mypy + pytest + **core 순수성 검사**
+      `scripts/check.ps1` (Windows) + `scripts/check.sh` (bash) 두 개를 둔다. `make` 는 쓰지 않는다 —
+      Windows에 기본 설치되어 있지 않아 개발 머신에서 바로 실행되지 않는다.
+- [ ] `models.py` 단위 테스트 (Timeframe 경계, Decimal 정밀도, tz-aware 강제)
+
+**DoD**:
+- `uv run pytest` 통과
+- **`src/qus/core/` 에 numpy 외 외부 import 0개** (pandas도 금지, D-001). 이걸 눈이 아니라 **테스트로** 검사한다
+- `MarketCalendar` 포트가 정의되어 있고, 가짜 구현으로 `core` 테스트가 통과한다 (D-002)
+- `Timeframe.M5`로 임의 시각의 봉 시작 시각을 정확히 계산
+
+> `pmc_calendar.py` 실제 구현은 **Phase 1** 로 미룬다.
+
+---
+
+## Phase 1 — 데이터 파이프라인 (예상 3~5일)
+
+- [ ] `src/qus/adapters/calendar/pmc_calendar.py`: `MarketCalendar` 구현 (`pandas_market_calendars` XNYS). Phase 0에서 이월 (D-002)
+- [ ] `src/qus/adapters/store/duckdb_repo.py`: `BarRepository` 구현 (Parquet 파티션 쓰기/읽기, `source`·`ingested_at` 포함)
+- [ ] `src/qus/adapters/data/stooq_rest.py`: **깊은 과거 일봉 백필** (키 불필요, 수정주가) (D-009)
+- [ ] `src/qus/adapters/data/vendor_rest.py`: Alpaca REST로 최근 일봉/분봉 백필 (페이지네이션, 재시도, 레이트리밋)
+- [ ] **벤더 교차검증 스크립트**: 겹치는 구간의 종가 비교, 괴리 리포트 (D-009)
+- [ ] `src/qus/cli.py data sync` 명령: 심볼 리스트 × 타임프레임 증분 수집
+- [ ] 데이터 무결성 검증: 중복 ts, 역순 ts, 이상 갭 탐지 → `gaps` 테이블 기록
+- [ ] 수정주가 처리 (분할/배당) + `BarRepository.resync_adjusted(symbol)` 주 1회 (D-008)
+- [ ] 유니버스 정의: S&P500 + 나스닥100 심볼 리스트를 `config/universe.yaml`로 관리
+
+**DoD**: AAPL 일봉 10년치가 로컬에 저장되고 재실행 시 증분만 받는다. 임의 구간 `load()`가 500ms 이내.
+**저장된 각 봉에 `source` 컬럼이 있으며, 두 벤더가 겹치는 구간에서 종가가 0.5% 이내로 일치한다.** (D-009)
+
+---
+
+## Phase 2 — 백테스트 + 리서치 (예상 5~7일)
+
+- [ ] `src/qus/adapters/indicators/numpy_set.py`: `IndicatorSet` **기본 구현** (numpy만, 와일더 스무딩) (D-010)
+- [ ] `src/qus/adapters/indicators/talib_set.py`: optional extra 구현 + **두 구현 출력 `1e-9` 이내 일치 교차검증 테스트** (미설치 시 skip)
+- [ ] `src/qus/core/strategy/base.py` (ABC) + `sma_cross.py`, `rsi_reversion.py`
+- [ ] `src/qus/core/portfolio.py`, `src/qus/core/sizing.py` (결과가 항상 `Decimal` 임을 테스트, D-007)
+- [ ] `src/qus/adapters/broker/sim_broker.py`: ARCHITECTURE §9 체결 모델대로 구현
+- [ ] `src/qus/engine/backtest.py`: 봉 루프, look-ahead 차단 검증 테스트 포함
+- [ ] `src/qus/research/report.py`: QuantStats HTML 리포트 (CAGR/Sharpe/MDD/승률/거래내역)
+- [ ] `src/qus/research/sweep.py`: vectorbt로 파라미터 그리드 서치 + 결과 히트맵
+- [ ] Walk-forward 분할 유틸 (in-sample/out-of-sample)
+
+**DoD**: `backtest --strategy sma_cross --symbol AAPL --tf 1d`가 리포트 HTML을 생성. **look-ahead 테스트 통과**(미래 봉 접근 시 예외). 동일 시드 2회 실행 결과가 완전 일치.
+
+---
+
+## Phase 3 — 실행 엔진 + 리스크 (예상 5~7일)
+
+- [ ] `src/qus/core/aggregator.py`: BarAggregator (부분 봉 폐기, 타이머 기반 강제 마감, 빈 봉 처리)
+- [ ] `src/qus/core/risk.py`: SPEC §5 규칙 **8개** 전부 구현 (AND 조건, 거부 사유 구조화 로그) (D-006)
+- [ ] `src/qus/adapters/data/tick_bar_source.py`: `TickAggregatedBarSource` (M1~H1) (D-008)
+- [ ] `src/qus/adapters/data/scheduled_bar_source.py`: `ScheduledBarSource` (D1/W1) — 폐장 감지 + 지연 후 벤더 일봉 조회 (D-008)
+- [ ] `src/qus/engine/events.py`: EventBus (asyncio)
+- [ ] `src/qus/engine/live.py`: LiveEngine 골격 (`BarSource` 포트만 안다. 아직 실브로커 없음)
+- [ ] `src/qus/adapters/data/replay_feed.py`: 과거 봉/틱을 실시간처럼 흘리는 피드
+- [ ] `src/qus/adapters/store/sqlite_state.py`: StateStore 구현
+- [ ] **대칭성 검증 테스트**: BacktestEngine vs LiveEngine+ReplayFeed 거래 내역 일치
+
+**DoD**: 위 대칭성 테스트가 통과. 킬스위치·일일손실한도 각각의 단위 테스트 존재. 프로세스 강제 종료 후 재시작 시 포지션 복구.
+**`ScheduledBarSource` 의 D1 경로 테스트 통과** — 폐장 감지 → 지연 → 벤더 조회 → `is_final=True` 발행 (D-008).
+
+---
+
+## Phase 4 — KIS 연동 + 페이퍼 트레이딩 (예상 7~10일, **가장 오래 걸림**)
+
+- [ ] `src/qus/adapters/kis/ratelimit.py`: 토큰 버킷
+- [ ] `src/qus/adapters/kis/auth.py`: TokenManager (SQLite 캐시, 만료 임박 시에만 갱신)
+- [ ] `src/qus/adapters/kis/rest.py`: 현재가·잔고·주문·정정취소·체결조회 (모의투자 도메인 우선)
+- [ ] `src/qus/adapters/kis/ws.py`: 웹소켓 + 지수백오프 재연결 + 구독 자동 복구 + 하트비트
+- [ ] `src/qus/adapters/kis/codec.py`: 응답 → 도메인 모델 변환
+- [ ] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리** + reconciliation 루프
+- [ ] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세
+- [ ] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세 + `is_delayed` 판정
+- [ ] `src/qus/cli.py paper` 명령
+- [ ] **모의투자 계좌로 최소 4주 무중단 운영**
+
+**DoD**: 4주간 크래시 0회. 재연결 후 구독 복구가 로그로 확인됨. 로컬 포지션과 KIS 잔고가 매일 장 마감 시 일치. 레이트리밋 에러 0회.
+
+> ⚠️ 이 Phase에서 나오는 버그가 전체의 70%다. 서두르지 말 것.
+
+---
+
+## Phase 5 — 실전 소액 (예상 무기한)
+
+- [ ] `LIVE_TRADING_ENABLED` 이중 확인 게이트 + CLI 확인 프롬프트
+- [ ] 실전 도메인 전환, 실시간 시세 신청 상태 확인 로직
+- [ ] 알림(디스코드/텔레그램 웹훅): 주문·체결·리스크 발동·예외
+- [ ] 일일 리포트 자동 생성
+- [ ] **일봉 전략, 최대 손실 감당 가능한 금액으로만 시작**
+
+**DoD**: 1개월 실전 운영에서 페이퍼 결과와 체결 가격 괴리가 예상 슬리피지 범위 내.
+
+---
+
+## Phase 6 이후 (선택)
+
+- [ ] 분봉 전략 실전 투입 (실시간 시세 유료 신청 후)
+- [ ] nautilus_trader 백엔드 어댑터 추가 검토
+- [ ] 포트폴리오 최적화(리스크 패리티, 켈리 비중)
+- [ ] 웹 대시보드 (FastAPI + React)
+
+---
+
+## 공통 완료 조건 (모든 Phase)
+
+1. `ruff check` / `mypy src/` 에러 0
+2. 새 코드에 단위 테스트 존재
+3. `src/qus/core/`에 numpy 외 외부 라이브러리 import 없음 (pandas 포함 금지, D-001)
+4. 비밀키가 코드/로그에 노출되지 않음
+5. `docs/`가 실제 코드와 일치 (달라졌으면 문서를 고친다)

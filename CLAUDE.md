@@ -1,0 +1,90 @@
+# CLAUDE.md — 프로젝트 상시 규칙
+
+> 이 파일은 Claude Code가 매 턴 로드한다. **짧게 유지할 것.**
+> 상세 내용은 `docs/` 안에 있으며, 필요할 때만 읽는다.
+
+---
+
+## 0. 프로젝트 한 줄 정의
+
+**미국 주식 전용 파이썬 퀀트 트레이딩 시스템.**
+백테스트 · 페이퍼 트레이딩 · 실전 자동매매를 **동일한 전략 코드**로 실행한다.
+주문 체결은 한국투자증권(KIS) Open API, 시세는 교체 가능한 별도 피드.
+
+## 1. 문서 지도 (필요할 때만 읽기)
+
+| 파일 | 언제 읽나 |
+|---|---|
+| `docs/SPEC.md` | 요구사항·제약·비기능 요건이 헷갈릴 때 |
+| `docs/ARCHITECTURE.md` | 새 모듈/클래스/인터페이스를 만들기 **전에 반드시** |
+| `docs/ROADMAP.md` | 다음에 뭘 할지 정할 때. Phase 순서 준수 |
+| `docs/DECISIONS.md` | **항상 우선.** 다른 문서와 충돌하면 이쪽이 정답 |
+| `docs/KIS_NOTES.md` | KIS API 어댑터를 건드릴 때 |
+| `.env.example` | 환경변수 키 이름 확인 |
+
+## 2. 절대 규칙 (위반 시 되돌릴 것)
+
+1. **`src/qus/core/` 는 외부 라이브러리를 import 하지 않는다.** (D-001)
+   허용: 표준 라이브러리, `numpy`, `src/qus/core/` 하위 모듈. 그 외 전부 금지.
+   **`pandas` 도 제외한다.** 도메인 객체는 `Bar` 리스트이지 DataFrame이 아니다.
+   (pandas, talib, requests, websockets, vectorbt, KIS SDK → 전부 `src/qus/adapters/`)
+2. **전략은 `Bar`/`Tick` 객체만 받는다.** DataFrame 전체를 넘기거나 브로커를 직접 호출하지 않는다.
+3. **모든 시각은 UTC `datetime`(tz-aware).** naive datetime 금지. 표시할 때만 변환.
+4. **가격·수량은 `Decimal`.** float로 주문 수량/금액 계산 금지.
+5. **마감된 봉에서만 신호를 낸다.** 진행 중인 봉으로 지표 계산 금지(리페인팅).
+6. **실계좌 주문 코드는 `LIVE_TRADING_ENABLED=true` + 명시적 확인 없이는 실행 경로에 들어가지 않는다.**
+7. **backtrader를 의존성에 추가하지 않는다** (GPL-3.0 전염). 참고용 코드 복사도 금지.
+8. **비밀키를 코드/로그/커밋에 넣지 않는다.** 전부 `.env` 경유. 로그 출력 시 마스킹.
+
+## 3. 작업 방식
+
+- **한 번에 한 Phase, 한 Phase 안에서 한 태스크.** `docs/ROADMAP.md`의 체크박스를 순서대로 처리하고, 끝나면 그 파일의 체크박스를 직접 갱신한다.
+- **테스트 먼저.** 새 기능은 실패하는 테스트 → 구현 → 통과 순서.
+- **커밋은 작게.** 태스크 1개 = 커밋 1개. 커밋 메시지는 `feat(core): ...`, `fix(adapters/kis): ...` 형식.
+- **문서에서 경로를 축약하지 않는다.** 항상 `src/qus/core/...` 처럼 전체 경로로 쓴다. (D-004)
+- **인터페이스를 먼저 확정하고 구현한다.** 새 포트(Protocol)는 `docs/ARCHITECTURE.md`에 시그니처를 추가한 뒤 코드를 쓴다.
+- **모르는 KIS 응답 스펙을 추측하지 않는다.** 스펙이 불확실하면 코드를 쓰지 말고 사용자에게 물어본다. 잘못된 필드명으로 주문 로직을 만드는 것이 가장 비싼 실수다.
+- **큰 리팩터링 전에 계획을 먼저 제시하고 승인을 받는다.**
+
+## 4. 명령어
+
+```bash
+uv sync                        # 의존성 설치
+uv run pytest                  # 전체 테스트
+uv run pytest -m "not slow"    # 빠른 테스트만
+uv run ruff check --fix . && uv run ruff format .
+uv run mypy src/
+uv run python -m qus.cli backtest --strategy sma_cross --symbol AAPL --tf 1d
+uv run python -m qus.cli paper    --strategy sma_cross --symbols AAPL,MSFT --tf 5m
+uv run python -m qus.cli live     --strategy sma_cross --symbols AAPL --tf 1d   # 확인 프롬프트 있음
+uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
+```
+
+## 5. 기술 스택 (확정)
+
+- Python 3.11+ / 패키지 관리 `uv` / 린트 `ruff` / 타입 `mypy` (strict on `src/qus/core`)
+- 저장소: **DuckDB + Parquet** (`data/parquet/{symbol}/{tf}/{yyyy}.parquet`)
+- 지표: **`NumpyIndicators` 기본**, TA-Lib은 optional extra (`uv sync --extra talib`). (D-010)
+  둘 다 `src/qus/adapters/indicators/` 의 `IndicatorSet` 뒤에 있다. 선택은 `config/settings.yaml` 의 `indicators.impl`.
+- 리서치 스윕: **vectorbt**
+- 성과 리포트: **QuantStats**
+- 실행 엔진: **자체 이벤트 루프** (Phase 3에서 구현). nautilus_trader는 Phase 6 이후 선택지로만 검토.
+- 주문/체결/잔고: **KIS Open API** (REST + WebSocket)
+- 시세: `MarketDataFeed` 포트 뒤에 Alpaca(무료, 개발용) / KIS(실전) 어댑터
+- 봉 공급: `BarSource` 포트. **M1~H1은 틱 집계, D1/W1은 폐장 후 벤더 일봉.** 라이브 D1을 틱으로 만들지 않는다. (D-008)
+- 과거 일봉: Stooq(깊은 과거) + Alpaca(최근). 모든 봉에 `source` 기록. (D-009)
+
+## 6. 코드 스타일
+
+- 모든 public 함수에 타입 힌트. `Any` 사용 시 이유를 주석으로.
+- 도메인 객체는 `@dataclass(frozen=True, slots=True)`.
+- **포트는 `typing.Protocol` 로 정의한다. ABC는 공통 로직을 가진 도메인 베이스 클래스에만 쓴다.** (D-003)
+  포트 = 어댑터가 구현하고 core가 소비하는 것 → Protocol. `Strategy` 처럼 상속으로 코드를 재사용하는 것 → ABC.
+- 예외는 `src/qus/core/errors.py`에 정의된 것만 raise. 어댑터 예외는 도메인 예외로 변환해서 올린다.
+- 로깅은 `structlog`, 구조화 필드 사용. `print()` 금지.
+- 주석과 docstring은 한국어, 식별자·타입·로그 메시지는 영어.
+
+## 7. 현재 상태
+
+<!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
+**Phase: 0 (미착수)** — 아직 아무것도 구현되지 않음. `docs/ROADMAP.md` Phase 0부터 시작.

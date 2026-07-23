@@ -1,0 +1,15 @@
+.env
+data/
+*.duckdb
+*.sqlite
+KILL
+__pycache__/
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+reports/
+
+# 머신마다 다른 로컬 설정
+.claude/settings.local.json
+.claude/worktrees/
