@@ -45,10 +45,10 @@ import structlog
 from qus.adapters.broker.sim_broker import SimBroker
 from qus.core.clock import ensure_utc
 from qus.core.errors import EngineError
-from qus.core.models import Bar, Fill, Order, OrderType, Side, Signal, Timeframe
+from qus.core.models import Bar, Fill, Order, Timeframe
+from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
 from qus.core.ports import IndicatorSet
-from qus.core.sizing import size_by_weight
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
 from qus.engine.results import BacktestResult, EquityPoint, Rejection
@@ -76,6 +76,7 @@ class BacktestEngine:
         *,
         initial_cash: Decimal,
         target_weight_pct: Decimal = DEFAULT_TARGET_WEIGHT_PCT,
+        risk: RiskChecker | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -86,7 +87,9 @@ class BacktestEngine:
         self._broker = broker
         self._indicators = indicators
         self._initial_cash = initial_cash
-        self._target_weight_pct = target_weight_pct
+        # 신호->주문 변환은 LiveEngine 과 **같은 클래스**를 쓴다. 두 엔진에 따로
+        # 두면 대칭성 테스트가 같은 것의 두 구현을 비교하게 된다 (ARCHITECTURE §8).
+        self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
 
     def run(self, bars: Sequence[Bar]) -> BacktestResult:
         """동기 진입점. 내부 브로커가 async 라 이벤트 루프를 하나 띄운다."""
@@ -141,11 +144,19 @@ class BacktestEngine:
                 signals = self._strategy.on_bar(bar, ctx)
                 # 6. 사이징 → 주문. 체결은 다음 봉이다
                 for signal in signals:
-                    order = self._to_order(signal, bar, ctx, seq, rejections)
-                    if order is None:
+                    planned = self._planner.plan(signal, bar, ctx, seq)
+                    if isinstance(planned, PlanRejected):
+                        rejections.append(
+                            Rejection(
+                                ts=bar.ts,
+                                symbol=signal.symbol,
+                                rule=planned.rule,
+                                detail=planned.detail,
+                            )
+                        )
                         continue
                     seq += 1
-                    orders_all.append(await self._broker.submit(order))
+                    orders_all.append(await self._broker.submit(planned))
 
             # 7. 자산 기록
             curve.append(
@@ -230,65 +241,6 @@ class BacktestEngine:
             cash_usd=portfolio.cash_usd,
             indicators=self._indicators,
             params=self._strategy.params,
-        )
-
-    def _to_order(
-        self,
-        signal: Signal,
-        bar: Bar,
-        ctx: StrategyContext,
-        seq: int,
-        rejections: list[Rejection],
-    ) -> Order | None:
-        """신호를 주문으로. 수량이 0이면 주문하지 않는다.
-
-        리스크 검사는 아직 없다(Phase 3 의 RiskManager). 지금은 사이징 결과가
-        0인 경우만 거부로 기록한다. 거부를 조용히 버리지 않는 통로를 미리
-        열어 두는 것이다 (D-006).
-        """
-        position = ctx.position_of(signal.symbol)
-
-        if signal.side is Side.SELL:
-            if position is None or position.qty <= 0:
-                rejections.append(
-                    Rejection(
-                        ts=bar.ts,
-                        symbol=signal.symbol,
-                        rule="no_position",
-                        detail="보유가 없어 매도 신호를 주문으로 만들지 않는다",
-                    )
-                )
-                return None
-            qty = position.qty
-        else:
-            qty = size_by_weight(
-                self._target_weight_pct,
-                ctx.equity_usd,
-                bar.close,
-            )
-            if qty <= 0:
-                rejections.append(
-                    Rejection(
-                        ts=bar.ts,
-                        symbol=signal.symbol,
-                        rule="qty_zero",
-                        detail=(
-                            f"자산 {ctx.equity_usd} 로 비중 {self._target_weight_pct}% 를 "
-                            f"가격 {bar.close} 에서 채우면 1주 미만이다"
-                        ),
-                    )
-                )
-                return None
-
-        return Order(
-            # 결정적인 id. 난수를 쓰면 같은 입력의 두 실행이 달라진다.
-            client_order_id=f"bt-{signal.symbol}-{bar.ts.isoformat()}-{seq}",
-            symbol=signal.symbol,
-            side=signal.side,
-            qty=qty,
-            type=OrderType.MARKETABLE_LIMIT,
-            created_at=bar.ts,
-            limit_price=bar.close,
         )
 
 
