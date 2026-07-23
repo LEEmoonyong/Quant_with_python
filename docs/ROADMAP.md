@@ -11,7 +11,7 @@
 
 - [x] `uv init`, `pyproject.toml` (Python 3.11, ruff, mypy, pytest, structlog, pydantic-settings, numpy / talib는 optional extra)
 - [x] `docs/ARCHITECTURE.md` §2 디렉터리 구조 그대로 빈 패키지 생성
-- [ ] `src/qus/core/errors.py`
+- [x] `src/qus/core/errors.py`
 - [ ] `src/qus/core/models.py`: Timeframe, Bar, Tick, Signal, Order, Fill, Position + Enum 전부
 - [ ] `src/qus/core/ports.py` (Protocol 시그니처만, 구현 없음. `MarketCalendar`·`BarSource` 포함)
 - [ ] `src/qus/core/clock.py`: **순수 시간 계산만** — `floor_to_timeframe`, `next_bar_open`, `ensure_utc`. 캘린더 데이터 없음 (D-002)
