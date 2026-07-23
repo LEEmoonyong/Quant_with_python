@@ -87,5 +87,6 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 0 진행 중** — 문서 baseline + uv/검사 파이프라인 + 패키지 골격 완료.
-다음 태스크: `src/qus/core/errors.py` (도메인 예외 계층).
+**Phase: 0 완료** — 뼈대(모델·포트·시간계산·설정·순수성검사) 구축. 테스트 158개 통과.
+다음: `docs/ROADMAP.md` Phase 1 (데이터 파이프라인). 첫 태스크는
+`src/qus/adapters/calendar/pmc_calendar.py` (`MarketCalendar` 실구현, Phase 0에서 이월).
