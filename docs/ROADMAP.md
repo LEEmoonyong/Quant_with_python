@@ -10,7 +10,7 @@
 ## Phase 0 — 뼈대 (예상 1~2일)
 
 - [x] `uv init`, `pyproject.toml` (Python 3.11, ruff, mypy, pytest, structlog, pydantic-settings, numpy / talib는 optional extra)
-- [ ] `docs/ARCHITECTURE.md` §2 디렉터리 구조 그대로 빈 패키지 생성
+- [x] `docs/ARCHITECTURE.md` §2 디렉터리 구조 그대로 빈 패키지 생성
 - [ ] `src/qus/core/errors.py`
 - [ ] `src/qus/core/models.py`: Timeframe, Bar, Tick, Signal, Order, Fill, Position + Enum 전부
 - [ ] `src/qus/core/ports.py` (Protocol 시그니처만, 구현 없음. `MarketCalendar`·`BarSource` 포함)

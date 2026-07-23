@@ -22,7 +22,8 @@ check() {
   if [[ -z "$v" ]]; then
     verdict="비어있음"; ok=0
   elif [[ "$v" == *"<"* || "$v" == *">"* ]]; then
-    verdict="플레이스홀더 그대로"; ok=0
+    # 템플릿의 <...> 는 "여기를 채우라"는 표시다. 값의 일부가 아니므로 지워야 한다.
+    verdict="꺾쇠괄호 < > 가 남아있음 (괄호를 지울 것)"; ok=0
   else
     case "$rule" in
       len)    [[ $len -eq $expect ]] || { verdict="길이 $len (기대 $expect)"; ok=0; } ;;

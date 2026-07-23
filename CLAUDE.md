@@ -87,5 +87,5 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 0 진행 중** — 문서 baseline + uv/검사 파이프라인 완료.
-다음 태스크: `docs/ARCHITECTURE.md` §2 트리대로 패키지 골격 생성.
+**Phase: 0 진행 중** — 문서 baseline + uv/검사 파이프라인 + 패키지 골격 완료.
+다음 태스크: `src/qus/core/errors.py` (도메인 예외 계층).
