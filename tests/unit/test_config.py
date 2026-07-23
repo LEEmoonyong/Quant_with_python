@@ -83,12 +83,33 @@ def test_말이_안_되는_한도값은_거부된다(key, bad):
         load_risk_limits(data)
 
 
+def test_비율_한도도_Decimal_이다():
+    """Portfolio.weight_of() 가 Decimal 을 돌려주므로 한도도 Decimal 이어야
+    Phase 3 의 비교가 성립한다. float 로 두면 TypeError 이거나 비결정적이다."""
+    limits = load_risk_limits(VALID_RISK)
+    for name in ("max_position_pct", "max_gross_exposure_pct", "daily_loss_limit_pct"):
+        assert isinstance(getattr(limits, name), Decimal), name
+
+
+def test_비율_한도에_float_를_직접_넣으면_거부된다():
+    with pytest.raises(ConfigError, match="Decimal"):
+        RiskLimits(
+            max_position_pct=20.0,  # type: ignore[arg-type]
+            max_gross_exposure_pct=Decimal("100"),
+            daily_loss_limit_pct=Decimal("2"),
+            max_orders_per_min=10,
+            reentry_cooldown_bars=3,
+            require_stop_loss=True,
+            max_order_notional_usd=Decimal("1000"),
+        )
+
+
 def test_금액에_float_를_직접_넣으면_거부된다():
     with pytest.raises(ConfigError, match="Decimal"):
         RiskLimits(
-            max_position_pct=20.0,
-            max_gross_exposure_pct=100.0,
-            daily_loss_limit_pct=2.0,
+            max_position_pct=Decimal("20"),
+            max_gross_exposure_pct=Decimal("100"),
+            daily_loss_limit_pct=Decimal("2"),
             max_orders_per_min=10,
             reentry_cooldown_bars=3,
             require_stop_loss=True,

@@ -137,10 +137,13 @@ def load_risk_limits(settings: dict[str, Any]) -> RiskLimits:
     if not isinstance(risk, dict):
         raise ConfigError("설정에 risk 섹션이 없다")
 
+    # 비율 한도도 Decimal 이다. 주문 가부를 가르는 경계라 float 오차가 끼면
+    # 같은 상황에서 한 번은 통과하고 한 번은 막히는 비결정성이 생긴다.
+    # YAML 이 20.0 을 float 로 읽으므로 str() 을 거쳐야 오차가 안 들어온다.
     return RiskLimits(
-        max_position_pct=float(_require(risk, "max_position_pct", "risk")),
-        max_gross_exposure_pct=float(_require(risk, "max_gross_exposure_pct", "risk")),
-        daily_loss_limit_pct=float(_require(risk, "daily_loss_limit_pct", "risk")),
+        max_position_pct=Decimal(str(_require(risk, "max_position_pct", "risk"))),
+        max_gross_exposure_pct=Decimal(str(_require(risk, "max_gross_exposure_pct", "risk"))),
+        daily_loss_limit_pct=Decimal(str(_require(risk, "daily_loss_limit_pct", "risk"))),
         max_orders_per_min=int(_require(risk, "max_orders_per_min", "risk")),
         reentry_cooldown_bars=int(_require(risk, "reentry_cooldown_bars", "risk")),
         require_stop_loss=bool(_require(risk, "require_stop_loss", "risk")),
