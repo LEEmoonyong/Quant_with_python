@@ -12,7 +12,7 @@
 - [x] `uv init`, `pyproject.toml` (Python 3.11, ruff, mypy, pytest, structlog, pydantic-settings, numpy / talib는 optional extra)
 - [x] `docs/ARCHITECTURE.md` §2 디렉터리 구조 그대로 빈 패키지 생성
 - [x] `src/qus/core/errors.py`
-- [ ] `src/qus/core/models.py`: Timeframe, Bar, Tick, Signal, Order, Fill, Position + Enum 전부
+- [x] `src/qus/core/models.py`: Timeframe, Bar, Tick, Signal, Order, Fill, Position + Enum 전부
 - [ ] `src/qus/core/ports.py` (Protocol 시그니처만, 구현 없음. `MarketCalendar`·`BarSource` 포함)
 - [x] `src/qus/core/clock.py`: **순수 시간 계산만** — `floor_to_timeframe`, `next_bar_open`, `ensure_utc`. 캘린더 데이터 없음 (D-002)
 - [ ] `tests/fakes/fixed_calendar.py`: 고정 세션을 반환하는 가짜 `MarketCalendar`. core 테스트는 이것만 쓴다
@@ -20,7 +20,7 @@
 - [x] CI 대용 검사 스크립트 = ruff + mypy + pytest (**core 순수성 검사는 T9에서 추가**)
       `scripts/check.ps1` (Windows) + `scripts/check.sh` (bash) 두 개를 둔다. `make` 는 쓰지 않는다 —
       Windows에 기본 설치되어 있지 않아 개발 머신에서 바로 실행되지 않는다.
-- [ ] `models.py` 단위 테스트 (Timeframe 경계, Decimal 정밀도, tz-aware 강제)
+- [x] `models.py` 단위 테스트 (Timeframe 경계, Decimal 정밀도, tz-aware 강제)
 
 **DoD**:
 - `uv run pytest` 통과
