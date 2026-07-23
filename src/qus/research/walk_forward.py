@@ -16,6 +16,10 @@
 
 구간은 모두 **반열림 `[start, end)`** 이다. `train_end == test_start` 는 겹치는
 것이 아니라 맞닿는 것이다(훈련은 `train_end` 를 포함하지 않는다).
+
+`embargo` 를 주면 그 사이를 비운다(`test_start = train_end + embargo`, D-013).
+비우는 것은 불변식을 **더 강하게** 만들 뿐이라 `train_end <= test_start` 는
+그대로 성립한다. 기본값 0 은 예전과 완전히 같은 동작이다.
 """
 
 from collections.abc import Iterator
@@ -80,6 +84,7 @@ def split(
     step: timedelta | None = None,
     anchored: bool = False,
     calendar: MarketCalendar | None = None,
+    embargo: timedelta = timedelta(0),
 ) -> list[WalkForwardWindow]:
     """`[start, end)` 를 walk-forward 윈도우 리스트로 나눈다. 시간순 정렬.
 
@@ -92,8 +97,11 @@ def split(
             겹치지 않고 정확히 이어붙는다. `test` 보다 작게 주면 검증 구간이
             겹치므로 성과 지표를 합산할 때 같은 날을 여러 번 세게 된다.
         anchored: 훈련 구간을 고정 시작점에서 확장할지 여부. 아래 설명 참고.
-        calendar: 주면 `train`/`test`/`step` 을 **달력일이 아니라 거래일 개수**로
-            읽는다 (`timedelta(days=252)` = 252 거래일). 없으면 순수 달력 기준.
+        calendar: 주면 `train`/`test`/`step`/`embargo` 를 **달력일이 아니라 거래일
+            개수**로 읽는다 (`timedelta(days=252)` = 252 거래일). 없으면 순수 달력 기준.
+        embargo: 훈련 끝과 검증 시작 사이를 비우는 길이 (D-013).
+            `test_start = train_end + embargo` 가 된다. 기본값 0 은 "비우지 않음"이라
+            기존 동작과 완전히 같다. 아래 설명 참고.
 
     Returns:
         시간순으로 정렬된 윈도우 리스트. **절대 빈 리스트가 아니다.**
@@ -115,7 +123,16 @@ def split(
       영향을 준다.
 
     둘은 훈련 구간만 다르고 **검증 구간은 완전히 동일**하다. 그래서 같은 데이터로
-    두 방식을 돌려 비교하는 것이 의미가 있다.
+    두 방식을 돌려 비교하는 것이 의미가 있다. (`embargo` 도 양쪽에 똑같이 걸린다.)
+
+    **embargo 를 왜 두나 (D-013).** 훈련 끝과 검증 시작이 맞닿아 있으면
+    (`train_end == test_start`), 검증 첫 봉에서 신호를 내려고 전략이 워밍업으로
+    **훈련 구간 봉을 다시 본다.** MA200 전략이면 검증 시작 직전 200봉이 훈련
+    구간이다. 구간이 겹치는 것은 아니지만 정보가 새는 것은 맞다.
+
+    **기본값이 0인 이유**는 이 모듈이 전략을 모르기 때문이다. 얼마나 비워야
+    하는지는 전략의 `warmup_bars` 가 정하고, 그걸 아는 것은 호출부다. 채우는
+    책임은 `src/qus/research/sweep.py` 의 `embargo_for()` 에 있다.
     """
     start = ensure_utc(start)
     end = ensure_utc(end)
@@ -126,12 +143,20 @@ def split(
     for name, value in (("train", train), ("test", test), ("step", step)):
         if value <= timedelta(0):
             raise ConfigError(f"{name} 은 양수여야 한다: {value}")
+    if embargo < timedelta(0):
+        # 음수 embargo 는 훈련이 검증을 침범한다는 뜻이다. WalkForwardWindow 가
+        # 어차피 거부하지만, 여기서 잡아야 원인이 embargo 라는 것이 드러난다.
+        raise ConfigError(f"embargo 는 음수일 수 없다: {embargo}")
 
     if calendar is None:
-        windows = list(_split_calendar_days(start, end, train, test, step, anchored=anchored))
+        windows = list(
+            _split_calendar_days(start, end, train, test, step, embargo, anchored=anchored)
+        )
     else:
         windows = list(
-            _split_sessions(start, end, train, test, step, anchored=anchored, calendar=calendar)
+            _split_sessions(
+                start, end, train, test, step, embargo, anchored=anchored, calendar=calendar
+            )
         )
 
     if not windows:
@@ -139,8 +164,9 @@ def split(
         # 구별할 수 없다. 조용히 0개를 돌려주면 스윕이 그냥 아무것도 안 하고
         # 성공한 것처럼 끝난다.
         raise ConfigError(
-            "walk-forward 윈도우가 하나도 나오지 않는다. 구간이 train+test 보다 짧다: "
+            "walk-forward 윈도우가 하나도 나오지 않는다. 구간이 train+embargo+test 보다 짧다: "
             f"start={start}, end={end}, train={train}, test={test}, step={step}, "
+            f"embargo={embargo}, "
             f"calendar={'있음' if calendar is not None else '없음'}"
         )
     return windows
@@ -152,6 +178,7 @@ def _split_calendar_days(
     train: timedelta,
     test: timedelta,
     step: timedelta,
+    embargo: timedelta,
     *,
     anchored: bool,
 ) -> Iterator[WalkForwardWindow]:
@@ -160,7 +187,9 @@ def _split_calendar_days(
     while True:
         offset = step * i
         train_end = start + offset + train
-        test_end = train_end + test
+        # embargo 만큼 비운 뒤에 검증이 시작한다 (D-013). 0 이면 예전처럼 맞닿는다.
+        test_start = train_end + embargo
+        test_end = test_start + test
         if test_end > end:
             # 마지막 윈도우가 end 를 넘으면 **자르지 않고 버린다.**
             # 잘라서 만든 짧은 검증 구간은 표본이 작아 통계적으로 무의미한데,
@@ -170,7 +199,7 @@ def _split_calendar_days(
         yield WalkForwardWindow(
             train_start=start if anchored else start + offset,
             train_end=train_end,
-            test_start=train_end,
+            test_start=test_start,
             test_end=test_end,
         )
         i += 1
@@ -182,6 +211,7 @@ def _split_sessions(
     train: timedelta,
     test: timedelta,
     step: timedelta,
+    embargo: timedelta,
     *,
     anchored: bool,
     calendar: MarketCalendar,
@@ -191,10 +221,14 @@ def _split_sessions(
     달력 기준으로 "3개월"을 자르면 그 안에 든 거래일 수가 구간마다 다르다.
     (연말연시가 낀 분기와 그렇지 않은 분기는 표본 크기가 다르다.)
     거래일 개수로 자르면 모든 윈도우의 표본 크기가 같아 비교가 성립한다.
+
+    embargo 도 **거래일 개수**다. 워밍업이 "200봉"이면 비워야 하는 것도 200
+    거래일이지 200 달력일이 아니다.
     """
     train_n = _to_session_count(train, "train")
     test_n = _to_session_count(test, "test")
     step_n = _to_session_count(step, "step")
+    embargo_n = _to_session_count(embargo, "embargo")
 
     sessions = [
         day
@@ -206,13 +240,17 @@ def _split_sessions(
     while True:
         lo = step_n * i
         train_hi = lo + train_n  # 배타적 인덱스
-        test_hi = train_hi + test_n
+        test_lo = train_hi + embargo_n  # embargo 거래일만큼 건너뛴다 (D-013)
+        test_hi = test_lo + test_n
         if test_hi > len(sessions):
             return  # 거래일이 모자란 마지막 윈도우는 버린다 (위 주석과 같은 이유)
 
         # 훈련의 마지막 거래일은 sessions[train_hi - 1] 이고, 경계는 그 다음
         # 거래일의 자정이다. 그래야 훈련의 마지막 날이 통째로 훈련에 들어간다.
         boundary = _midnight(sessions[train_hi])
+        # embargo_n == 0 이면 test_lo == train_hi 라 boundary 와 같은 값이 나온다.
+        # 즉 기본값에서는 예전 동작 그대로다.
+        test_start = _midnight(sessions[test_lo])
         test_end = _midnight(sessions[test_hi - 1]) + _ONE_DAY
         if test_end > end:
             return
@@ -220,7 +258,7 @@ def _split_sessions(
         yield WalkForwardWindow(
             train_start=_midnight(sessions[0 if anchored else lo]),
             train_end=boundary,
-            test_start=boundary,
+            test_start=test_start,
             test_end=test_end,
         )
         i += 1

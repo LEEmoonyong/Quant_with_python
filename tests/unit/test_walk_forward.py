@@ -373,3 +373,134 @@ def test_calendar_split_skips_holidays():
     for w in windows:
         covered = cal.sessions_between(w.train_start.date(), w.test_end.date())
         assert not (holidays & set(covered))
+
+
+# ----------------------------------------------------------------------
+# embargo (D-013)
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("anchored", [False, True])
+def test_embargo_pushes_test_start_by_exactly_that_much(anchored):
+    """`test_start == train_end + embargo`."""
+    embargo = timedelta(days=30)
+    windows = split(
+        utc(2010),
+        utc(2020),
+        train=YEAR * 3,
+        test=YEAR,
+        embargo=embargo,
+        anchored=anchored,
+    )
+
+    assert windows
+    for w in windows:
+        assert w.test_start - w.train_end == embargo
+
+
+def test_embargo_keeps_the_overlap_invariant():
+    """비우는 것은 불변식을 더 강하게 할 뿐이다. 훈련·검증은 여전히 겹치지 않는다."""
+    windows = split(
+        utc(2010),
+        utc(2020),
+        train=YEAR * 2,
+        test=timedelta(days=90),
+        step=timedelta(days=30),  # step < test → 검증 구간이 겹치는 설정
+        embargo=timedelta(days=45),
+    )
+
+    for w in windows:
+        assert w.train_start < w.train_end
+        assert w.train_end <= w.test_start  # ★ 절대 불변식
+        assert w.test_start < w.test_end
+
+
+def test_embargo_does_not_change_train_or_test_length():
+    plain = split(utc(2010), utc(2020), train=YEAR * 3, test=YEAR)
+    delayed = split(utc(2010), utc(2020), train=YEAR * 3, test=YEAR, embargo=timedelta(days=30))
+
+    for w in plain + delayed:
+        assert w.train_span == YEAR * 3
+        assert w.test_span == YEAR
+
+
+def test_embargo_defaults_to_zero_and_changes_nothing():
+    """기본값에서는 예전 동작 그대로여야 한다 (기존 테스트가 이 위에 서 있다)."""
+    kwargs = {"train": YEAR * 3, "test": YEAR, "step": YEAR}
+    plain = split(utc(2010), utc(2020), **kwargs)
+    explicit_zero = split(utc(2010), utc(2020), embargo=timedelta(0), **kwargs)
+
+    assert plain == explicit_zero
+    assert all(w.train_end == w.test_start for w in plain)
+
+
+def test_embargo_stays_inside_range():
+    start, end = utc(2010), utc(2020)
+    windows = split(start, end, train=YEAR * 3, test=YEAR, embargo=timedelta(days=100))
+
+    for w in windows:
+        assert w.train_start >= start
+        assert w.test_end <= end
+
+
+def test_embargo_can_drop_the_last_window():
+    """embargo 만큼 뒤로 밀리면 마지막 윈도우가 end 를 넘어 버려질 수 있다."""
+    kwargs = {"train": YEAR * 3, "test": YEAR, "step": YEAR}
+    plain = split(utc(2010), utc(2020), **kwargs)
+    delayed = split(utc(2010), utc(2020), embargo=timedelta(days=200), **kwargs)
+
+    assert len(delayed) < len(plain)
+
+
+def test_negative_embargo_is_rejected():
+    with pytest.raises(ConfigError, match="embargo"):
+        split(utc(2010), utc(2020), train=YEAR * 3, test=YEAR, embargo=-timedelta(days=1))
+
+
+def test_too_large_embargo_leaves_no_window():
+    with pytest.raises(ConfigError):
+        split(utc(2010), utc(2015), train=YEAR * 3, test=YEAR, embargo=YEAR * 2)
+
+
+def test_calendar_embargo_counts_trading_days():
+    """캘린더를 주면 embargo 도 거래일 개수다."""
+    cal = FixedCalendar()
+    windows = split(
+        utc(2020),
+        utc(2021),
+        train=timedelta(days=20),
+        test=timedelta(days=5),
+        embargo=timedelta(days=3),
+        calendar=cal,
+    )
+
+    assert windows
+    for w in windows:
+        gap = [
+            d
+            for d in cal.sessions_between(w.train_end.date(), w.test_start.date())
+            if w.train_end.date() <= d < w.test_start.date()
+        ]
+        assert len(gap) == 3
+        assert w.train_end <= w.test_start
+
+
+def test_calendar_embargo_zero_matches_previous_behaviour():
+    cal = FixedCalendar()
+    kwargs = {"train": timedelta(days=20), "test": timedelta(days=5), "calendar": cal}
+    plain = split(utc(2020), utc(2021), **kwargs)
+    explicit_zero = split(utc(2020), utc(2021), embargo=timedelta(0), **kwargs)
+
+    assert plain == explicit_zero
+    assert all(w.train_end == w.test_start for w in plain)
+
+
+def test_calendar_embargo_rejects_sub_day_duration():
+    cal = FixedCalendar()
+    with pytest.raises(ConfigError, match="embargo"):
+        split(
+            utc(2020),
+            utc(2021),
+            train=timedelta(days=20),
+            test=timedelta(days=5),
+            embargo=timedelta(hours=6),
+            calendar=cal,
+        )
