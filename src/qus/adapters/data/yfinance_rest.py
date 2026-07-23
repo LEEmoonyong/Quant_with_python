@@ -32,7 +32,7 @@ import structlog
 
 # yfinance 는 타입 스텁도 py.typed 마커도 없다. pyproject 의 mypy override 를
 # 건드리지 않기 위해 여기서만 한 줄로 막는다.
-import yfinance as yf  # type: ignore[import-untyped]
+import yfinance as yf
 
 from qus.core.clock import ensure_utc, floor_to_timeframe
 from qus.core.errors import VendorError

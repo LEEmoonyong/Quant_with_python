@@ -15,7 +15,8 @@ function Step($name, [scriptblock]$cmd) {
 Step 'ruff (lint)'        { uv run ruff check . }
 Step 'ruff (format 확인)' { uv run ruff format --check . }
 Step 'mypy'               { uv run mypy src/ }
-Step 'pytest'             { uv run pytest -m "not slow" -q }
+# pytest 런처(.exe)가 새 워크트리 venv 에서 애플리케이션 제어 정책에 막히는 사례가 있다.
+Step 'pytest'             { uv run python -m pytest -m "not slow" -q }
 
 Write-Host ''
 if ($failed) {

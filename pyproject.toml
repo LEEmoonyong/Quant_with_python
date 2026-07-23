@@ -84,7 +84,7 @@ strict = true
 disallow_any_explicit = false   # Any 는 이유를 주석으로 남기면 허용
 
 [[tool.mypy.overrides]]
-module = ["talib.*", "yaml.*", "pandas_market_calendars.*", "pandas.*", "duckdb.*", "pyarrow.*"]
+module = ["talib.*", "yaml.*", "pandas_market_calendars.*", "pandas.*", "duckdb.*", "pyarrow.*", "yfinance.*"]
 # 타입 스텁이 없거나(pandas 는 별도 pandas-stubs 패키지) 불완전한 라이브러리들.
 # 어댑터마다 `# type: ignore` 를 흩뿌리면 진짜 타입 오류까지 같이 묻힌다.
 ignore_missing_imports = true
