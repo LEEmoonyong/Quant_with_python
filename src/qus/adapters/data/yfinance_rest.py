@@ -22,7 +22,7 @@ pandas 는 이 계층 안에만 머문다. 밖으로 나가는 것은 `list[Bar]
 import asyncio
 import math
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 # pandas 는 이 모듈 밖으로 나가지 않는다. 반환은 list[Bar] 뿐이다 (D-001).
@@ -30,8 +30,7 @@ from typing import Any
 import pandas as pd
 import structlog
 
-# yfinance 는 타입 스텁도 py.typed 마커도 없다. pyproject 의 mypy override 를
-# 건드리지 않기 위해 여기서만 한 줄로 막는다.
+# 타입 스텁 부재는 pyproject 의 mypy override 에서 처리한다 (저장소 관례).
 import yfinance as yf
 
 from qus.core.clock import ensure_utc, floor_to_timeframe
@@ -62,6 +61,22 @@ _REQUEST_PAD: dict[Timeframe, timedelta] = {
 }
 
 _DEFAULT_TIMEOUT_SEC = 20.0
+
+
+def to_yfinance_symbol(symbol: str) -> str:
+    """우리 표기(`BRK.B`) → yfinance 표기(`BRK-B`).
+
+    **심볼 표기는 벤더마다 다르다.** 클래스 A/B 주식이 우리 정본(거래소 상장 표기,
+    Alpaca 와 동일)에서는 점이지만 yfinance 는 하이픈을 쓴다. 이 변환이 없으면
+    `config/universe.yaml` 의 `BRK.B`, `BF.B` 가 백필에서 통째로 실패한다.
+
+    변환을 이 함수 하나로 격리해 둔다. Stooq 어댑터의 `to_stooq_symbol` 과 같은
+    이유다 — 매핑이 코드 여기저기 흩어지면 "이 종목이 왜 안 나오지"를 추적할 수 없다.
+    """
+    cleaned = symbol.strip()
+    if not cleaned:
+        raise VendorError("yfinance: empty symbol")
+    return cleaned.replace(".", "-")
 
 
 class YFinanceVendor:
@@ -108,7 +123,8 @@ class YFinanceVendor:
             return []
 
         # 동기 라이브러리를 워커 스레드로 밀어낸다. 이벤트 루프를 막지 않는다.
-        frame = await asyncio.to_thread(self._history, cleaned, tf, start, end)
+        # 벤더 표기로 바꿔서 요청하되, 만들어지는 Bar 의 symbol 은 우리 표기를 쓴다.
+        frame = await asyncio.to_thread(self._history, to_yfinance_symbol(cleaned), tf, start, end)
 
         bars = self._parse(frame, cleaned, tf)
         bars = [bar for bar in bars if start <= bar.ts < end]
@@ -249,4 +265,35 @@ def _decimal(value: Any, field: str, symbol: str) -> Decimal:
     # NaN·inf 를 그대로 Bar 로 만들면 비교 연산에서 터지거나 조용히 통과한다.
     if not math.isfinite(number):
         raise VendorError(f"yfinance non-finite {field} for {symbol}: {value!r}")
-    return Decimal(str(number))
+
+    exact = Decimal(str(number))
+    if field == "volume":
+        # 거래량은 정수다. 반올림 대상이 아니다.
+        return exact
+    return _strip_float32_noise(exact)
+
+
+# 상류 부동소수 노이즈를 털어내는 단위. 0.0001 달러 = 1/100 센트로,
+# 미국 주식의 어떤 호가 단위보다도 잘다.
+_PRICE_QUANTUM = Decimal("0.0001")
+
+
+def _strip_float32_noise(value: Decimal) -> Decimal:
+    """가격을 0.0001 단위로 정리한다.
+
+    **왜 필요한가**: yfinance 는 컬럼 dtype 이 float64 인데도 그 안에 float32
+    정밀도의 값을 담아 보낸다. 실측 예 — AAPL 2026-06-26 종가가
+    `283.7799987792969` 로 오는데, 이는 `float32(283.78)` 의 float64 표현이다.
+    이걸 그대로 저장하면 **유효숫자 7자리짜리 데이터를 16자리인 척** 기록하게 된다.
+    값이 틀린 것은 아니지만(상대오차 4e-9), 나중에 데이터를 보는 사람이
+    "이 가격은 왜 이러지"를 매번 다시 조사하게 된다.
+
+    **왜 유효숫자가 아니라 소수점 자리로 자르는가**: 유효숫자 7자리로 자르면
+    BRK.A(주당 수십만 달러)에서 센트가 날아간다. 절대 자릿수로 자르면 가격
+    크기와 무관하게 안전하고, 0.0001 은 어떤 호가 단위보다 잘아 실제 정보를
+    잃지 않는다.
+
+    Alpaca 어댑터에는 이 처리가 없다. JSON 숫자가 이미 깨끗하게 오기 때문이며,
+    필요 없는 곳에 반올림을 넣지 않는다.
+    """
+    return value.quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP).normalize()

@@ -394,3 +394,53 @@ async def test_실제_yfinance_에서_AAPL_일봉을_받는다():
     assert all(b.tf is Timeframe.D1 for b in bars)
     assert [b.ts for b in bars] == sorted(b.ts for b in bars)
     assert bars[0].ts == utc(2024, 1, 2)  # 2024-01-01 은 휴장
+
+
+# ----------------------------------------------------------------------
+# 심볼 매핑 / 상류 float32 노이즈 (팀장 추가)
+# ----------------------------------------------------------------------
+def test_클래스주식은_하이픈_표기로_변환된다():
+    """yfinance 는 BRK.B 를 못 받는다. 이 변환이 없으면 유니버스 백필이 통째로 실패한다."""
+    from qus.adapters.data.yfinance_rest import to_yfinance_symbol
+
+    assert to_yfinance_symbol("BRK.B") == "BRK-B"
+    assert to_yfinance_symbol("BF.B") == "BF-B"
+    assert to_yfinance_symbol("AAPL") == "AAPL"
+    assert to_yfinance_symbol("  AAPL  ") == "AAPL"
+
+
+def test_빈_심볼은_거부한다():
+    from qus.adapters.data.yfinance_rest import to_yfinance_symbol
+    from qus.core.errors import VendorError
+
+    with pytest.raises(VendorError):
+        to_yfinance_symbol("   ")
+
+
+async def test_상류_float32_노이즈가_제거된다(monkeypatch):
+    """yfinance 는 float64 컬럼에 float32 정밀도 값을 담아 보낸다.
+
+    실측: AAPL 2026-06-26 종가가 283.7799987792969 (= float32(283.78)).
+    그대로 저장하면 유효숫자 7자리 데이터를 16자리인 척 기록하게 된다.
+    """
+    import numpy as np
+
+    noisy = float(np.float32(283.78))
+    assert noisy != 283.78  # 전제 확인: 실제로 노이즈가 있다
+    rows = [("2026-06-26", noisy, noisy, noisy, noisy, 1000)]
+    patch_ticker(monkeypatch, ny_frame(rows))
+
+    bars = await YFinanceVendor().fetch("AAPL", Timeframe.D1, utc(2026, 6, 1), utc(2026, 7, 1))
+
+    assert bars[0].close == Decimal("283.78")
+    assert str(bars[0].close) == "283.78"
+
+
+async def test_고가_종목의_센트가_반올림에_날아가지_않는다(monkeypatch):
+    """BRK.A 처럼 주당 수십만 달러인 종목. 유효숫자로 잘랐다면 센트가 사라진다."""
+    rows = [("2026-06-26", 700123.45, 700123.45, 700123.45, 700123.45, 10)]
+    patch_ticker(monkeypatch, ny_frame(rows))
+
+    bars = await YFinanceVendor().fetch("BRK.A", Timeframe.D1, utc(2026, 6, 1), utc(2026, 7, 1))
+
+    assert bars[0].close == Decimal("700123.45")
