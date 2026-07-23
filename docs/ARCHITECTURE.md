@@ -263,11 +263,33 @@ class BrokerPort(Protocol):
         ...
     def on_fill(self, handler: Callable[[Fill], Awaitable[None]]) -> None: ...
 
+class BarVendor(Protocol):
+    """과거 봉을 주는 시세 벤더 (Stooq / Alpaca / Polygon ...).
+
+    실시간 피드(MarketDataFeed)와 다른 포트다. 이쪽은 "과거 구간을 달라"는 배치
+    조회이고, 저쪽은 "지금부터 흘려달라"는 스트림이다.
+    """
+    @property
+    def name(self) -> str:
+        """저장 시 source 컬럼에 기록될 식별자. 예: "stooq", "alpaca" (D-009)."""
+
+    def supports(self, tf: Timeframe) -> bool:
+        """이 벤더가 해당 타임프레임을 주는지. Stooq 는 일봉만 준다."""
+
+    async def fetch(self, symbol: str, tf: Timeframe,
+                    start: datetime, end: datetime) -> list[Bar]:
+        """[start, end) 구간의 봉. 수정주가 기준, ts 오름차순.
+        데이터가 없으면 빈 리스트(예외가 아니다). 휴장일에 없는 것은 정상이다."""
+
 class BarRepository(Protocol):
     def load(self, symbol: str, tf: Timeframe,
              start: datetime, end: datetime) -> list[Bar]: ...
-    def upsert(self, bars: Iterable[Bar]) -> int: ...
+    def upsert(self, bars: Iterable[Bar], source: str) -> int:
+        """source 는 봉이 아니라 '이번 수집'의 속성이라 인자로 받는다.
+        Bar 에 source 를 넣지 않는 이유는 그게 도메인이 아니라 저장소의 관심사이기 때문.
+        ingested_at 은 저장소가 기록한다."""
     def last_ts(self, symbol: str, tf: Timeframe) -> datetime | None: ...
+    def resync_adjusted(self, symbol: str) -> int: ...
 
 class StateStore(Protocol):
     def save_snapshot(self, key: str, payload: dict) -> None: ...

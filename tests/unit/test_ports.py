@@ -15,6 +15,7 @@ PORTS = [
     ports.MarketDataFeed,
     ports.BarSource,
     ports.BrokerPort,
+    ports.BarVendor,
     ports.BarRepository,
     ports.StateStore,
     ports.IndicatorSet,

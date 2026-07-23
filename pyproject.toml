@@ -15,6 +15,9 @@ dependencies = [
     # 3.x 는 이 개발 환경(Windows)에서 확장 모듈 DLL 로딩이 차단되어 import 자체가
     # 실패한다. 원인이 확인되기 전까지 2.x 로 고정한다.
     "pandas<3",
+    "duckdb>=1.5.5",
+    "pyarrow>=25.0.0",
+    "httpx>=0.28.1",
 ]
 
 [project.optional-dependencies]

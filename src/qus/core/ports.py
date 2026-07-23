@@ -94,12 +94,52 @@ class BrokerPort(Protocol):
 
 
 @runtime_checkable
+class BarVendor(Protocol):
+    """과거 봉을 주는 시세 벤더 (Stooq / Alpaca / Polygon ...).
+
+    실시간 피드(`MarketDataFeed`)와는 다른 포트다. 이쪽은 "과거 구간을 달라"는
+    배치 조회이고, 저쪽은 "지금부터 흘려달라"는 스트림이다.
+
+    비동기인 이유: Phase 3 의 `ScheduledBarSource` 가 폐장 후 이 포트를 호출한다.
+    지금 동기로 만들면 그때 전부 다시 쓰게 된다 (D-008).
+    """
+
+    @property
+    def name(self) -> str:
+        """저장 시 `source` 컬럼에 기록될 벤더 식별자. 예: "stooq", "alpaca".
+
+        벤더가 여럿이므로 이게 없으면 나중에 "이 구간 데이터가 왜 이상하지"를
+        추적할 수 없다 (D-009).
+        """
+        ...
+
+    def supports(self, tf: Timeframe) -> bool:
+        """이 벤더가 해당 타임프레임을 주는지. Stooq 는 일봉만 준다."""
+        ...
+
+    async def fetch(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]:
+        """`[start, end)` 구간의 봉. **수정주가 기준**이며 ts 오름차순이다.
+
+        구간에 데이터가 없으면 빈 리스트를 돌려준다(예외가 아니다).
+        휴장일이나 상장 전 구간에 데이터가 없는 것은 정상이기 때문이다.
+        """
+        ...
+
+
+@runtime_checkable
 class BarRepository(Protocol):
     """봉 저장소. DuckDB + Parquet 구현이 이 뒤에 있다."""
 
     def load(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]: ...
 
-    def upsert(self, bars: Iterable[Bar]) -> int: ...
+    def upsert(self, bars: Iterable[Bar], source: str) -> int:
+        """봉을 저장하고 저장된 개수를 돌려준다.
+
+        `source` 를 `Bar` 가 아니라 인자로 받는 이유: "이 봉을 어느 벤더에서 받았나"는
+        도메인의 속성이 아니라 **이번 수집의 속성**이다. 한 번의 호출은 한 벤더에서 온다.
+        `ingested_at` 은 저장소가 직접 기록한다 (SPEC §4.4).
+        """
+        ...
 
     def last_ts(self, symbol: str, tf: Timeframe) -> datetime | None:
         """마지막으로 저장된 봉의 시작 시각. 증분 수집의 기준점이다."""
