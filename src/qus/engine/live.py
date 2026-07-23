@@ -157,12 +157,73 @@ class LiveEngine:
         if self._risk is not None:
             self._risk.on_bar()
 
-        # 6. 자산 기록
+        # 6. 자산 기록 + 스냅샷. 봉마다 저장해야 어느 시점에 죽어도 마지막
+        #    마감 봉까지의 상태가 남는다.
         self._curve.append(
             EquityPoint(
                 ts=bar.ts, equity=self._portfolio.equity(marks), cash=self._portfolio.cash_usd
             )
         )
+        self.save_snapshot()
+
+    # ------------------------------------------------------------------
+    # 상태 영속화 (SPEC N4) — 강제 종료 후 재시작 복구
+    # ------------------------------------------------------------------
+    SNAPSHOT_KEY = "live_engine"
+
+    def save_snapshot(self) -> None:
+        """포지션·현금·실현손익을 StateStore 에 남긴다. 봉 처리 뒤마다 불러도 싸다."""
+        if self._state is None:
+            return
+        self._state.save_snapshot(
+            self.SNAPSHOT_KEY,
+            {
+                "cash_usd": self._portfolio.cash_usd,
+                "realized_pnl": self._portfolio.realized_pnl,
+                "positions": {
+                    symbol: {
+                        "qty": position.qty,
+                        "avg_price": position.avg_price,
+                        "opened_at": position.opened_at,
+                    }
+                    # 정렬: 스냅샷 내용까지 결정적으로
+                    for symbol, position in sorted(self._portfolio.positions.items())
+                },
+            },
+        )
+
+    def restore_snapshot(self) -> bool:
+        """저장된 스냅샷이 있으면 포트폴리오를 복원한다. 없으면 False.
+
+        재시작 직후, 봉을 받기 전에 부른다. 복원 후에는 브로커 잔고와의
+        대조(reconciliation)가 따라와야 한다 — 그건 Phase 4 의 몫이다.
+        """
+        if self._state is None:
+            return False
+        data = self._state.load_snapshot(self.SNAPSHOT_KEY)
+        if data is None:
+            return False
+        from qus.core.models import Position  # 지역 import: 순환 없음, 복구 경로 전용
+
+        self._portfolio.cash_usd = data["cash_usd"]  # type: ignore[assignment]
+        self._portfolio.realized_pnl = data["realized_pnl"]  # type: ignore[assignment]
+        self._portfolio.positions.clear()
+        positions = data.get("positions")
+        assert isinstance(positions, dict)
+        for symbol, raw in positions.items():
+            assert isinstance(raw, dict)
+            self._portfolio.positions[symbol] = Position(
+                symbol=symbol,
+                qty=raw["qty"],
+                avg_price=raw["avg_price"],
+                opened_at=raw["opened_at"],
+            )
+        log.info(
+            "portfolio restored from snapshot",
+            cash=str(self._portfolio.cash_usd),
+            positions=len(self._portfolio.positions),
+        )
+        return True
 
     # ------------------------------------------------------------------
     def result(self) -> BacktestResult:

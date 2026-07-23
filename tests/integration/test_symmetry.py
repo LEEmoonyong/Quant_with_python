@@ -222,3 +222,66 @@ def test_대칭성_테스트가_실제로_잡는지_확인():
     b = _backtest_engine(False).run(make_bars(step_size="3"))
     assert a.fill_count > 0 and b.fill_count > 0
     assert a.digest() != b.digest()
+
+
+# ----------------------------------------------------------------------
+# 재시작 복구 (Phase 3 DoD: 강제 종료 후 포지션 복구)
+# ----------------------------------------------------------------------
+async def test_강제_종료_후_재시작하면_포지션이_복구된다(tmp_path):
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+
+    bars = make_bars()
+    half = bars[: len(bars) // 2]
+
+    # 1차 실행: 절반까지 돌리다 "죽는다" (close 없이 버린다)
+    store = SqliteStateStore(tmp_path / "state.sqlite")
+    engine1 = LiveEngine(
+        strategy(),
+        SimBroker(costs=costs()),
+        NumpyIndicators(),
+        initial_cash=CASH,
+        target_weight_pct=WEIGHT,
+        state_store=store,
+    )
+    feed1 = ReplayFeed(bars=half)
+    source1 = TickAggregatedBarSource(feed1, drop_first_partial=False, timer_interval_sec=0)
+    mid_close = half[-1].ts + timedelta(seconds=TF.seconds())
+    r1 = await run_replay_session(engine1, source1, ["AAPL"], TF, feed1.run, flush_at=mid_close)
+    assert r1.fill_count > 0, "복구할 포지션이 없으면 이 테스트는 무의미하다"
+    expected_cash = r1.equity_curve[-1].cash
+    store.close()  # 프로세스 강제 종료 시뮬레이션
+
+    # 2차 실행: 새 프로세스가 같은 DB 로 복구한다
+    store2 = SqliteStateStore(tmp_path / "state.sqlite")
+    engine2 = LiveEngine(
+        strategy(),
+        SimBroker(costs=costs()),
+        NumpyIndicators(),
+        initial_cash=CASH,
+        target_weight_pct=WEIGHT,
+        state_store=store2,
+    )
+    assert engine2.restore_snapshot() is True
+    assert engine2._portfolio.cash_usd == expected_cash
+    assert engine2._portfolio.realized_pnl == r1.realized_pnl
+    # 1차가 들고 죽은 포지션이 그대로 살아난다 (Decimal 정밀도 포함)
+    p1 = {s: (p.qty, p.avg_price) for s, p in engine1._portfolio.positions.items()}
+    p2 = {s: (p.qty, p.avg_price) for s, p in engine2._portfolio.positions.items()}
+    assert p1 == p2
+    store2.close()
+
+
+async def test_스냅샷이_없으면_복구는_False_다(tmp_path):
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+
+    store = SqliteStateStore(tmp_path / "state.sqlite")
+    engine = LiveEngine(
+        strategy(),
+        SimBroker(costs=costs()),
+        NumpyIndicators(),
+        initial_cash=CASH,
+        target_weight_pct=WEIGHT,
+        state_store=store,
+    )
+    assert engine.restore_snapshot() is False
+    store.close()
