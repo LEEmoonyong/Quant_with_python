@@ -67,6 +67,15 @@ class BacktestResult:
     equity_curve: Sequence[EquityPoint]
     rejections: Sequence[Rejection] = field(default_factory=tuple)
 
+    realized_pnl: Decimal = Decimal(0)
+    """Portfolio 가 계산한 **권위 있는** 누적 실현손익 (수수료 포함).
+
+    리포트 계층이 체결 목록으로 손익을 다시 계산하면 평단 규칙(FIFO vs 평균단가,
+    매수 수수료를 원가로 볼지 비용으로 볼지)이 갈려 같은 백테스트에 두 개의
+    손익 숫자가 생긴다. 서로 다른 두 숫자는 하나의 부정확한 숫자보다 나쁘다.
+    엔진이 Portfolio 의 값을 그대로 실어 보내고, 소비자는 이걸 쓴다.
+    """
+
     @property
     def total_return_pct(self) -> Decimal:
         """총수익률(%). 비용이 이미 반영된 자산 기준이다.
