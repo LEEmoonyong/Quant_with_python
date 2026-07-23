@@ -38,11 +38,11 @@
 - [x] `src/qus/adapters/store/duckdb_repo.py`: `BarRepository` 구현 (Parquet 파티션 쓰기/읽기, `source`·`ingested_at` 포함)
 - [x] `src/qus/adapters/data/stooq_rest.py`: **깊은 과거 일봉 백필** (키 불필요, 수정주가) (D-009)
 - [x] `src/qus/adapters/data/vendor_rest.py`: Alpaca REST로 최근 일봉/분봉 백필 (페이지네이션, 재시도, 레이트리밋)
-- [ ] **벤더 교차검증 스크립트**: 겹치는 구간의 종가 비교, 괴리 리포트 (D-009)
-- [ ] `src/qus/cli.py data sync` 명령: 심볼 리스트 × 타임프레임 증분 수집
+- [x] **벤더 교차검증 스크립트**: 겹치는 구간의 종가 비교, 괴리 리포트 (D-009)
+- [x] `src/qus/cli.py data sync` 명령: 심볼 리스트 × 타임프레임 증분 수집
 - [ ] 데이터 무결성 검증: 중복 ts, 역순 ts, 이상 갭 탐지 → `gaps` 테이블 기록
 - [ ] 수정주가 처리 (분할/배당) + `BarRepository.resync_adjusted(symbol)` 주 1회 (D-008)
-- [ ] 유니버스 정의: S&P500 + 나스닥100 심볼 리스트를 `config/universe.yaml`로 관리
+- [x] 유니버스 정의: S&P500 + 나스닥100 심볼 리스트를 `config/universe.yaml`로 관리
 
 **DoD**: AAPL 일봉 10년치가 로컬에 저장되고 재실행 시 증분만 받는다. 임의 구간 `load()`가 500ms 이내.
 **저장된 각 봉에 `source` 컬럼이 있으며, 두 벤더가 겹치는 구간에서 종가가 0.5% 이내로 일치한다.** (D-009)
