@@ -40,8 +40,8 @@
 - [x] `src/qus/adapters/data/vendor_rest.py`: Alpaca REST로 최근 일봉/분봉 백필 (페이지네이션, 재시도, 레이트리밋)
 - [x] **벤더 교차검증 스크립트**: 겹치는 구간의 종가 비교, 괴리 리포트 (D-009)
 - [x] `src/qus/cli.py data sync` 명령: 심볼 리스트 × 타임프레임 증분 수집
-- [ ] 데이터 무결성 검증: 중복 ts, 역순 ts, 이상 갭 탐지 → `gaps` 테이블 기록
-- [ ] 수정주가 처리 (분할/배당) + `BarRepository.resync_adjusted(symbol)` 주 1회 (D-008)
+- [x] 데이터 무결성 검증: 중복 ts, 역순 ts, 이상 갭 탐지 → `gaps` 테이블 기록
+- [x] 수정주가 처리 (분할/배당) + `BarRepository.resync_adjusted(symbol)` 주 1회 (D-008)
 - [x] 유니버스 정의: S&P500 + 나스닥100 심볼 리스트를 `config/universe.yaml`로 관리
 
 **DoD**: AAPL 일봉 10년치가 로컬에 저장되고 재실행 시 증분만 받는다. 임의 구간 `load()`가 500ms 이내.
@@ -51,10 +51,10 @@
 
 ## Phase 2 — 백테스트 + 리서치 (예상 5~7일)
 
-- [ ] `src/qus/adapters/indicators/numpy_set.py`: `IndicatorSet` **기본 구현** (numpy만, 와일더 스무딩) (D-010)
-- [ ] `src/qus/adapters/indicators/talib_set.py`: optional extra 구현 + **두 구현 출력 `1e-9` 이내 일치 교차검증 테스트** (미설치 시 skip)
-- [ ] `src/qus/core/strategy/base.py` (ABC) + `sma_cross.py`, `rsi_reversion.py`
-- [ ] `src/qus/core/portfolio.py`, `src/qus/core/sizing.py` (결과가 항상 `Decimal` 임을 테스트, D-007)
+- [x] `src/qus/adapters/indicators/numpy_set.py`: `IndicatorSet` **기본 구현** (numpy만, 와일더 스무딩) (D-010)
+- [x] `src/qus/adapters/indicators/talib_set.py`: optional extra 구현 + **두 구현 출력 `1e-9` 이내 일치 교차검증 테스트** (미설치 시 skip)
+- [x] `src/qus/core/strategy/base.py` (ABC) + `sma_cross.py`, `rsi_reversion.py`
+- [x] `src/qus/core/portfolio.py`, `src/qus/core/sizing.py` (결과가 항상 `Decimal` 임을 테스트, D-007)
 - [ ] `src/qus/adapters/broker/sim_broker.py`: ARCHITECTURE §9 체결 모델대로 구현
 - [ ] `src/qus/engine/backtest.py`: 봉 루프, look-ahead 차단 검증 테스트 포함
 - [ ] `src/qus/research/report.py`: QuantStats HTML 리포트 (CAGR/Sharpe/MDD/승률/거래내역)

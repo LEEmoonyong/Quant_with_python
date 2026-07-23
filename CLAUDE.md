@@ -87,6 +87,6 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 1 진행 중** (데이터 파이프라인). 테스트 405개 통과.
-완료: Phase 0 전부 + 캘린더/저장소/벤더 3종/교차검증/CLI data sync/유니버스.
-다음: 무결성 검증(gaps) → 수정주가 재조정. 둘 다 duckdb_repo 를 고치므로 순차 진행.
+**Phase: 2 진행 중** (백테스트·리서치). 테스트 592개 통과.
+완료: Phase 0·1 전부 + 지표 2종(TA-Lib 교차검증 통과)·전략 2종·Portfolio·sizing.
+다음: SimBroker → BacktestEngine → 리포트/스윕. 여기서부터 합류 지점이라 순차 진행.
