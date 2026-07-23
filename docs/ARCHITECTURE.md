@@ -364,7 +364,28 @@ class Strategy(ABC):
     def on_fill(self, fill: Fill, ctx: StrategyContext) -> None: ...
 ```
 
-`StrategyContext`는 읽기 전용 뷰: 현재 포지션, 계좌 자산, 인디케이터 세트, 파라미터 dict.
+`StrategyContext`(`src/qus/core/strategy/context.py`)는 읽기 전용 뷰다. **전략이 볼 수 있는 것의 전부**이며 브로커·피드·저장소는 여기 없다.
+
+```python
+@dataclass(frozen=True, slots=True)
+class StrategyContext:
+    now: datetime                      # 현재 시각(UTC)
+    history: Sequence[Bar]             # 워밍업 포함, 현재 봉까지만
+    positions: Mapping[str, Position]
+    equity_usd: Decimal                # 현금 + 평가액. 사이징 비중의 분모
+    cash_usd: Decimal
+    indicators: IndicatorSet           # numpy/TA-Lib 중 어느 쪽인지 전략은 모른다
+    params: Mapping[str, object]       # config/strategies/{name}.yaml
+
+    def position_of(self, symbol) -> Position | None: ...
+    def closes(self) -> list[Decimal]: ...          # IndicatorSet 입력용
+    def bars_since(self, ts) -> list[Bar]: ...      # 미래 요청 시 LookAheadError
+    @property
+    def current_bar(self) -> Bar | None: ...
+```
+
+**look-ahead 차단은 자료구조로 한다.** `history` 에 미래 봉이 애초에 담기지 않으므로
+전략이 미래를 볼 수 없다. 테스트는 언젠가 뚫리지만 없는 데이터는 볼 수 없다.
 **전략이 주문을 직접 내지 않는다. `Signal`만 반환한다.** 주문 변환은 `sizing` + `RiskManager` + Engine의 책임.
 
 ---
