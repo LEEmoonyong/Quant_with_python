@@ -20,6 +20,7 @@
 | `docs/ROADMAP.md` | 다음에 뭘 할지 정할 때. Phase 순서 준수 |
 | `docs/DECISIONS.md` | **항상 우선.** 다른 문서와 충돌하면 이쪽이 정답 |
 | `docs/KIS_NOTES.md` | KIS API 어댑터를 건드릴 때 |
+| `docs/PHASE4_HANDOFF.md` | **Phase 4 를 시작할 때 반드시.** 물어볼 KIS 스펙 목록·진행 순서·멈춤 지점 |
 | `.env.example` | 환경변수 키 이름 확인 |
 
 ## 2. 절대 규칙 (위반 시 되돌릴 것)
@@ -91,5 +92,5 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 **Phase: 3 완료** (실행 엔진·리스크). 테스트 871개 통과.
 **대칭성 테스트 통과** — BacktestEngine 과 LiveEngine+ReplayFeed 의 거래 내역이
 digest 수준에서 완전히 일치 (리스크 포함/미포함 양쪽). 강제 종료 후 복구 검증됨.
-다음: Phase 4 (KIS 연동·페이퍼). **사용자 승인 필요** — Manual 모드 전환,
-KIS 스펙은 docs/KIS_NOTES.md 에 없으면 추측 금지.
+다음: Phase 4 (KIS 연동·페이퍼). **새 세션에서 `docs/PHASE4_HANDOFF.md` 를 읽고 시작한다.**
+사용자 승인 필요, Manual 모드 전환, KIS 스펙은 KIS_NOTES.md 에 없으면 추측 금지.
