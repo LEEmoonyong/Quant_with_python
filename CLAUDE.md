@@ -88,7 +88,8 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 2 완료** (백테스트·리서치). 테스트 765개 통과.
-AAPL 10년 실데이터 백테스트 검증됨: 체결 49건, 샤프 0.74, 2회 실행 digest 일치.
-다음: Phase 3 (실행 엔진·리스크). 핵심은 **대칭성 테스트** —
-BacktestEngine 과 LiveEngine+ReplayFeed 의 거래 내역이 일치해야 한다.
+**Phase: 3 완료** (실행 엔진·리스크). 테스트 871개 통과.
+**대칭성 테스트 통과** — BacktestEngine 과 LiveEngine+ReplayFeed 의 거래 내역이
+digest 수준에서 완전히 일치 (리스크 포함/미포함 양쪽). 강제 종료 후 복구 검증됨.
+다음: Phase 4 (KIS 연동·페이퍼). **사용자 승인 필요** — Manual 모드 전환,
+KIS 스펙은 docs/KIS_NOTES.md 에 없으면 추측 금지.

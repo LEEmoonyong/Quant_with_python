@@ -67,15 +67,15 @@
 
 ## Phase 3 — 실행 엔진 + 리스크 (예상 5~7일)
 
-- [ ] `src/qus/core/aggregator.py`: BarAggregator (부분 봉 폐기, 타이머 기반 강제 마감, 빈 봉 처리)
-- [ ] `src/qus/core/risk.py`: SPEC §5 규칙 **8개** 전부 구현 (AND 조건, 거부 사유 구조화 로그) (D-006)
-- [ ] `src/qus/adapters/data/tick_bar_source.py`: `TickAggregatedBarSource` (M1~H1) (D-008)
-- [ ] `src/qus/adapters/data/scheduled_bar_source.py`: `ScheduledBarSource` (D1/W1) — 폐장 감지 + 지연 후 벤더 일봉 조회 (D-008)
-- [ ] `src/qus/engine/events.py`: EventBus (asyncio)
-- [ ] `src/qus/engine/live.py`: LiveEngine 골격 (`BarSource` 포트만 안다. 아직 실브로커 없음)
-- [ ] `src/qus/adapters/data/replay_feed.py`: 과거 봉/틱을 실시간처럼 흘리는 피드
-- [ ] `src/qus/adapters/store/sqlite_state.py`: StateStore 구현
-- [ ] **대칭성 검증 테스트**: BacktestEngine vs LiveEngine+ReplayFeed 거래 내역 일치
+- [x] `src/qus/core/aggregator.py`: BarAggregator (부분 봉 폐기, 타이머 기반 강제 마감, 빈 봉 처리)
+- [x] `src/qus/core/risk.py`: SPEC §5 규칙 **8개** 전부 구현 (AND 조건, 거부 사유 구조화 로그) (D-006)
+- [x] `src/qus/adapters/data/tick_bar_source.py`: `TickAggregatedBarSource` (M1~H1) (D-008)
+- [x] `src/qus/adapters/data/scheduled_bar_source.py`: `ScheduledBarSource` (D1/W1) — 폐장 감지 + 지연 후 벤더 일봉 조회 (D-008)
+- [x] `src/qus/engine/events.py`: EventBus (asyncio)
+- [x] `src/qus/engine/live.py`: LiveEngine 골격 (`BarSource` 포트만 안다. 아직 실브로커 없음)
+- [x] `src/qus/adapters/data/replay_feed.py`: 과거 봉/틱을 실시간처럼 흘리는 피드
+- [x] `src/qus/adapters/store/sqlite_state.py`: StateStore 구현
+- [x] **대칭성 검증 테스트**: BacktestEngine vs LiveEngine+ReplayFeed 거래 내역 일치
 
 **DoD**: 위 대칭성 테스트가 통과. 킬스위치·일일손실한도 각각의 단위 테스트 존재. 프로세스 강제 종료 후 재시작 시 포지션 복구.
 **`ScheduledBarSource` 의 D1 경로 테스트 통과** — 폐장 감지 → 지연 → 벤더 조회 → `is_final=True` 발행 (D-008).
