@@ -26,7 +26,7 @@
 
 import os
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -38,9 +38,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
 
-from qus.core.clock import ensure_utc
+from qus.adapters.store.gaps import REASON_NO_BAR, Gap
+from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
 from qus.core.errors import DataError, DataIntegrityError
 from qus.core.models import Bar, Timeframe
+from qus.core.ports import MarketCalendar
 
 log = structlog.get_logger(__name__)
 
@@ -63,6 +65,18 @@ _SCHEMA = pa.schema(
     ]
 )
 
+# 결측 봉 기록 (SPEC §4.4). 봉 파티션과 같은 이유로 Parquet 이다 —
+# DuckDB 연결은 기본이 인메모리라 테이블에 적으면 프로세스와 함께 사라진다.
+_GAP_SCHEMA = pa.schema(
+    [
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("tf", pa.string(), nullable=False),
+        pa.field("missing_ts", _TS_TYPE, nullable=False),
+        pa.field("detected_at", _TS_TYPE, nullable=False),
+        pa.field("reason", pa.string(), nullable=False),
+    ]
+)
+
 # 심볼은 디렉터리 이름이 되므로 경로로 해석될 수 있는 문자를 막는다.
 _ALLOWED_SYMBOL_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 
@@ -77,13 +91,31 @@ class DuckDBBarRepository:
     스레드 안전하지 않다. 수집기는 프로세스 하나에서 순차 실행한다.
     """
 
-    def __init__(self, parquet_root: Path | str, duckdb_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        parquet_root: Path | str,
+        duckdb_path: Path | str | None = None,
+        *,
+        calendar: MarketCalendar | None = None,
+        gaps_path: Path | str | None = None,
+    ) -> None:
         """`parquet_root` 아래에 파티션을 만든다.
 
         `duckdb_path` 를 주면 그 파일에 연결한다(`data/qus.duckdb`). 기본값은
         인메모리 — 조회 자체는 Parquet 위에서 일어나므로 영속 DB 가 필요 없다.
+
+        `calendar` 는 **주입받는다.** 저장소가 캘린더를 직접 만들면 테스트가
+        휴장일 데이터에 묶이고, 어느 구현이 쓰였는지 호출부에서 알 수 없게 된다.
+        없으면 `detect_gaps` 가 달력 기반 탐지를 건너뛴다.
+
+        `gaps_path` 기본값은 `{parquet_root}/../gaps.parquet`, 즉 `{DATA_DIR}/gaps.parquet`
+        이다 (SPEC §4.4 의 `data/` 배치).
         """
         self._root = Path(parquet_root)
+        self._calendar = calendar
+        self._gaps_path = (
+            Path(gaps_path) if gaps_path is not None else self._root.parent / "gaps.parquet"
+        )
         try:
             self._con = duckdb.connect(str(duckdb_path) if duckdb_path is not None else ":memory:")
             # DuckDB 는 기본적으로 로컬 시간대로 타임스탬프를 돌려준다.
@@ -182,11 +214,143 @@ class DuckDBBarRepository:
         """수정주가 재조정. **Phase 1 후속 태스크**에서 구현한다.
 
         분할·배당이 발생하면 과거 봉 전체의 `adj_close` 가 바뀌므로 벤더에서
-        전 구간을 다시 받아 덮어써야 한다 (D-008). 벤더 어댑터가 아직 없어
-        지금 구현하면 추측이 되므로 비워 둔다.
+        전 구간을 다시 받아 덮어써야 한다 (D-008).
         """
-        raise NotImplementedError(
-            "resync_adjusted 는 Phase 1 후속 태스크에서 구현한다 (벤더 어댑터 필요)"
+        raise NotImplementedError("resync_adjusted 는 Phase 1 후속 태스크에서 구현한다")
+
+    # ------------------------------------------------------------------
+    # 무결성 검증 / 결측 봉 (SPEC §4.4)
+    # ------------------------------------------------------------------
+    def verify_integrity(self, symbol: str, tf: Timeframe) -> int:
+        """저장된 봉의 ts 가 오름차순이고 중복이 없는지 검사하고 봉 수를 돌려준다.
+
+        쓰기 경로(`upsert`)는 ts 로 병합·정렬하므로 이 규칙을 스스로 깨지 않는다.
+        검사가 필요한 이유는 파티션 파일이 **다른 도구나 이전 버전의 손에서도**
+        만들어질 수 있기 때문이다. 깨진 순서를 조용히 읽으면 지표가 뒤섞인다.
+        """
+        sym = _normalize_symbol(symbol)
+        total = 0
+        previous: datetime | None = None
+        for path in self._all_files(sym, tf):
+            rows = self._query(
+                "SELECT ts FROM read_parquet(?)",
+                [[path]],
+                context=f"verify {sym}/{tf.value}",
+            )
+            stamps = [_to_utc(row[0]) for row in rows]
+            for ts in stamps:
+                if previous is not None and ts <= previous:
+                    kind = "중복" if ts == previous else "역순"
+                    raise DataIntegrityError(
+                        f"{kind} ts 다: {sym}/{tf.value} {ts.isoformat()} "
+                        f"(직전 {previous.isoformat()}) — {path}"
+                    )
+                previous = ts
+            total += len(stamps)
+        return total
+
+    def detect_gaps(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Gap]:
+        """`[start, end)` 구간에서 "거래일인데 봉이 없는" 자리를 찾는다. **기록하지 않는다.**
+
+        탐지 범위는 요청 구간과 **저장된 첫 봉~마지막 봉**의 교집합이다. 그 바깥은
+        상장 전이거나 아직 수집하지 않은 구간이라 "결측"과 구별할 수 없다.
+        비어 있는 것이 정상인 구간을 결측이라 부르면 경보가 무의미해진다.
+
+        캘린더가 주입되지 않았으면 탐지를 건너뛰고 그 사실을 로그에 남긴다 —
+        휴장일을 모르는 채로 추측하면 주말·공휴일이 전부 결측이 된다.
+        """
+        sym = _normalize_symbol(symbol)
+        start = ensure_utc(start)
+        end = ensure_utc(end)
+        if start >= end:
+            return []
+
+        if self._calendar is None:
+            log.warning(
+                "gap detection skipped: no market calendar injected",
+                symbol=sym,
+                tf=tf.value,
+            )
+            return []
+
+        # 검증이 먼저다. 순서가 깨진 파일 위에서 셈한 결측은 의미가 없다.
+        self.verify_integrity(sym, tf)
+
+        first = self._first_ts(sym, tf)
+        last = self.last_ts(sym, tf)
+        if first is None or last is None:
+            log.info("gap detection skipped: no stored bars", symbol=sym, tf=tf.value)
+            return []
+
+        lower = max(start, first)
+        upper = min(end, next_bar_open(last, tf))
+        if lower >= upper:
+            return []
+
+        expected = self._expected_ts(tf, lower, upper)
+        if expected is None:
+            log.warning("gap detection skipped: unsupported timeframe", symbol=sym, tf=tf.value)
+            return []
+
+        stored = {bar.ts for bar in self.load(sym, tf, lower, upper)}
+        detected_at = datetime.now(UTC)
+        gaps = [
+            Gap(
+                symbol=sym,
+                tf=tf,
+                missing_ts=ts,
+                detected_at=detected_at,
+                reason=REASON_NO_BAR,
+            )
+            for ts in expected
+            if ts not in stored
+        ]
+        if gaps:
+            log.warning(
+                "missing bars detected",
+                symbol=sym,
+                tf=tf.value,
+                missing=len(gaps),
+                first_missing=gaps[0].missing_ts.isoformat(),
+                last_missing=gaps[-1].missing_ts.isoformat(),
+            )
+        return gaps
+
+    def record_gaps(self, gaps: Iterable[Gap]) -> int:
+        """결측 기록을 `gaps.parquet` 에 남기고 기록한 개수를 돌려준다.
+
+        **결측을 채우지 않는다.** 여기서 하는 일은 "여기가 비어 있다"는 사실을
+        적는 것뿐이다. 같은 `(symbol, tf, missing_ts)` 를 다시 기록하면 행이
+        늘지 않고 `detected_at`/`reason` 만 최신으로 갱신된다.
+        """
+        incoming = {(g.symbol, g.tf, g.missing_ts): g for g in gaps}
+        if not incoming:
+            return 0
+
+        merged = {(g.symbol, g.tf, g.missing_ts): g for g in self._read_gaps()}
+        merged.update(incoming)
+        ordered = [merged[key] for key in sorted(merged, key=lambda k: (k[0], k[1].value, k[2]))]
+
+        table = pa.table(
+            {
+                "symbol": pa.array([g.symbol for g in ordered], pa.string()),
+                "tf": pa.array([g.tf.value for g in ordered], pa.string()),
+                "missing_ts": pa.array([g.missing_ts for g in ordered], _TS_TYPE),
+                "detected_at": pa.array([g.detected_at for g in ordered], _TS_TYPE),
+                "reason": pa.array([g.reason for g in ordered], pa.string()),
+            },
+            schema=_GAP_SCHEMA,
+        )
+        _atomic_write(table, self._gaps_path)
+        log.info("gaps recorded", recorded=len(incoming), total=len(ordered))
+        return len(incoming)
+
+    def load_gaps(self, symbol: str, tf: Timeframe) -> list[Gap]:
+        """기록된 결측을 `missing_ts` 오름차순으로 돌려준다."""
+        sym = _normalize_symbol(symbol)
+        return sorted(
+            (g for g in self._read_gaps() if g.symbol == sym and g.tf is tf),
+            key=lambda g: g.missing_ts,
         )
 
     # ------------------------------------------------------------------
@@ -232,6 +396,74 @@ class DuckDBBarRepository:
                 # 연도가 아닌 파일명은 우리 파티션이 아니다. 조용히 건너뛴다.
                 continue
         return [path for _, path in sorted(years)]
+
+    def _first_ts(self, symbol: str, tf: Timeframe) -> datetime | None:
+        """가장 오래된 봉의 시작 시각. 저장된 봉이 없으면 None."""
+        for path in self._all_files(symbol, tf):
+            rows = self._query(
+                "SELECT min(ts) FROM read_parquet(?)",
+                [[path]],
+                context=f"first_ts {symbol}/{tf.value}",
+            )
+            value = rows[0][0] if rows else None
+            if value is not None:
+                return _to_utc(value)
+        return None
+
+    def _expected_ts(self, tf: Timeframe, start: datetime, end: datetime) -> list[datetime] | None:
+        """`[start, end)` 안에 있어야 할 봉 시작 시각. 지원하지 않는 tf 면 None.
+
+        - D1: 거래일 하나당 그 날 UTC 자정 봉 하나 (`floor_to_timeframe` 의 D1 규약).
+        - 장중 봉: 세션 개장~폐장을 봉 길이로 나눈 격자. 개장 시각이 격자에
+          정렬되지 않는 H1 같은 경우를 위해 개장 시각을 내림해서 시작한다.
+        - W1: 주 경계와 거래주의 대응이 애매해 여기서 추측하지 않는다.
+        """
+        calendar = self._calendar
+        if calendar is None or tf is Timeframe.W1:
+            return None
+
+        sessions = calendar.sessions_between(start.date(), (end - timedelta(microseconds=1)).date())
+        expected: list[datetime] = []
+        for day in sessions:
+            if tf is Timeframe.D1:
+                expected.append(datetime(day.year, day.month, day.day, tzinfo=UTC))
+                continue
+            bounds = calendar.session_bounds(day)
+            if bounds is None:
+                continue
+            session_open, session_close = bounds
+            ts = floor_to_timeframe(session_open, tf)
+            step = timedelta(seconds=tf.seconds())
+            while ts < session_close:
+                expected.append(ts)
+                ts += step
+        return [ts for ts in expected if start <= ts < end]
+
+    def _read_gaps(self) -> list[Gap]:
+        """`gaps.parquet` 전체를 읽는다. 파일이 없으면 빈 리스트."""
+        if not self._gaps_path.is_file():
+            return []
+        try:
+            table = pq.read_table(self._gaps_path, schema=_GAP_SCHEMA)
+        except (pa.ArrowException, OSError) as exc:
+            raise DataError(f"gaps read failed: {self._gaps_path}") from exc
+
+        out: list[Gap] = []
+        for row in table.to_pylist():
+            try:
+                tf = Timeframe(str(row["tf"]))
+            except ValueError as exc:
+                raise DataIntegrityError(f"알 수 없는 타임프레임이다: {row['tf']!r}") from exc
+            out.append(
+                Gap(
+                    symbol=str(row["symbol"]),
+                    tf=tf,
+                    missing_ts=_to_utc(row["missing_ts"]),
+                    detected_at=_to_utc(row["detected_at"]),
+                    reason=str(row["reason"]),
+                )
+            )
+        return out
 
     def _scalar_at(
         self, symbol: str, tf: Timeframe, ts: datetime, column: str
@@ -297,14 +529,7 @@ class DuckDBBarRepository:
             schema=_SCHEMA,
         )
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".parquet.tmp")
-        try:
-            pq.write_table(table, tmp)
-            os.replace(tmp, path)
-        except (pa.ArrowException, OSError) as exc:
-            tmp.unlink(missing_ok=True)
-            raise DataError(f"parquet write failed: {path}") from exc
+        _atomic_write(table, path)
 
     def _read_existing(self, path: Path) -> list[tuple[datetime, tuple[Bar, str, datetime]]]:
         """기존 연도 파일을 (ts, (Bar, source, ingested_at)) 로 읽어 온다."""
@@ -320,6 +545,24 @@ class DuckDBBarRepository:
             bar = _make_bar(symbol, tf, ts, row)
             out.append((ts, (bar, str(row["source"]), _to_utc(row["ingested_at"]))))
         return out
+
+
+# ----------------------------------------------------------------------
+# 쓰기 / 실행 헬퍼
+# ----------------------------------------------------------------------
+def _atomic_write(table: pa.Table, path: Path) -> None:
+    """임시 파일에 쓰고 `os.replace` 로 바꿔치기한다.
+
+    쓰다 죽어도 반쪽짜리 파일이 남지 않는다.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        pq.write_table(table, tmp)
+        os.replace(tmp, path)
+    except (pa.ArrowException, OSError) as exc:
+        tmp.unlink(missing_ok=True)
+        raise DataError(f"parquet write failed: {path}") from exc
 
 
 # ----------------------------------------------------------------------
@@ -350,8 +593,7 @@ def _price_str(bar: Bar, column: str) -> str:
     """가격·수량을 문자열로. `adj_close` 는 지금은 종가와 같다.
 
     벤더가 주는 과거 일봉이 이미 수정주가 기준이기 때문이다
-    (`BarVendor.fetch` 규약, D-009). 원주가와 수정주가를 분리해 보관하는 것은
-    `resync_adjusted` 와 함께 오는 후속 태스크다.
+    (`BarVendor.fetch` 규약, D-009).
     """
     if column == "adj_close":
         return str(bar.close)

@@ -11,6 +11,7 @@ from decimal import Decimal
 import pytest
 
 from qus.adapters.store.duckdb_repo import DuckDBBarRepository
+from qus.adapters.store.gaps import Gap
 from qus.core.errors import DataError, DataIntegrityError
 from qus.core.models import Bar, Timeframe
 
@@ -326,6 +327,182 @@ def test_corrupt_parquet_raises_data_error(tmp_path, repo):
     (tmp_path / "parquet" / "AAPL" / "1d" / "2024.parquet").write_bytes(b"not parquet")
     with pytest.raises(DataError):
         repo.load("AAPL", Timeframe.D1, D0, D0 + timedelta(days=1))
+
+
+# ----------------------------------------------------------------------
+# 무결성 검증 — verify_integrity
+# ----------------------------------------------------------------------
+def test_verify_integrity_counts_stored_bars(repo):
+    days = [D0 + timedelta(days=i) for i in range(4)]
+    repo.upsert([make_bar(ts) for ts in days], source="stooq")
+    assert repo.verify_integrity("AAPL", Timeframe.D1) == 4
+
+
+def test_verify_integrity_detects_duplicate_ts_in_file(tmp_path, repo):
+    """외부에서 쓴 파일에 중복 ts 가 있으면 조용히 통과시키지 않는다."""
+    import pyarrow.parquet as pq
+
+    repo.upsert([make_bar(D0)], source="stooq")
+    path = tmp_path / "parquet" / "AAPL" / "1d" / "2024.parquet"
+    table = pq.read_table(path)
+    pq.write_table(pa_concat(table), path)
+
+    with pytest.raises(DataIntegrityError):
+        repo.verify_integrity("AAPL", Timeframe.D1)
+
+
+def test_verify_integrity_detects_descending_ts(tmp_path, repo):
+    import pyarrow.parquet as pq
+
+    days = [D0 + timedelta(days=i) for i in range(3)]
+    repo.upsert([make_bar(ts) for ts in days], source="stooq")
+    path = tmp_path / "parquet" / "AAPL" / "1d" / "2024.parquet"
+    table = pq.read_table(path)
+    reversed_table = table.take(list(reversed(range(table.num_rows))))
+    pq.write_table(reversed_table, path)
+
+    with pytest.raises(DataIntegrityError):
+        repo.verify_integrity("AAPL", Timeframe.D1)
+
+
+def pa_concat(table):
+    """같은 테이블을 두 번 이어 붙여 중복 ts 를 만든다."""
+    import pyarrow as pa
+
+    return pa.concat_tables([table, table])
+
+
+# ----------------------------------------------------------------------
+# 결측 봉 탐지 (gaps)
+# ----------------------------------------------------------------------
+# 2024-01-02(화) ~ 2024-01-08(월). 1/6·1/7 은 주말이라 거래일이 아니다.
+JAN = {d: datetime(2024, 1, d, tzinfo=UTC) for d in range(2, 12)}
+
+
+@pytest.fixture
+def repo_with_calendar(tmp_path):
+    from tests.fakes.fixed_calendar import FixedCalendar
+
+    r = DuckDBBarRepository(tmp_path / "parquet", calendar=FixedCalendar())
+    yield r
+    r.close()
+
+
+def test_missing_trading_day_is_detected_as_gap(repo_with_calendar):
+    repo = repo_with_calendar
+    repo.upsert([make_bar(JAN[2]), make_bar(JAN[3]), make_bar(JAN[5])], source="stooq")
+
+    gaps = repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[8])
+    assert [g.missing_ts for g in gaps] == [JAN[4]]
+    assert gaps[0].symbol == "AAPL"
+    assert gaps[0].tf is Timeframe.D1
+    assert gaps[0].reason == "no_bar"
+    assert gaps[0].detected_at.utcoffset() == timedelta(0)
+
+
+def test_holidays_and_weekends_are_not_gaps(tmp_path):
+    """주말(1/6·1/7)과 휴장일(1/4)에 봉이 없는 것은 결측이 아니다."""
+    from tests.fakes.fixed_calendar import FixedCalendar
+
+    repo = DuckDBBarRepository(
+        tmp_path / "parquet",
+        calendar=FixedCalendar(holidays=frozenset({JAN[4].date()})),
+    )
+    try:
+        repo.upsert([make_bar(JAN[2]), make_bar(JAN[3]), make_bar(JAN[5])], source="stooq")
+        assert repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[9]) == []
+    finally:
+        repo.close()
+
+
+def test_detect_gaps_ignores_range_outside_stored_coverage(repo_with_calendar):
+    """상장 전·미수집 구간은 결측이 아니다. 저장된 첫 봉~마지막 봉 사이만 본다."""
+    repo = repo_with_calendar
+    repo.upsert([make_bar(JAN[3]), make_bar(JAN[5])], source="stooq")
+
+    gaps = repo.detect_gaps("AAPL", Timeframe.D1, datetime(2023, 1, 1, tzinfo=UTC), JAN[11])
+    assert [g.missing_ts for g in gaps] == [JAN[4]]
+
+
+def test_detect_gaps_without_calendar_returns_empty(repo):
+    repo.upsert([make_bar(JAN[2]), make_bar(JAN[5])], source="stooq")
+    assert repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[6]) == []
+
+
+def test_detect_gaps_on_empty_repository_returns_empty(repo_with_calendar):
+    assert repo_with_calendar.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[9]) == []
+
+
+def test_detect_gaps_finds_intraday_slots(repo_with_calendar):
+    """장중 봉은 세션 안의 봉 격자와 비교한다 (13:30~20:00 UTC)."""
+    repo = repo_with_calendar
+    session = datetime(2024, 1, 2, 13, 30, tzinfo=UTC)
+    kept = [session, session + timedelta(minutes=5), session + timedelta(minutes=15)]
+    repo.upsert([make_bar(ts, tf=Timeframe.M5) for ts in kept], source="alpaca")
+
+    gaps = repo.detect_gaps("AAPL", Timeframe.M5, session, session + timedelta(minutes=20))
+    assert [g.missing_ts for g in gaps] == [session + timedelta(minutes=10)]
+
+
+def test_detect_gaps_does_not_fill_anything(repo_with_calendar):
+    """탐지는 저장소를 건드리지 않는다. 결측이 봉으로 채워지면 안 된다."""
+    repo = repo_with_calendar
+    repo.upsert([make_bar(JAN[2]), make_bar(JAN[5])], source="stooq")
+    before = repo.load("AAPL", Timeframe.D1, JAN[2], JAN[9])
+
+    gaps = repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[9])
+    repo.record_gaps(gaps)
+
+    after = repo.load("AAPL", Timeframe.D1, JAN[2], JAN[9])
+    assert after == before
+    assert [b.ts for b in after] == [JAN[2], JAN[5]]
+    # 기록된 결측 시각은 저장된 봉에 절대 나타나지 않는다.
+    assert {g.missing_ts for g in gaps}.isdisjoint({b.ts for b in after})
+
+
+# ----------------------------------------------------------------------
+# gaps 기록 / 조회
+# ----------------------------------------------------------------------
+def test_record_and_load_gaps_roundtrip(repo_with_calendar, tmp_path):
+    repo = repo_with_calendar
+    repo.upsert([make_bar(JAN[2]), make_bar(JAN[3]), make_bar(JAN[5])], source="stooq")
+
+    gaps = repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[8])
+    assert repo.record_gaps(gaps) == 1
+    assert (tmp_path / "gaps.parquet").is_file()
+
+    loaded = repo.load_gaps("AAPL", Timeframe.D1)
+    assert loaded == gaps
+
+
+def test_record_gaps_is_idempotent(repo_with_calendar):
+    repo = repo_with_calendar
+    repo.upsert([make_bar(JAN[2]), make_bar(JAN[5])], source="stooq")
+    gaps = repo.detect_gaps("AAPL", Timeframe.D1, JAN[2], JAN[6])
+
+    repo.record_gaps(gaps)
+    repo.record_gaps(gaps)
+    assert len(repo.load_gaps("AAPL", Timeframe.D1)) == len(gaps)
+
+
+def test_load_gaps_is_per_symbol_and_timeframe(repo_with_calendar):
+    repo = repo_with_calendar
+    now = datetime(2024, 6, 1, tzinfo=UTC)
+    repo.record_gaps(
+        [
+            Gap("AAPL", Timeframe.D1, JAN[4], now),
+            Gap("MSFT", Timeframe.D1, JAN[4], now),
+            Gap("AAPL", Timeframe.M5, JAN[4], now),
+        ]
+    )
+    assert [g.symbol for g in repo.load_gaps("AAPL", Timeframe.D1)] == ["AAPL"]
+    assert [g.tf for g in repo.load_gaps("AAPL", Timeframe.M5)] == [Timeframe.M5]
+    assert repo.load_gaps("TSLA", Timeframe.D1) == []
+
+
+def test_record_empty_gap_list_is_noop(repo_with_calendar):
+    assert repo_with_calendar.record_gaps([]) == 0
+    assert repo_with_calendar.load_gaps("AAPL", Timeframe.D1) == []
 
 
 # ----------------------------------------------------------------------
