@@ -63,3 +63,37 @@
 ```
 도메인 URL과 TR ID는 `.env` 의 `KIS_ENV=paper|live` 로 스위치한다(URL 자체는 `config/settings.yaml` 의 `kis.rest`/`kis.ws`에 있다). 환경 스위치는 `.env` 에만 둔다 (D-005).
 코드에 실전 URL을 하드코딩하지 않는다.
+
+## 9. 접근토큰 발급 — 확정 스펙 (인증-001, 포털 문서 실측 2026-07-24)
+
+> 사용자가 KIS 포털 `API 문서 > OAuth인증 > 접근토큰발급(P)[인증-001]` 스크린샷으로 확인.
+> **이 표에 있는 것만 확정이다.** 아래 "미확정" 항목은 여전히 추측 금지.
+
+**엔드포인트**: `POST /oauth2/tokenP` · Format JSON · `Content-Type: application/json; charset=UTF-8`
+(도메인은 §1 표. TR ID 없음.)
+
+**요청 Body**
+
+| 필드 | 값 / 설명 | 길이 |
+|---|---|---|
+| `grant_type` | `"client_credentials"` 고정 | 18 |
+| `appkey` | 발급받은 앱키 | 36 |
+| `appsecret` | 발급받은 앱시크릿 (REST 필드명. 웹소켓 접속키는 `secretkey` 로 **다르다**) | 180 |
+
+**응답 Body**
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `access_token` | String(350) | Bearer 토큰 값 |
+| `token_type` | String | 항상 `"Bearer"`. 헤더에 `"Bearer {access_token}"` 로 넣는다 |
+| `expires_in` | Number | 만료까지 남은 **초**. 문서 예시는 `7776000`(90일)이나 이는 제휴법인 값으로 보인다 — 아래 경고 참조 |
+| `access_token_token_expired` | String(50) | 만료 **일시 문자열**, 형식 `"YYYY-MM-DD HH:MM:SS"` (예: `"2022-08-30 08:10:10"`). 포털 개요 본문에는 오타로 `acess_` 라 적혀 있으나 **실제 응답 필드는 `access_token_token_expired`** |
+
+**유효시간·재발급 제한 (개요 본문)**
+- 일반개인/법인: **유효기간 24시간, 1일 1회 발급 원칙**
+- **갱신발급주기 6시간** — 발급 후 6시간 이내 재호출하면 **직전과 동일한 토큰**을 돌려준다 (`23.4.28~`)
+- → TokenManager 는 `state.sqlite` 캐시를 신뢰하고, 만료 임박(잔여 `token_refresh_margin_sec`=600초) 시에만 재발급한다. **프로세스 재시작마다 재발급 금지** (§3-2). 잦은 호출은 유량·발급제한을 소모하므로 캐시가 1차 방어선이다.
+
+**만료 계산 규칙 (auth.py):**
+1. **`access_token_token_expired` 문자열의 타임존 = KST(UTC+9).** (사용자 확인 2026-07-24.) 문서에 명시는 없으나 KIS 관례이며 사용자가 확정했다. auth.py 는 이 문자열을 `Asia/Seoul` 로 파싱한 뒤 즉시 UTC 로 변환해 저장한다 (규칙 3). naive 로 두면 만료가 9시간 어긋나 "잔여 10분 갱신"이 무의미해진다.
+2. **`expires_in` 실측값은 아직 미확인** — 문서 예시 `7776000`(90일)은 24시간 유효기간과 모순된다(제휴법인 값 혼입 추정). 모의투자 일반계좌 실제 반환값은 첫 호출 로그로 확인. → 그 전까지 만료의 source of truth 는 `access_token_token_expired`(포털 개요가 "이 값으로 관리하라"고 명시). `expires_in` 은 교차검증용.
