@@ -66,7 +66,8 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 - 저장소: **DuckDB + Parquet** (`data/parquet/{symbol}/{tf}/{yyyy}.parquet`)
 - 지표: **`NumpyIndicators` 기본**, TA-Lib은 optional extra (`uv sync --extra talib`). (D-010)
   둘 다 `src/qus/adapters/indicators/` 의 `IndicatorSet` 뒤에 있다. 선택은 `config/settings.yaml` 의 `indicators.impl`.
-- 리서치 스윕: **vectorbt**
+- 리서치 스윕: **자체 `BacktestEngine` 으로 격자 실행** (vectorbt 쓰지 않음). (D-012)
+  체결 모델이 갈리면 스윕이 가리키는 최적값이 실전으로 옮겨지지 않는다.
 - 성과 리포트: **QuantStats**
 - 실행 엔진: **자체 이벤트 루프** (Phase 3에서 구현). nautilus_trader는 Phase 6 이후 선택지로만 검토.
 - 주문/체결/잔고: **KIS Open API** (REST + WebSocket)
