@@ -87,6 +87,6 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 1 진행 중** (데이터 파이프라인). 테스트 196개 통과.
-완료: Phase 0 전부 + `src/qus/adapters/calendar/pmc_calendar.py` (`MarketCalendar` 실구현).
-다음: `src/qus/adapters/store/duckdb_repo.py` (`BarRepository` 구현).
+**Phase: 1 진행 중** (데이터 파이프라인). 테스트 301개 통과.
+완료: Phase 0 전부 + 캘린더/저장소/Stooq·Alpaca 벤더.
+다음: 벤더 교차검증 → CLI data sync → 무결성 검증 → 수정주가 재조정.

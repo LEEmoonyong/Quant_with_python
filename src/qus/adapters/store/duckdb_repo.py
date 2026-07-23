@@ -32,10 +32,10 @@ from pathlib import Path
 
 import duckdb
 
-# pyarrow 는 py.typed 마커를 배포하지 않아 mypy 가 스텁을 찾지 못한다.
-# 이 어댑터 안에서만 쓰는 라이브러리이므로 여기서 한 번 무시한다.
-import pyarrow as pa  # type: ignore[import-untyped]
-import pyarrow.parquet as pq  # type: ignore[import-untyped]
+# pyarrow 는 이 어댑터 안에만 머문다. 밖으로 나가는 것은 list[Bar] 뿐이다 (D-001).
+# 타입 스텁 부재는 pyproject 의 mypy override 에서 한 번에 처리한다.
+import pyarrow as pa
+import pyarrow.parquet as pq
 import structlog
 
 from qus.core.clock import ensure_utc
