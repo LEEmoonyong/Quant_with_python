@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
-from qus.core.models import Bar, Order, OrderType, Side, Signal
+from qus.core.models import Bar, Fill, Order, OrderType, Side, Signal
 from qus.core.sizing import size_by_weight
 from qus.core.strategy.context import StrategyContext
 
@@ -50,13 +50,17 @@ class RiskDecision:
 
 @runtime_checkable
 class RiskChecker(Protocol):
-    """`RiskManager`(Phase 3) 가 만족할 모양.
+    """`RiskManager` 가 만족하는 모양 — 플래너와 두 엔진이 공유하는 seam.
 
-    플래너가 구체 `RiskManager` 를 import 하지 않게 하는 seam 이다. 덕분에
-    플래너 테스트가 리스크 구현과 독립적으로 돈다.
+    check 는 플래너가 부르고, on_fill/on_bar 는 엔진이 부른다.
+    두 엔진이 **같은 위치·같은 순서**로 불러야 대칭이 성립한다 (ARCHITECTURE §8).
     """
 
     def check(self, signal: Signal, qty: Decimal, ctx: StrategyContext) -> RiskDecision: ...
+
+    def on_fill(self, fill: Fill, *, realized_delta: Decimal = ...) -> None: ...
+
+    def on_bar(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
