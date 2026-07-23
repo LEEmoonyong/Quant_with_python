@@ -7,8 +7,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
-
 from qus.core.models import Bar, Fill, Position, Side, Signal, Timeframe
 from qus.core.risk import RiskLimits, RiskManager
 from qus.core.strategy.context import StrategyContext
