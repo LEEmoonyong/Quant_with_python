@@ -55,11 +55,11 @@
 - [x] `src/qus/adapters/indicators/talib_set.py`: optional extra 구현 + **두 구현 출력 `1e-9` 이내 일치 교차검증 테스트** (미설치 시 skip)
 - [x] `src/qus/core/strategy/base.py` (ABC) + `sma_cross.py`, `rsi_reversion.py`
 - [x] `src/qus/core/portfolio.py`, `src/qus/core/sizing.py` (결과가 항상 `Decimal` 임을 테스트, D-007)
-- [ ] `src/qus/adapters/broker/sim_broker.py`: ARCHITECTURE §9 체결 모델대로 구현
-- [ ] `src/qus/engine/backtest.py`: 봉 루프, look-ahead 차단 검증 테스트 포함
-- [ ] `src/qus/research/report.py`: QuantStats HTML 리포트 (CAGR/Sharpe/MDD/승률/거래내역)
-- [ ] `src/qus/research/sweep.py`: vectorbt로 파라미터 그리드 서치 + 결과 히트맵
-- [ ] Walk-forward 분할 유틸 (in-sample/out-of-sample)
+- [x] `src/qus/adapters/broker/sim_broker.py`: ARCHITECTURE §9 체결 모델대로 구현
+- [x] `src/qus/engine/backtest.py`: 봉 루프, look-ahead 차단 검증 테스트 포함
+- [x] `src/qus/research/report.py`: QuantStats HTML 리포트 (CAGR/Sharpe/MDD/승률/거래내역)
+- [x] `src/qus/research/sweep.py`: vectorbt로 파라미터 그리드 서치 + 결과 히트맵
+- [x] Walk-forward 분할 유틸 (in-sample/out-of-sample)
 
 **DoD**: `backtest --strategy sma_cross --symbol AAPL --tf 1d`가 리포트 HTML을 생성. **look-ahead 테스트 통과**(미래 봉 접근 시 예외). 동일 시드 2회 실행 결과가 완전 일치.
 

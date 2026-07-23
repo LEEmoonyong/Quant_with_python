@@ -294,3 +294,61 @@ def test_stdout_never_contains_api_keys(monkeypatch, tmp_path, capsys):
     captured = capsys.readouterr()
     assert secret not in captured.out
     assert secret not in captured.err
+
+
+# ----------------------------------------------------------------------
+# backtest 명령 (팀장 추가)
+# ----------------------------------------------------------------------
+def test_param_은_YAML_스칼라_규칙을_따른다():
+    """CLI 가 나름의 타입 규칙을 발명하지 않는다.
+
+    전략 파라미터는 원래 config/strategies/*.yaml 에서 오므로, 같은 값이
+    CLI 로 들어올 때도 같은 타입이어야 한다.
+    """
+    from qus.cli import _parse_params
+
+    got = _parse_params(["fast=20", "ratio=1.5", "flag=true", "name=abc"])
+    assert got == {"fast": 20, "ratio": 1.5, "flag": True, "name": "abc"}
+    assert isinstance(got["fast"], int)
+    assert not isinstance(got["fast"], bool)
+
+
+def test_param_형식이_틀리면_거부된다():
+    from qus.cli import _parse_params
+    from qus.core.errors import ConfigError as _ConfigError
+
+    for bad in ["fast", "=20", ""]:
+        with pytest.raises(_ConfigError):
+            _parse_params([bad])
+
+
+def test_빈_값은_빈_문자열로_남는다():
+    """yaml.safe_load('') 는 None 이다. None 을 파라미터로 넘기면 전략이 헷갈린다."""
+    from qus.cli import _parse_params
+
+    assert _parse_params(["note="]) == {"note": ""}
+
+
+def test_알_수_없는_전략은_거부된다():
+    from qus.cli import build_parser
+    from qus.core.errors import ConfigError as _ConfigError
+
+    args = build_parser().parse_args(
+        ["backtest", "--strategy", "없는전략", "--symbol", "AAPL", "--tf", "1d"]
+    )
+    from qus.cli import _cmd_backtest
+
+    with pytest.raises(_ConfigError, match="알 수 없는 전략"):
+        _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))
+
+
+def test_저장된_봉이_없으면_명확히_실패한다():
+    """조용히 빈 결과를 내면 '전략이 신호를 안 냈다' 와 구별되지 않는다."""
+    from qus.cli import _cmd_backtest, build_parser
+    from qus.core.errors import ConfigError as _ConfigError
+
+    args = build_parser().parse_args(
+        ["backtest", "--strategy", "sma_cross", "--symbol", "ZZZZ", "--tf", "1d"]
+    )
+    with pytest.raises(_ConfigError, match="저장된 봉이 없다"):
+        _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))

@@ -88,6 +88,7 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 2 진행 중** (백테스트·리서치). 테스트 592개 통과.
-완료: Phase 0·1 전부 + 지표 2종(TA-Lib 교차검증 통과)·전략 2종·Portfolio·sizing.
-다음: SimBroker → BacktestEngine → 리포트/스윕. 여기서부터 합류 지점이라 순차 진행.
+**Phase: 2 완료** (백테스트·리서치). 테스트 765개 통과.
+AAPL 10년 실데이터 백테스트 검증됨: 체결 49건, 샤프 0.74, 2회 실행 digest 일치.
+다음: Phase 3 (실행 엔진·리스크). 핵심은 **대칭성 테스트** —
+BacktestEngine 과 LiveEngine+ReplayFeed 의 거래 내역이 일치해야 한다.

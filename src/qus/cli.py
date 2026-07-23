@@ -27,12 +27,14 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import structlog
+import yaml
 
 from qus.config import Secrets, describe, load_yaml
 from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
@@ -68,6 +70,8 @@ class CliContext:
     out: TextIO
     #: 시작 시 로그로 남길 유효 설정. **이미 마스킹된 값만 들어온다.**
     effective_config: Mapping[str, str]
+    #: config/settings.yaml 원본 (비밀 없음, D-005). 비용·리스크 수치가 여기 있다.
+    settings: Mapping[str, Any] = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------
@@ -121,6 +125,32 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"설정 YAML 경로 (기본: {DEFAULT_CONFIG_PATH})",
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    backtest = commands.add_parser(
+        "backtest",
+        help="저장된 봉으로 전략을 백테스트하고 리포트를 만든다",
+    )
+    backtest.add_argument("--strategy", required=True, help="전략 이름 (sma_cross | rsi_reversion)")
+    backtest.add_argument("--symbol", required=True, help="종목 (예: AAPL)")
+    backtest.add_argument("--tf", required=True, type=_parse_timeframe, help="타임프레임 (예: 1d)")
+    backtest.add_argument("--from", dest="from_date", type=_parse_date, help="시작일 (UTC 자정)")
+    backtest.add_argument("--to", dest="to_date", type=_parse_date, help="종료일 (미포함)")
+    backtest.add_argument(
+        "--cash", type=Decimal, default=Decimal("100000"), help="초기 자산 USD (기본 100000)"
+    )
+    backtest.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="전략 파라미터. 여러 번 쓸 수 있다 (예: --param fast=20 --param slow=60)",
+    )
+    backtest.add_argument(
+        "--report",
+        type=Path,
+        default=Path("./reports"),
+        help="리포트 HTML 을 쓸 디렉터리 (기본: ./reports)",
+    )
 
     data = commands.add_parser("data", help="시세 데이터 수집·점검")
     data_commands = data.add_subparsers(dest="data_command", required=True, metavar="SUBCOMMAND")
@@ -238,6 +268,7 @@ def build_context(args: argparse.Namespace) -> CliContext:
         now=lambda: datetime.now(UTC),
         out=sys.stdout,
         effective_config=effective,
+        settings=settings,
     )
 
 
@@ -402,6 +433,102 @@ def _cmd_data_sync(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 # ----------------------------------------------------------------------
+# backtest
+# ----------------------------------------------------------------------
+# 전략 이름 → 클래스 경로. 구체 전략을 여기서만 안다.
+_STRATEGIES: dict[str, tuple[str, str]] = {
+    "sma_cross": ("qus.core.strategy.sma_cross", "SmaCross"),
+    "rsi_reversion": ("qus.core.strategy.rsi_reversion", "RsiReversion"),
+}
+
+
+def _parse_params(raw: Sequence[str]) -> dict[str, object]:
+    """`--param fast=20` 들을 dict 로.
+
+    값 해석에 **YAML 스칼라 규칙**을 쓴다(`yaml.safe_load`). CLI 가 나름의 규칙을
+    발명하지 않기 위해서다 — 전략 파라미터는 원래 `config/strategies/*.yaml` 에서
+    오므로, 같은 값이 CLI 로 들어올 때도 같은 타입이어야 한다.
+    `20` → int, `1.5` → float, `true` → bool, `abc` → str.
+
+    전략의 `_coerce` 는 str→int 를 일부러 거부한다(설정 오류를 조용히 통과시키지
+    않으려고). 그래서 변환은 여기서 끝내야 한다.
+    """
+    out: dict[str, object] = {}
+    for item in raw:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ConfigError(f"--param 은 KEY=VALUE 형식이어야 한다: {item!r}")
+        try:
+            parsed = yaml.safe_load(value.strip())
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"--param 값을 해석할 수 없다: {item!r}") from exc
+        out[key.strip()] = value.strip() if parsed is None else parsed
+    return out
+
+
+def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
+    # 무거운 것들은 이 명령에서만 필요하다. data sync 가 지연 없이 뜨게 지역 import.
+    import importlib
+
+    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+    from qus.adapters.indicators.numpy_set import NumpyIndicators
+    from qus.engine.backtest import BacktestEngine
+    from qus.research.report import build_metrics, render_html
+
+    name: str = args.strategy
+    if name not in _STRATEGIES:
+        raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
+
+    tf: Timeframe = args.tf
+    symbol: str = args.symbol.strip().upper()
+    start = args.from_date or datetime(1970, 1, 1, tzinfo=UTC)
+    # 진행 중인 봉은 백테스트에 넣지 않는다 (규칙 5).
+    end = args.to_date or floor_to_timeframe(ensure_utc(ctx.now()), tf)
+
+    bars = ctx.repo.load(symbol, tf, start, end)
+    if not bars:
+        raise ConfigError(
+            f"저장된 봉이 없다: {symbol} {tf.value} {start.date()}~{end.date()} "
+            "(먼저 `data sync` 로 수집할 것)"
+        )
+
+    module, cls_name = _STRATEGIES[name]
+    strategy_cls = getattr(importlib.import_module(module), cls_name)
+    strategy = strategy_cls(params=_parse_params(args.param), timeframe=tf)
+
+    result = BacktestEngine(
+        strategy,
+        SimBroker(costs=SimCosts.from_settings(ctx.settings)),
+        NumpyIndicators(),
+        initial_cash=args.cash,
+    ).run(bars)
+
+    metrics = build_metrics(result)
+    out_dir: Path = args.report
+    out_dir.mkdir(parents=True, exist_ok=True)
+    html = render_html(result, metrics, out_dir / f"{symbol}_{name}_{tf.value}.html")
+
+    ctx.out.write(
+        "\n".join(
+            [
+                f"{name} {symbol} {tf.value}  bars={len(bars)}  "
+                f"{bars[0].ts.date()}~{bars[-1].ts.date()}",
+                f"  fills          {result.fill_count}  (rejections {len(result.rejections)})",
+                f"  equity         ${result.initial_cash} -> ${result.final_equity:.2f}",
+                f"  total return   {result.total_return_pct:.2f}%",
+                f"  CAGR / Sharpe  {metrics.cagr:.2%} / {metrics.sharpe:.2f}",
+                f"  MDD / win rate {metrics.max_drawdown:.2%} / {metrics.win_rate:.1%}",
+                f"  digest         {result.digest()}",
+                f"  report         {html}",
+                "",
+            ]
+        )
+    )
+    ctx.out.flush()
+    return 0
+
+
+# ----------------------------------------------------------------------
 # 진입점
 # ----------------------------------------------------------------------
 def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None) -> int:
@@ -418,6 +545,8 @@ def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None)
         # 유효 설정을 시작 시 한 번 남긴다. 비밀은 이미 마스킹돼 있다 (D-005).
         log.info("effective config", **dict(ctx.effective_config))
 
+        if args.command == "backtest":
+            return _cmd_backtest(args, ctx)
         if args.command == "data" and args.data_command == "sync":
             return _cmd_data_sync(args, ctx)
     except QusError as exc:
