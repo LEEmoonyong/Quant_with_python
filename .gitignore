@@ -1,7 +1,9 @@
 .env
 .env.*
 !.env.example
-data/
+
+# 루트의 data/ 만 무시한다. 앞의 / 가 없으면 src/qus/adapters/data/ 까지 무시된다.
+/data/
 *.duckdb
 *.sqlite
 KILL
