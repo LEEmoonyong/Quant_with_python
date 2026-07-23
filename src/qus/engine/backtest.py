@@ -90,6 +90,7 @@ class BacktestEngine:
         # 신호->주문 변환은 LiveEngine 과 **같은 클래스**를 쓴다. 두 엔진에 따로
         # 두면 대칭성 테스트가 같은 것의 두 구현을 비교하게 된다 (ARCHITECTURE §8).
         self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
+        self._risk = risk
 
     def run(self, bars: Sequence[Bar]) -> BacktestResult:
         """동기 진입점. 내부 브로커가 async 라 이벤트 루프를 하나 띄운다."""
@@ -125,11 +126,16 @@ class BacktestEngine:
             # 1. 이전 봉에서 낸 주문이 이 봉 시가에 체결된다
             fills = await self._broker.on_bar(bar)
 
-            # 2~3. 체결 반영 후 전략에 통보
+            # 2~3. 체결 반영 후 리스크·전략에 통보.
+            # 이 순서와 호출은 LiveEngine 과 문자 그대로 같아야 한다 (대칭성).
             marks = {bar.symbol: bar.close}
             for fill in fills:
+                before = portfolio.realized_pnl
                 portfolio.apply(fill)
                 fills_all.append(fill)
+                if self._risk is not None:
+                    # 실현손익 증분은 Portfolio 가 계산한 값이다. 산식을 두 벌 두지 않는다.
+                    self._risk.on_fill(fill, realized_delta=portfolio.realized_pnl - before)
                 self._strategy.on_fill(fill, self._context(bar, history, portfolio, marks))
 
             # 4. 워밍업 구간에서는 신호를 받지 않는다
@@ -157,6 +163,10 @@ class BacktestEngine:
                         continue
                     seq += 1
                     orders_all.append(await self._broker.submit(planned))
+
+            # 봉 하나가 마감됐다 — 쿨다운의 시간축 (LiveEngine 과 동일 위치)
+            if self._risk is not None:
+                self._risk.on_bar()
 
             # 7. 자산 기록
             curve.append(
