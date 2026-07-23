@@ -16,10 +16,9 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
-# pandas 는 타입 스텁이 별도 패키지(pandas-stubs)라 mypy 가 찾지 못한다.
-# 의존성을 늘리지 않기 위해 이 import 한 줄만 무시한다. 이 모듈 밖으로 pandas
-# 타입이 나가지 않으므로 무시 범위도 여기서 끝난다.
-import pandas as pd  # type: ignore[import-untyped]
+# pandas 는 이 모듈 밖으로 나가지 않는다. 반환은 list[Bar] 뿐이다 (D-001).
+# 타입 스텁 부재는 pyproject 의 mypy override 에서 한 번에 처리한다.
+import pandas as pd
 import structlog
 
 from qus.core.clock import ensure_utc, floor_to_timeframe
