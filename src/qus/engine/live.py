@@ -1,0 +1,225 @@
+"""LiveEngine 골격 — BarSource 에서 봉을 받아 전략을 돌린다 (Phase 3).
+
+**이 파일의 봉 처리 순서는 `backtest.py` 와 문자 그대로 같아야 한다.**
+
+```
+봉 도착
+  1. broker.on_bar(bar)     (시뮬 브로커일 때 — 이전 봉 주문이 이 봉 시가에 체결)
+  2. portfolio.apply(fill)  + risk.on_fill + strategy.on_fill
+  3. 워밍업 판정 → on_start
+  4. strategy.on_bar → planner.plan → broker.submit
+  5. risk.on_bar (쿨다운 시간축)
+  6. equity 기록
+```
+
+대칭성의 구조: Strategy / SignalPlanner / RiskManager 는 BacktestEngine 과
+**같은 클래스**다 (ARCHITECTURE §8). 이 파일에 남는 것은 순서 조율뿐이고,
+그 순서가 같은지를 대칭성 테스트(`tests/integration/test_symmetry.py`)가
+digest 비교로 검증한다.
+
+## 아직 없는 것 (Phase 4)
+
+- 실브로커(KIS) 연결·재연결·reconciliation 루프
+- 지연 시세 판정에 따른 intraday 거부 (`allow_delayed_feed` 플래그가 그 자리다)
+- 장 시간 관리 (개장 전 워밍업 로드, 폐장 후 스냅샷)
+
+지금은 "봉이 들어오면 백테스트와 똑같이 처리한다"는 골격까지다. 그 골격이
+맞는지부터 증명해야 나머지를 얹을 수 있다.
+"""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import timedelta
+from decimal import Decimal
+
+import structlog
+
+from qus.core.errors import EngineError
+from qus.core.models import Bar, Fill, Order
+from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
+from qus.core.portfolio import Portfolio
+from qus.core.ports import BrokerPort, IndicatorSet, StateStore
+from qus.core.strategy.base import Strategy
+from qus.core.strategy.context import StrategyContext
+from qus.engine.results import BacktestResult, EquityPoint, Rejection
+
+log = structlog.get_logger(__name__)
+
+
+class LiveEngine:
+    """`BarSource` 가 주는 마감 봉을 백테스트와 같은 순서로 처리한다.
+
+    브로커는 `BrokerPort` 로 받는다. 시뮬 브로커(리플레이 검증)면 `on_bar` 를
+    가지고 있어 엔진이 봉을 밀어 체결을 진행시키고, 실브로커(Phase 4)는
+    체결이 웹소켓 콜백(`on_fill`)으로 들어온다.
+    """
+
+    def __init__(
+        self,
+        strategy: Strategy,
+        broker: BrokerPort,
+        indicators: IndicatorSet,
+        *,
+        initial_cash: Decimal,
+        target_weight_pct: Decimal,
+        risk: RiskChecker | None = None,
+        state_store: StateStore | None = None,
+    ) -> None:
+        if not isinstance(initial_cash, Decimal):
+            raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
+
+        self._strategy = strategy
+        self._broker = broker
+        self._indicators = indicators
+        self._initial_cash = initial_cash
+        # 신호->주문 변환은 BacktestEngine 과 같은 클래스다 (대칭성의 핵심)
+        self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
+        self._risk = risk
+        self._state = state_store
+
+        self._portfolio = Portfolio(cash_usd=initial_cash)
+        self._history: list[Bar] = []
+        self._fills: list[Fill] = []
+        self._orders: list[Order] = []
+        self._curve: list[EquityPoint] = []
+        self._rejections: list[Rejection] = []
+        self._seq = 0
+        self._started = False
+
+    # ------------------------------------------------------------------
+    @property
+    def bar_handler(self) -> Callable[[Bar], Awaitable[None]]:
+        """`BarSource.on_bar` 에 등록할 핸들러."""
+        return self._on_bar
+
+    async def _on_bar(self, bar: Bar) -> None:
+        if not bar.is_final:
+            raise EngineError(f"미확정 봉이 들어왔다: {bar.ts.isoformat()} (규칙 5)")
+        if self._history:
+            last = self._history[-1]
+            if bar.symbol != last.symbol:
+                raise EngineError(
+                    f"심볼이 섞였다: {last.symbol} vs {bar.symbol} (멀티심볼은 아직 지원 안 함)"
+                )
+            if bar.ts <= last.ts:
+                raise EngineError(f"봉이 시간순이 아니다: {last.ts} 다음에 {bar.ts}")
+
+        self._history.append(bar)
+        history = self._history
+        warmup = self._strategy.warmup_bars
+
+        # 1. 시뮬 브로커면 봉을 밀어 이전 주문을 체결시킨다. 실브로커는 이
+        #    메서드가 없고 체결이 콜백으로 들어온다 (Phase 4).
+        sim_on_bar = getattr(self._broker, "on_bar", None)
+        fills = await sim_on_bar(bar) if sim_on_bar is not None else []
+
+        # 2. 체결 반영 — backtest.py 와 문자 그대로 같은 순서
+        marks = {bar.symbol: bar.close}
+        for fill in fills:
+            before = self._portfolio.realized_pnl
+            self._portfolio.apply(fill)
+            self._fills.append(fill)
+            if self._state is not None:
+                self._state.record_fill(fill)
+            if self._risk is not None:
+                self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
+            self._strategy.on_fill(fill, self._context(bar, history, marks))
+
+        # 3. 워밍업
+        if len(history) == warmup:
+            self._strategy.on_start(list(history), self._context(bar, history, marks))
+
+        # 4. 신호 → 주문
+        if len(history) >= warmup:
+            ctx = self._context(bar, history, marks)
+            signals = self._strategy.on_bar(bar, ctx)
+            for signal in signals:
+                planned = self._planner.plan(signal, bar, ctx, self._seq)
+                if isinstance(planned, PlanRejected):
+                    self._rejections.append(
+                        Rejection(
+                            ts=bar.ts,
+                            symbol=signal.symbol,
+                            rule=planned.rule,
+                            detail=planned.detail,
+                        )
+                    )
+                    continue
+                self._seq += 1
+                if self._state is not None:
+                    self._state.record_order(planned)
+                submitted = await self._broker.submit(planned)
+                if self._state is not None:
+                    self._state.record_order(submitted)
+                self._orders.append(submitted)
+
+        # 5. 쿨다운 시간축 — backtest.py 와 같은 위치
+        if self._risk is not None:
+            self._risk.on_bar()
+
+        # 6. 자산 기록
+        self._curve.append(
+            EquityPoint(
+                ts=bar.ts, equity=self._portfolio.equity(marks), cash=self._portfolio.cash_usd
+            )
+        )
+
+    # ------------------------------------------------------------------
+    def result(self) -> BacktestResult:
+        """지금까지의 거래 내역. 대칭성 테스트가 digest 를 비교한다."""
+        if not self._history:
+            raise EngineError("처리된 봉이 없다")
+        first, last = self._history[0], self._history[-1]
+        return BacktestResult(
+            strategy=type(self._strategy).__name__,
+            symbol=first.symbol,
+            tf=first.tf,
+            start=first.ts,
+            end=last.ts,
+            initial_cash=self._initial_cash,
+            final_equity=self._portfolio.equity({last.symbol: last.close}),
+            fills=tuple(self._fills),
+            orders=tuple(self._orders),
+            equity_curve=tuple(self._curve),
+            rejections=tuple(self._rejections),
+            realized_pnl=self._portfolio.realized_pnl,
+        )
+
+    def _context(self, bar: Bar, history: list[Bar], marks: dict[str, Decimal]) -> StrategyContext:
+        return StrategyContext(
+            # now 는 봉 마감 시각 — backtest.py 와 같은 식
+            now=bar.ts + timedelta(seconds=bar.tf.seconds()),
+            history=history,
+            positions=dict(self._portfolio.positions),
+            equity_usd=self._portfolio.equity(marks),
+            cash_usd=self._portfolio.cash_usd,
+            indicators=self._indicators,
+            params=self._strategy.params,
+        )
+
+
+async def run_replay_session(
+    engine: LiveEngine,
+    source: object,
+    symbols: list[str],
+    tf: object,
+    pump: Callable[[], Awaitable[int]],
+    *,
+    flush_at: object,
+) -> BacktestResult:
+    """리플레이 한 판: source 시작 → pump(피드 재생) → flush → 결과.
+
+    `source` 와 `tf` 를 느슨하게 받는 이유: `BarSource` 포트에는 리플레이 전용
+    `flush()` 가 없고, 이 함수는 검증 하네스이지 실전 경로가 아니다.
+    """
+    source.on_bar(engine.bar_handler)  # type: ignore[attr-defined]
+    await source.start(symbols, tf)  # type: ignore[attr-defined]
+    try:
+        await pump()
+        flush = getattr(source, "flush", None)
+        if flush is not None:
+            await flush(flush_at)
+    finally:
+        await source.close()  # type: ignore[attr-defined]
+    await asyncio.sleep(0)  # 남은 콜백 소진
+    return engine.result()
