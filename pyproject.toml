@@ -9,6 +9,12 @@ dependencies = [
     "structlog>=24.1",       # 구조화 로깅. print() 금지
     "pydantic-settings>=2.2",# 설정 로딩. src/qus/config.py 에서만 사용 (D-005)
     "pyyaml>=6.0",           # config/settings.yaml
+    # 거래 캘린더. src/qus/adapters/calendar/ 안에서만 쓴다 (D-002)
+    "pandas-market-calendars>=4.4",
+    # pandas 는 어댑터·리서치 계층 전용이며 core 에서는 금지다 (D-001).
+    # 3.x 는 이 개발 환경(Windows)에서 확장 모듈 DLL 로딩이 차단되어 import 자체가
+    # 실패한다. 원인이 확인되기 전까지 2.x 로 고정한다.
+    "pandas<3",
 ]
 
 [project.optional-dependencies]
@@ -74,7 +80,7 @@ strict = true
 disallow_any_explicit = false   # Any 는 이유를 주석으로 남기면 허용
 
 [[tool.mypy.overrides]]
-module = ["talib.*", "yaml.*"]
+module = ["talib.*", "yaml.*", "pandas_market_calendars.*"]
 ignore_missing_imports = true
 
 # ------------------------------------------------------------------

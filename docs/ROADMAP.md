@@ -34,7 +34,7 @@
 
 ## Phase 1 — 데이터 파이프라인 (예상 3~5일)
 
-- [ ] `src/qus/adapters/calendar/pmc_calendar.py`: `MarketCalendar` 구현 (`pandas_market_calendars` XNYS). Phase 0에서 이월 (D-002)
+- [x] `src/qus/adapters/calendar/pmc_calendar.py`: `MarketCalendar` 구현 (`pandas_market_calendars` XNYS). Phase 0에서 이월 (D-002)
 - [ ] `src/qus/adapters/store/duckdb_repo.py`: `BarRepository` 구현 (Parquet 파티션 쓰기/읽기, `source`·`ingested_at` 포함)
 - [ ] `src/qus/adapters/data/stooq_rest.py`: **깊은 과거 일봉 백필** (키 불필요, 수정주가) (D-009)
 - [ ] `src/qus/adapters/data/vendor_rest.py`: Alpaca REST로 최근 일봉/분봉 백필 (페이지네이션, 재시도, 레이트리밋)
