@@ -1,0 +1,66 @@
+# config/settings.yaml  (비밀이 아닌 설정. .env 와 병합된다)
+
+app:
+  name: quant-us
+  timezone_display: Asia/Seoul
+
+kis:
+  # 환경 스위치(paper|live)는 .env 의 KIS_ENV 에만 있다 (D-005). 여기 두지 않는다.
+  rest:
+    paper_base: "https://openapivts.koreainvestment.com:29443"
+    live_base:  "https://openapi.koreainvestment.com:9443"
+  ws:
+    paper_base: "ws://ops.koreainvestment.com:31000"
+    live_base:  "ws://ops.koreainvestment.com:21000"
+  token_refresh_margin_sec: 600
+
+market:
+  exchanges: [NASDAQ, NYSE, AMEX]
+  session: regular          # regular | extended
+  calendar: XNYS
+
+data:
+  # 시세 소스 스위치(MARKET_DATA_PROVIDER)와 경로(DATA_DIR)는 .env 에만 있다 (D-005).
+  # parquet_root 는 DATA_DIR 에서 파생한다: {DATA_DIR}/parquet
+  backfill_chunk_days: 30
+  daily_bar_delay_min: 30   # 폐장 후 벤더 일봉을 조회하기까지 대기 (D-008)
+                            # 폐장 직후 값은 미확정이거나 수정 전일 수 있다
+  daily_vendor: yfinance    # 깊은 과거 일봉. Stooq 는 봇 차단으로 제외 (D-011)
+  intraday_vendor: alpaca
+
+indicators:
+  impl: numpy               # numpy | talib (D-010). talib 은 optional extra
+
+costs:
+  # 한국투자증권 미국주식 수수료 (사용자 확인, 2026-07-23)
+  #   온라인 0.25% / 오프라인 0.50% -> 온라인 기준 25 bps
+  #   앞서 들어있던 7.0 은 예시값이었다. 실제는 3.5배 비싸다.
+  #   비용을 낙관적으로 잡으면 분봉 전략이 전부 흑자로 보인다.
+  commission_bps: 25.0
+  min_commission_usd: 0.0
+  sec_fee_bps: 0.206        # 매도 시 0.00206% (SEC Fee)
+  # FINRA TAF. 사진에 없어 업계 표준값을 유지한다. KIS 명세 확인 필요.
+  taf_per_share_usd: 0.000166
+  slippage_bps_daily: 5.0
+  slippage_bps_intraday: 10.0
+
+# 리스크 수치는 전부 여기 산다. .env 에 두지 않는다 (D-005)
+# 모든 검사는 AND 조건 — 하나라도 거부하면 주문 없음 (SPEC §5)
+risk:
+  max_position_pct: 20.0
+  max_gross_exposure_pct: 100.0
+  daily_loss_limit_pct: 2.0
+  max_orders_per_min: 10
+  reentry_cooldown_bars: 3
+  require_stop_loss: true
+  max_order_notional_usd: 1000   # 초과 시 축소가 아니라 거부 (D-006)
+
+execution:
+  default_order_type: MARKETABLE_LIMIT
+  marketable_limit_ticks: 2
+  reconcile_interval_sec: 30
+  order_timeout_sec: 10
+
+logging:
+  level: INFO
+  format: json
