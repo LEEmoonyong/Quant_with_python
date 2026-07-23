@@ -12,10 +12,11 @@ function Step($name, [scriptblock]$cmd) {
     if ($LASTEXITCODE -ne 0) { $script:failed = $true }
 }
 
-Step 'ruff (lint)'        { uv run ruff check . }
-Step 'ruff (format 확인)' { uv run ruff format --check . }
-Step 'mypy'               { uv run mypy src/ }
-# pytest 런처(.exe)가 새 워크트리 venv 에서 애플리케이션 제어 정책에 막히는 사례가 있다.
+# 전부 `python -m` 으로 실행한다. 콘솔 런처(.exe)가 애플리케이션 제어 정책에
+# 차단되는 사례가 실제로 있었다(pytest, mypy). 정책 우회가 아니라 호출 방식 변경이다.
+Step 'ruff (lint)'        { uv run python -m ruff check . }
+Step 'ruff (format 확인)' { uv run python -m ruff format --check . }
+Step 'mypy'               { uv run python -m mypy src/ }
 Step 'pytest'             { uv run python -m pytest -m "not slow" -q }
 
 Write-Host ''
