@@ -24,11 +24,13 @@
 조회 경로에서 실제로 필요한 것은 그쪽뿐이다.
 """
 
+import asyncio
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Coroutine, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TypeVar
 
 import duckdb
 
@@ -42,9 +44,11 @@ from qus.adapters.store.gaps import REASON_NO_BAR, Gap
 from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
 from qus.core.errors import DataError, DataIntegrityError
 from qus.core.models import Bar, Timeframe
-from qus.core.ports import MarketCalendar
+from qus.core.ports import BarVendor, MarketCalendar
 
 log = structlog.get_logger(__name__)
+
+_T = TypeVar("_T")
 
 # SPEC §4.4 의 컬럼 순서. 순서까지 고정해 두어야 나중에 파일을 직접 읽는 도구가
 # 컬럼 위치를 가정해도 깨지지 않는다.
@@ -97,6 +101,7 @@ class DuckDBBarRepository:
         duckdb_path: Path | str | None = None,
         *,
         calendar: MarketCalendar | None = None,
+        vendor: BarVendor | None = None,
         gaps_path: Path | str | None = None,
     ) -> None:
         """`parquet_root` 아래에 파티션을 만든다.
@@ -104,15 +109,18 @@ class DuckDBBarRepository:
         `duckdb_path` 를 주면 그 파일에 연결한다(`data/qus.duckdb`). 기본값은
         인메모리 — 조회 자체는 Parquet 위에서 일어나므로 영속 DB 가 필요 없다.
 
-        `calendar` 는 **주입받는다.** 저장소가 캘린더를 직접 만들면 테스트가
-        휴장일 데이터에 묶이고, 어느 구현이 쓰였는지 호출부에서 알 수 없게 된다.
-        없으면 `detect_gaps` 가 달력 기반 탐지를 건너뛴다.
+        `calendar` 와 `vendor` 는 **주입받는다.** 저장소가 캘린더나 벤더를 직접
+        만들면 테스트가 네트워크와 휴장일 데이터에 묶이고, 어느 구현이 쓰였는지
+        호출부에서 알 수 없게 된다. 없으면 각 기능이 명시적으로 비활성이다:
+        캘린더가 없으면 `detect_gaps` 가 탐지를 건너뛰고, 벤더가 없으면
+        `resync_adjusted` 가 `DataError` 로 실패한다.
 
         `gaps_path` 기본값은 `{parquet_root}/../gaps.parquet`, 즉 `{DATA_DIR}/gaps.parquet`
         이다 (SPEC §4.4 의 `data/` 배치).
         """
         self._root = Path(parquet_root)
         self._calendar = calendar
+        self._vendor = vendor
         self._gaps_path = (
             Path(gaps_path) if gaps_path is not None else self._root.parent / "gaps.parquet"
         )
@@ -210,13 +218,30 @@ class DuckDBBarRepository:
                 return _to_utc(value)
         return None
 
-    def resync_adjusted(self, symbol: str) -> int:
-        """수정주가 재조정. **Phase 1 후속 태스크**에서 구현한다.
+    def resync_adjusted(self, symbol: str, vendor: BarVendor | None = None) -> int:
+        """저장된 전 구간을 벤더에서 다시 받아 덮어쓰고, **값이 바뀐 봉 수**를 돌려준다.
 
-        분할·배당이 발생하면 과거 봉 전체의 `adj_close` 가 바뀌므로 벤더에서
-        전 구간을 다시 받아 덮어써야 한다 (D-008).
+        분할·배당이 발생하면 과거 봉 전체의 수정주가가 바뀐다. 증분 수집만으로는
+        과거가 옛 기준으로 남아 백테스트가 실제와 다른 가격 계열을 보게 된다 (D-008).
+
+        저장된 타임프레임을 전부 훑되, 벤더가 지원하지 않는 타임프레임은 건너뛴다.
+        벤더가 더 이상 주지 않는 봉은 **지우지 않는다** — 벤더의 일시적 누락과
+        진짜 상장폐지를 구별할 수 없는데, 조용한 삭제가 훨씬 비싼 실수다.
+
+        `vendor` 를 주면 생성자 주입분보다 우선한다. 둘 다 없으면 `DataError`.
         """
-        raise NotImplementedError("resync_adjusted 는 Phase 1 후속 태스크에서 구현한다")
+        active = vendor if vendor is not None else self._vendor
+        if active is None:
+            raise DataError(
+                "resync_adjusted 에는 BarVendor 가 필요하다. "
+                "생성자(vendor=) 나 인자로 주입할 것 — 저장소는 벤더를 직접 만들지 않는다"
+            )
+
+        sym = _normalize_symbol(symbol)
+        changed = 0
+        for tf in self._stored_timeframes(sym):
+            changed += self._resync_timeframe(sym, tf, active)
+        return changed
 
     # ------------------------------------------------------------------
     # 무결성 검증 / 결측 봉 (SPEC §4.4)
@@ -397,6 +422,22 @@ class DuckDBBarRepository:
                 continue
         return [path for _, path in sorted(years)]
 
+    def _stored_timeframes(self, symbol: str) -> list[Timeframe]:
+        """이 심볼로 저장된 타임프레임 목록. 파티션 디렉터리 이름에서 읽는다."""
+        directory = self._root / symbol
+        if not directory.is_dir():
+            return []
+        found: list[Timeframe] = []
+        for child in sorted(directory.iterdir()):
+            if not child.is_dir():
+                continue
+            try:
+                found.append(Timeframe(child.name))
+            except ValueError:
+                # 우리 파티션이 아니다. 조용히 건너뛴다.
+                continue
+        return found
+
     def _first_ts(self, symbol: str, tf: Timeframe) -> datetime | None:
         """가장 오래된 봉의 시작 시각. 저장된 봉이 없으면 None."""
         for path in self._all_files(symbol, tf):
@@ -464,6 +505,68 @@ class DuckDBBarRepository:
                 )
             )
         return out
+
+    def _resync_timeframe(self, symbol: str, tf: Timeframe, vendor: BarVendor) -> int:
+        """타임프레임 하나를 재조정하고 값이 바뀐 봉 수를 돌려준다."""
+        if not vendor.supports(tf):
+            log.info(
+                "resync skipped: vendor does not support timeframe",
+                symbol=symbol,
+                tf=tf.value,
+                vendor=vendor.name,
+            )
+            return 0
+
+        first = self._first_ts(symbol, tf)
+        last = self.last_ts(symbol, tf)
+        if first is None or last is None:
+            return 0
+
+        end = next_bar_open(last, tf)
+        fresh = _run_sync(vendor.fetch(symbol, tf, first, end))
+        if not fresh:
+            # 전 구간이 통째로 비어 돌아오는 것은 정상이 아니다. 덮어쓰지 않고 알린다.
+            log.warning(
+                "resync returned no bars",
+                symbol=symbol,
+                tf=tf.value,
+                vendor=vendor.name,
+                start=first.isoformat(),
+                end=end.isoformat(),
+            )
+            return 0
+
+        stored = {bar.ts: bar for bar in self.load(symbol, tf, first, end)}
+        changed = 0
+        added = 0
+        max_change = Decimal(0)
+        for bar in fresh:
+            previous = stored.get(bar.ts)
+            if previous is None:
+                added += 1
+                continue
+            if _values_equal(previous, bar):
+                continue
+            changed += 1
+            if previous.close != 0:
+                rate = abs(bar.close - previous.close) / abs(previous.close) * 100
+                max_change = max(max_change, rate)
+
+        self.upsert(fresh, source=vendor.name)
+
+        # 조용히 덮어쓰면 나중에 "왜 백테스트 결과가 바뀌었지"를 추적할 수 없다.
+        log.info(
+            "bars resynced",
+            symbol=symbol,
+            tf=tf.value,
+            vendor=vendor.name,
+            fetched=len(fresh),
+            changed=changed,
+            added=added,
+            # float 로 찍으면 로그 값과 실제 값이 미묘하게 달라진다 (D-007).
+            max_close_change_pct=str(max_change.quantize(Decimal("0.0001"))),
+        )
+        return changed
 
     def _scalar_at(
         self, symbol: str, tf: Timeframe, ts: datetime, column: str
@@ -565,6 +668,39 @@ def _atomic_write(table: pa.Table, path: Path) -> None:
         raise DataError(f"parquet write failed: {path}") from exc
 
 
+def _run_sync(coro: Coroutine[object, object, _T]) -> _T:
+    """`BarVendor` 의 비동기 호출을 동기 저장소 안에서 실행한다.
+
+    `BarRepository.resync_adjusted` 는 동기이고 `BarVendor.fetch` 는 비동기다
+    (D-008: Phase 3 의 `ScheduledBarSource` 때문에 벤더가 비동기다). 이미 이벤트
+    루프 안이라면 `asyncio.run` 이 루프를 망가뜨리므로 시끄럽게 거부한다.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    coro.close()
+    raise DataError(
+        "resync_adjusted 는 실행 중인 이벤트 루프 안에서 호출할 수 없다. "
+        "비동기 문맥에서는 벤더를 직접 await 한 뒤 upsert 를 쓸 것"
+    )
+
+
+def _values_equal(left: Bar, right: Bar) -> bool:
+    """두 봉의 OHLCV 가 수치적으로 같은지.
+
+    `Decimal("190.1") == Decimal("190.10")` 은 True 다. 자릿수만 달라진 것을
+    "값이 바뀌었다"고 세면 재조정 로그가 노이즈로 가득 찬다.
+    """
+    return (
+        left.open == right.open
+        and left.high == right.high
+        and left.low == right.low
+        and left.close == right.close
+        and left.volume == right.volume
+    )
+
+
 # ----------------------------------------------------------------------
 # 변환 헬퍼
 # ----------------------------------------------------------------------
@@ -590,10 +726,17 @@ def _partition_key(path: Path) -> tuple[str, Timeframe]:
 
 
 def _price_str(bar: Bar, column: str) -> str:
-    """가격·수량을 문자열로. `adj_close` 는 지금은 종가와 같다.
+    """가격·수량을 문자열로. `adj_close` 는 **종가와 같게 둔다.**
 
-    벤더가 주는 과거 일봉이 이미 수정주가 기준이기 때문이다
-    (`BarVendor.fetch` 규약, D-009).
+    `BarVendor.fetch` 규약이 "반환하는 봉은 수정주가 기준"이라, 벤더에서 오는
+    `close` 가 이미 수정종가다. 따로 받을 원주가가 없으므로 `adj_close` 에 적을
+    다른 값이 존재하지 않는다. 여기에 다른 값을 넣으려면 그건 만들어 낸 숫자다.
+
+    `Bar` 에 원주가 필드를 더하지 않는 것은 의도적이다. 원주가는 전략이 쓰지
+    않는 값이고, 도메인 객체에 저장소 사정으로 필드를 붙이면 오염이 시작된다.
+    원주가가 정말 필요해지면 그때 벤더 규약(`BarVendor.fetch`)부터 고친다.
+    `resync_adjusted` 도 같은 규약 위에서 동작한다 — 재조정된 수정주가로
+    `close` 를 덮어쓰고 `adj_close` 는 그 사본으로 남는다.
     """
     if column == "adj_close":
         return str(bar.close)

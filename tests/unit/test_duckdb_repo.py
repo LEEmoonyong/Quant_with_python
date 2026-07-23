@@ -506,11 +506,116 @@ def test_record_empty_gap_list_is_noop(repo_with_calendar):
 
 
 # ----------------------------------------------------------------------
-# resync_adjusted — Phase 1 후속 태스크
+# resync_adjusted — 수정주가 재조정
 # ----------------------------------------------------------------------
-def test_resync_adjusted_not_implemented_yet(repo):
-    with pytest.raises(NotImplementedError):
+def make_vendor(bars, **kwargs):
+    from tests.fakes.fake_vendor import FakeVendor
+
+    return FakeVendor(bars, **kwargs)
+
+
+def test_resync_adjusted_requires_a_vendor(repo):
+    repo.upsert([make_bar(D0)], source="stooq")
+    with pytest.raises(DataError):
         repo.resync_adjusted("AAPL")
+
+
+def test_resync_adjusted_counts_changed_bars(tmp_path):
+    days = [D0 + timedelta(days=i) for i in range(3)]
+    vendor = make_vendor(
+        [make_bar(days[0], close="95.05"), make_bar(days[1], close="96.00"), make_bar(days[2])]
+    )
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(ts) for ts in days], source="stooq")
+        # 앞의 두 봉만 값이 다르다 (2:1 분할 후 재조정된 셈).
+        assert repo.resync_adjusted("AAPL") == 2
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_returns_zero_when_nothing_changed(tmp_path):
+    days = [D0 + timedelta(days=i) for i in range(3)]
+    vendor = make_vendor([make_bar(ts) for ts in days])
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(ts) for ts in days], source="stooq")
+        assert repo.resync_adjusted("AAPL") == 0
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_writes_new_values(tmp_path):
+    vendor = make_vendor([make_bar(D0, close="95.05")])
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(D0, close="190.10")], source="stooq")
+        assert repo.resync_adjusted("AAPL") == 1
+
+        (got,) = repo.load("AAPL", Timeframe.D1, D0, D0 + timedelta(days=1))
+        assert got.close == Decimal("95.05")
+        assert repo.source_of("AAPL", Timeframe.D1, D0) == "fake"
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_fetches_full_stored_range(tmp_path):
+    days = [datetime(2022, 3, 1, tzinfo=UTC), datetime(2024, 3, 1, tzinfo=UTC)]
+    vendor = make_vendor([make_bar(ts) for ts in days])
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(ts) for ts in days], source="stooq")
+        repo.resync_adjusted("AAPL")
+        (_, tf, start, end) = vendor.calls[0]
+        assert tf is Timeframe.D1
+        assert start == days[0]
+        assert end == days[-1] + timedelta(days=1)
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_skips_unsupported_timeframe(tmp_path):
+    vendor = make_vendor([make_bar(D0, close="95.05")], supported=frozenset({Timeframe.D1}))
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(D0, tf=Timeframe.M5)], source="alpaca")
+        assert repo.resync_adjusted("AAPL") == 0
+        assert vendor.calls == []
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_on_empty_repository_returns_zero(tmp_path):
+    vendor = make_vendor([])
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        assert repo.resync_adjusted("AAPL") == 0
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_keeps_bars_the_vendor_no_longer_returns(tmp_path):
+    """벤더가 안 주는 봉을 지우지 않는다. 조용한 데이터 삭제가 더 비싸다."""
+    days = [D0 + timedelta(days=i) for i in range(2)]
+    vendor = make_vendor([make_bar(days[1], close="95.05")])
+    repo = DuckDBBarRepository(tmp_path / "parquet", vendor=vendor)
+    try:
+        repo.upsert([make_bar(ts) for ts in days], source="stooq")
+        assert repo.resync_adjusted("AAPL") == 1
+        assert [b.ts for b in repo.load("AAPL", Timeframe.D1, days[0], D0 + timedelta(days=5))] == (
+            days
+        )
+    finally:
+        repo.close()
+
+
+def test_resync_adjusted_accepts_vendor_as_argument(tmp_path):
+    repo = DuckDBBarRepository(tmp_path / "parquet")
+    try:
+        repo.upsert([make_bar(D0, close="190.10")], source="stooq")
+        assert repo.resync_adjusted("AAPL", vendor=make_vendor([make_bar(D0, close="95.05")])) == 1
+    finally:
+        repo.close()
 
 
 # ----------------------------------------------------------------------
