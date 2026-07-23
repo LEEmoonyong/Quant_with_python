@@ -84,7 +84,7 @@
 
 ## Phase 4 — KIS 연동 + 페이퍼 트레이딩 (예상 7~10일, **가장 오래 걸림**)
 
-- [ ] `src/qus/adapters/kis/ratelimit.py`: 토큰 버킷
+- [x] `src/qus/adapters/kis/ratelimit.py`: 토큰 버킷 (`degrade()`/`restore()` 로 유량 자동 하향·복구, KIS_NOTES §6)
 - [ ] `src/qus/adapters/kis/auth.py`: TokenManager (SQLite 캐시, 만료 임박 시에만 갱신)
 - [ ] `src/qus/adapters/kis/rest.py`: 현재가·잔고·주문·정정취소·체결조회 (모의투자 도메인 우선)
 - [ ] `src/qus/adapters/kis/ws.py`: 웹소켓 + 지수백오프 재연결 + 구독 자동 복구 + 하트비트
