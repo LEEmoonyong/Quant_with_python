@@ -97,3 +97,45 @@
 **만료 계산 규칙 (auth.py):**
 1. **`access_token_token_expired` 문자열의 타임존 = KST(UTC+9).** (사용자 확인 2026-07-24.) 문서에 명시는 없으나 KIS 관례이며 사용자가 확정했다. auth.py 는 이 문자열을 `Asia/Seoul` 로 파싱한 뒤 즉시 UTC 로 변환해 저장한다 (규칙 3). naive 로 두면 만료가 9시간 어긋나 "잔여 10분 갱신"이 무의미해진다.
 2. **`expires_in` 실측값은 아직 미확인** — 문서 예시 `7776000`(90일)은 24시간 유효기간과 모순된다(제휴법인 값 혼입 추정). 모의투자 일반계좌 실제 반환값은 첫 호출 로그로 확인. → 그 전까지 만료의 source of truth 는 `access_token_token_expired`(포털 개요가 "이 값으로 관리하라"고 명시). `expires_in` 은 교차검증용.
+
+## 10. 해외주식 주문·계좌 — 엔드포인트·TR ID (포털 API 목록 실측 2026-07-24)
+
+> 사용자가 포털 `해외주식 주문/계좌` API 목록 스크린샷으로 확인. **경로와 TR ID 는 확정.**
+> **요청/응답 Body 필드명은 아직 미확정** — codec.py 는 그것이 있어야 쓸 수 있다(아래 §11).
+> 실전/모의 도메인은 §1. 아래 경로는 모두 `POST`(주문) 또는 `GET`(조회).
+
+| API | 경로(`/uapi/overseas-stock/v1/trading/...`) | 실전 TR ID | 모의 TR ID | 메서드 |
+|---|---|---|---|---|
+| 해외주식 주문 | `/order` | 매수 `TTTT1002U` / 매도 `TTTT1006U` | 매수 `VTTT1002U` / 매도 `VTTT1001U` | POST |
+| 정정·취소 주문 | `/order-rvsecncl` | `TTTT1004U` | `VTTT1004U` | POST |
+| 매수가능금액 조회 | `/inquire-psamount` | `TTTS3007R` | `VTTS3007R` | GET |
+| **미체결내역** | `/inquire-nccs` | `TTTS3018R` | **모의투자 미지원** | GET |
+| 잔고 | `/inquire-balance` | `TTTS3012R` | `VTTS3012R` | GET |
+| 주문체결내역 | `/inquire-ccnl` | `TTTS3035R` | `VTTS3035R` | GET |
+| 체결기준현재잔고 | `/inquire-present-balance` | `CTRP6504R` | `VTRP6504R` | GET |
+
+주의:
+- **매도 TR ID 가 실전(`TTTT1006U`)과 모의(`VTTT1001U`)에서 규칙이 다르다.** 단순히 `T→V` 치환으로 만들 수 없다. TR ID 는 매핑 테이블로 명시 관리한다(codec.py).
+- 예약주문·일별거래·기간손익·결제기준잔고 등은 **모의투자 미지원**. 우리 시스템 초기 범위(주문/잔고/체결/미체결)에는 불필요.
+
+### ★ reconciliation 설계에 영향 (task 7) ★
+**미체결내역(`inquire-nccs`)이 모의투자에서 미지원이다.** 핸드오프 §1-3 은 이걸
+"UNKNOWN 해소·reconciliation 에 필수"로 봤지만, **모의 도메인에서는 쓸 수 없다.**
+→ 페이퍼 단계의 UNKNOWN 해소·정합성 검증은 **주문체결내역(`inquire-ccnl`, `VTTS3035R`)
++ 잔고(`inquire-balance`, `VTTS3012R`)** 로 한다. 미체결 조회는 실전 전환 후에만 경로에 넣는다.
+이 분기를 task 5·7 에서 `KIS_ENV` 로 강제한다.
+
+## 11. 아직 받아야 할 것 (codec.py 를 쓰기 전)
+
+경로·TR ID 는 §10 으로 확정됐으나, **codec.py 는 필드명이 있어야 한다.** 다음의
+**요청/응답 Body 필드 표**(인증-001 문서처럼 Element/Type/Required/Description)가 필요하다:
+
+- [ ] `/order` **요청** 필드 — 계좌번호(CANO)·상품코드(ACNT_PRDT_CD)·**주문용 거래소코드**·종목코드·수량·단가·주문구분 등 정확한 Element 명
+- [ ] `/order` **응답** 필드 — 주문번호(ODNO?)·지점코드(KRX_FWDG_ORD_ORGNO?)·주문시각 등
+- [ ] `/order-rvsecncl` 요청 필드 — **원주문번호를 어떤 필드로 지정하는가**, 정정/취소 구분값
+- [ ] `/inquire-balance` 응답 필드 — 보유수량·평단·평가금액·통화
+- [ ] `/inquire-ccnl` 응답 필드 — 체결수량·체결단가·주문상태
+- [ ] **지정가/시장가 주문구분 코드값** (§1-2)
+- [ ] **거래소코드 값** (§1-5) — 주문용이 시세용(`DNAS...`)과 다른지, NASD/NYSE/AMEX 각 값
+- [ ] 현재가/호가(시세) 경로·TR ID·응답 필드 — 위 스크린샷(주문/계좌)에 없다. `해외주식현재가` 카테고리 문서 별도 필요
+- [ ] 웹소켓 체결통보/체결가 페이로드 **필드 순서**(파이프 `^` 구분)·암호화 여부 (§1-4)
