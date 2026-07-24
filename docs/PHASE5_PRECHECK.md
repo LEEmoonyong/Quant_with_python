@@ -29,9 +29,14 @@
       기준이라 당장 위험하진 않으나, 값을 알아야 교차검증이 된다.)
 - [ ] **토큰 재발급 횟수 제한에 안 걸리는지** (KIS_NOTES §3-2·§9). "1일 1회 발급 원칙 + 6시간
       갱신주기". `state.sqlite` 캐시가 재발급을 막는지 재시작 반복으로 확인.
-- [ ] **present-balance `output2.frcr_use_psbl_amt` 가 모의에서 실제로 오는지** (KIS_NOTES §17).
-      `cash()` 가 이 필드에 의존한다. 없으면 `decode_cash` 가 시끄럽게 실패하도록 돼 있으니,
-      첫 `cash()` 호출로 확인하고 필요 시 필드를 조정한다.
+- [x] **토큰 발급·잔고·현금 조회 실서버 검증** (읽기 전용, 2026-07-24). 인증 OK,
+      `inquire-balance` OK(0 보유), `present-balance output2.frcr_use_psbl_amt`(USD) OK.
+      `decode_cash` 가 실서버에서 동작 확인. **주문은 내지 않음.**
+- [x] **KIS 모의 REST 유량 = ~1/s (실측)** (KIS_NOTES §3). 2/s 는 EGW00201 로 거부, 1/s 통과.
+      → **`.env` `KIS_RATE_LIMIT_PER_SEC=1` 로 낮출 것** (지금 8). `rest.py` 가 EGW00201 시
+      자동 하향하지만, 시작값이 낮아야 초기 거부가 안 난다.
+- [ ] **모의계좌 USD 자금** — 현재 잔고·현금 0. 매수 주문이 실제로 나가려면 모의계좌에
+      USD 예수금이 있어야 한다(없으면 사이징/리스크에서 거부). KIS HTS 에서 모의자금 충전 확인.
 - [ ] **미체결(`inquire-nccs`) 모의 미지원 재확인** (KIS_NOTES §10). paper 는 `inquire-ccnl`+잔고로
       reconcile 하도록 이미 분기돼 있음. 실제로 nccs 가 막히는지 로그로 확인.
 
