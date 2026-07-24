@@ -4,12 +4,19 @@
 동기 구성만 검증한다. 실제 주문·연결은 실행(멈춤 지점 #2) 때만 일어난다.
 """
 
+import os
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from qus.cli import PaperSession, _build_paper, _LazyBarRepository, build_parser
+from qus.cli import (
+    PaperSession,
+    _acquire_single_instance,
+    _build_paper,
+    _LazyBarRepository,
+    build_parser,
+)
 from qus.config import Secrets, load_yaml
 from qus.core.errors import ConfigError
 from qus.core.models import Timeframe
@@ -61,6 +68,28 @@ def test_lazy_repo_defers_construction() -> None:
 
     _LazyBarRepository(factory)
     assert calls["n"] == 0  # 생성만으로는 팩토리 미호출
+
+
+def test_single_instance_refuses_when_live_session(tmp_path: Path) -> None:
+    """살아있는 PID 의 락이 있으면 새 세션을 거부한다 (SPEC §2)."""
+    lock = tmp_path / "paper.lock"
+    lock.write_text(str(os.getpid()))  # 현재 프로세스 = 살아있음
+    with pytest.raises(ConfigError):
+        _acquire_single_instance(lock)
+
+
+def test_single_instance_overwrites_stale_lock(tmp_path: Path) -> None:
+    """죽은 PID 의 락(크래시 잔여)은 덮어쓰고 진행한다."""
+    lock = tmp_path / "paper.lock"
+    lock.write_text("999999")  # 존재하지 않는 PID
+    _acquire_single_instance(lock)  # 예외 없이 통과
+    assert lock.read_text().strip() == str(os.getpid())
+
+
+def test_single_instance_acquires_when_absent(tmp_path: Path) -> None:
+    lock = tmp_path / "paper.lock"
+    _acquire_single_instance(lock)
+    assert lock.exists()
 
 
 def test_parser_accepts_paper() -> None:

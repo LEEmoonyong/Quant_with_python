@@ -754,26 +754,76 @@ async def _run_paper_session(session: PaperSession) -> None:
             await poller
 
 
+def _pid_alive(pid: int) -> bool:
+    """해당 PID 가 살아있는지. 크래시로 남은 스테일 락을 구분하기 위함."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        _PROCESS_QUERY_LIMITED = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(_PROCESS_QUERY_LIMITED, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return False
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_single_instance(lock: Path) -> None:
+    """한 계좌 = 한 세션 (SPEC §2). 이미 살아있는 세션이 있으면 시작을 거부한다.
+
+    두 세션이 뜨면 KIS appkey·Alpaca 연결이 충돌해 헷갈리는 에러가 난다(실측 2026-07-24).
+    여기서 명확히 막는다. 크래시로 남은 스테일 락은 PID 가 죽어 있으면 덮어쓴다.
+    """
+    import os
+
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    if lock.exists():
+        try:
+            pid = int(lock.read_text().strip())
+        except (ValueError, OSError):
+            pid = -1
+        if _pid_alive(pid):
+            raise ConfigError(
+                f"이미 paper 세션이 실행 중이다 (PID {pid}). 한 계좌에 한 세션만 (SPEC §2). "
+                f"아니라면 {lock} 를 지우고 다시 실행할 것"
+            )
+        log.warning("stale paper lock; overwriting", lock=str(lock), dead_pid=pid)
+    lock.write_text(str(os.getpid()))
+
+
 def _cmd_paper(args: argparse.Namespace, ctx: CliContext) -> int:
     secrets = Secrets()
-    session = _build_paper(args, secrets, ctx.settings)
+    lock = Path(secrets.data_dir) / "paper.lock"
+    _acquire_single_instance(lock)  # 중복 세션 거부 (SPEC §2)
+    try:
+        session = _build_paper(args, secrets, ctx.settings)
 
-    # 사람에게 무엇을 하려는지 분명히 알린다 — 이 명령은 모의계좌에 실제 주문을 낸다.
-    ctx.out.write(
-        "\n".join(
-            [
-                f"paper  {args.strategy}  {','.join(session.symbols)}  {session.tf.value}",
-                f"  KIS_ENV=paper (모의계좌), 시세=Alpaca, 체결통보=KIS {session.exec_tr_id}",
-                f"  reconcile {session.reconcile_interval_sec:.0f}s",
-                f"  kill switch: {session.kill_switch_file}",
-                "  모의계좌에 실제 주문을 제출한다. 멈추려면 Ctrl+C 또는 킬스위치 파일.",
-                "",
-            ]
+        # 사람에게 무엇을 하려는지 분명히 알린다 — 이 명령은 모의계좌에 실제 주문을 낸다.
+        ctx.out.write(
+            "\n".join(
+                [
+                    f"paper  {args.strategy}  {','.join(session.symbols)}  {session.tf.value}",
+                    f"  KIS_ENV=paper (모의계좌), 시세=Alpaca, 체결통보=KIS {session.exec_tr_id}",
+                    f"  reconcile {session.reconcile_interval_sec:.0f}s",
+                    f"  kill switch: {session.kill_switch_file}",
+                    "  모의계좌에 실제 주문을 제출한다. 멈추려면 Ctrl+C 또는 킬스위치 파일.",
+                    "",
+                ]
+            )
         )
-    )
-    ctx.out.flush()
+        ctx.out.flush()
 
-    asyncio.run(_run_paper_session(session))
+        asyncio.run(_run_paper_session(session))
+    finally:
+        lock.unlink(missing_ok=True)
     return 0
 
 
