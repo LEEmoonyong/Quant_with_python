@@ -30,13 +30,26 @@ import httpx
 import structlog
 
 from qus.adapters.kis import codec
-from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
+from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown, RateLimitError
 from qus.core.models import Order, OrderStatus, Position
 
 log = structlog.get_logger(__name__)
 
 #: 연속조회 무한루프 방지 상한. 정상 계좌라면 몇 페이지면 끝난다.
 _DEFAULT_MAX_PAGES = 50
+
+#: KIS 유량 초과 응답 코드. EGW00201 = "초당 거래건수를 초과" (실측 2026-07-24, 모의 서버).
+#: 이 코드가 오면 주문·조회 모두 **서버가 처리하기 전에** 게이트에서 막은 것이므로
+#: 주문은 나가지 않았고(안전), 즉시 재시도하지 않고 버킷 속도를 낮춘다 (KIS_NOTES §6).
+_RATE_LIMIT_MSG_CODES = frozenset({"EGW00201"})
+
+
+def _body(resp: httpx.Response) -> object:
+    """응답 본문을 파싱한다. JSON 이 아니면(에러 페이지 등) 빈 dict."""
+    try:
+        return resp.json()
+    except ValueError:
+        return {}
 
 
 class Authorizer(Protocol):
@@ -215,13 +228,16 @@ class KisRestClient:
                 f"주문 전송 응답 불명({type(exc).__name__}): client_order_id={client_order_id}. "
                 "재전송 금지, 체결내역으로 대조 필요"
             ) from exc
+        data = _body(resp)
+        # 유량 초과는 게이트에서 막힌 것 → 주문이 나가지 않았다(안전). UNKNOWN 이 아니라
+        # RateLimitError 로 올리고 버킷을 낮춘다. UNKNOWN 으로 두면 심볼이 불필요하게 막힌다.
+        self._raise_if_rate_limited(path, data)
         if resp.status_code != 200:
             # 비200 도 접수 여부 불명 — UNKNOWN. (조회의 비200 은 BrokerError 지만 주문은 다르다.)
             raise OrderStateUnknown(
                 f"주문 전송 HTTP {resp.status_code} — 접수 여부 불명: "
                 f"client_order_id={client_order_id}"
             )
-        data = resp.json()
         if not isinstance(data, dict):
             raise OrderStateUnknown(f"주문 응답이 매핑이 아니다: client_order_id={client_order_id}")
         if data.get("rt_cd") != "0":
@@ -276,11 +292,26 @@ class KisRestClient:
             resp = await self._client.get(f"{self._base}{path}", params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise BrokerError(f"KIS GET {path} 요청 실패: {type(exc).__name__}") from exc
+        # KIS 응답의 숫자는 전부 문자열이라 json() 로 float 오차가 들어오지 않는다.
+        body = _body(resp)
+        # 유량 초과(EGW00201)는 HTTP 500 + rt_cd=1 로 온다(실측). 상태코드보다 먼저 잡아
+        # 버킷을 낮추고 RateLimitError 로 올린다 (KIS_NOTES §6).
+        self._raise_if_rate_limited(path, body)
         if resp.status_code != 200:
             # 본문에 시크릿은 없다. 진단용으로 200자만.
             raise BrokerError(f"KIS GET {path} HTTP {resp.status_code}: {resp.text[:200]}")
-        # KIS 응답의 숫자는 전부 문자열이라 json() 로 float 오차가 들어오지 않는다.
-        body = resp.json()
         if not isinstance(body, dict):
             raise BrokerError(f"KIS GET {path} 응답이 매핑이 아니다")
         return body, resp.headers.get("tr_cont", "")
+
+    def _raise_if_rate_limited(self, path: str, body: object) -> None:
+        """유량 초과 응답이면 버킷을 낮추고 `RateLimitError`. 즉시 재시도하지 않는다 (§6)."""
+        if not isinstance(body, dict) or body.get("msg_cd") not in _RATE_LIMIT_MSG_CODES:
+            return
+        degrade = getattr(self._limiter, "degrade", None)
+        if callable(degrade):
+            new_rate = degrade()
+            log.warning("kis rate limited; bucket degraded", path=path, new_rate=new_rate)
+        else:
+            log.warning("kis rate limited (bucket has no degrade)", path=path)
+        raise RateLimitError(f"KIS 유량 초과 {path}: {body.get('msg_cd')}")

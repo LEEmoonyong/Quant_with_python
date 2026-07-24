@@ -20,7 +20,7 @@ import pytest
 
 from qus.adapters.kis import codec
 from qus.adapters.kis.rest import KisRestClient
-from qus.core.errors import OrderRejected, OrderStateUnknown
+from qus.core.errors import OrderRejected, OrderStateUnknown, RateLimitError
 from qus.core.models import Order, OrderStatus, OrderType, Side
 
 BASE = "https://openapivts.koreainvestment.com:29443"
@@ -157,6 +157,18 @@ async def test_submit_rejected_raises_order_rejected() -> None:
     with pytest.raises(OrderRejected) as exc:
         await make_client(Handler(resp)).submit(make_order(), exchange=codec.UsExchange.NASDAQ)
     assert "APBK1234" in str(exc.value)
+
+
+async def test_submit_rate_limited_is_not_unknown() -> None:
+    """유량 초과는 게이트에서 막힌 것 = 주문 안 나감. UNKNOWN 이 아니라 RateLimitError.
+
+    UNKNOWN 으로 두면 심볼이 불필요하게 막힌다. 유량 초과는 재시도 가능(안 나갔으니).
+    """
+    resp = httpx.Response(500, json={"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 초과"})
+    handler = Handler(resp)
+    with pytest.raises(RateLimitError):
+        await make_client(handler).submit(make_order(), exchange=codec.UsExchange.NASDAQ)
+    assert len(handler.requests) == 1  # 재시도 없음
 
 
 # ======================================================================

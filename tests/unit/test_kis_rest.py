@@ -16,7 +16,7 @@ import pytest
 
 from qus.adapters.kis import codec
 from qus.adapters.kis.rest import KisRestClient
-from qus.core.errors import BrokerError
+from qus.core.errors import BrokerError, RateLimitError
 from qus.core.models import Position
 
 BASE = "https://openapivts.koreainvestment.com:29443"
@@ -239,3 +239,29 @@ async def test_repr_hides_credentials() -> None:
     client = make_client(Handler(httpx.Response(200, json=balance_page([]))))
     assert "APPSECRET" not in repr(client)
     assert "APPKEY" not in repr(client)
+
+
+# ----------------------------------------------------------------------
+# 유량 초과 자동 하향 (EGW00201, KIS_NOTES §6) — 실측 기반
+# ----------------------------------------------------------------------
+class SpyLimiterWithDegrade(SpyLimiter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.degraded = 0
+
+    def degrade(self, factor: float = 0.5) -> float:
+        self.degraded += 1
+        return 4.0
+
+
+async def test_rate_limit_raises_and_degrades() -> None:
+    # KIS 는 유량 초과를 HTTP 500 + rt_cd=1 + msg_cd=EGW00201 로 준다(실측).
+    resp = httpx.Response(500, json={"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 초과"})
+    limiter = SpyLimiterWithDegrade()
+    client = make_client(Handler(resp), limiter=limiter)
+
+    with pytest.raises(RateLimitError):
+        await client.positions()
+
+    # 즉시 재시도하지 않고(1회 요청) 버킷을 낮춘다.
+    assert limiter.degraded == 1

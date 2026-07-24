@@ -608,7 +608,10 @@ def _build_paper(
     rest_base = kis["rest"]["paper_base"]
     ws_base = kis["ws"]["paper_base"]
 
-    bucket = TokenBucket(float(secrets.kis_rate_limit_per_sec))
+    # capacity=1: 버스트 없이 모든 호출을 간격 있게 흘린다. KIS 모의 서버가 초당
+    # 소수 건만 허용해 버스트가 EGW00201 을 유발한다(실측 2026-07-24, KIS_NOTES §3·§6).
+    # 초과 응답 시 rest.py 가 버킷을 자동 하향한다.
+    bucket = TokenBucket(float(secrets.kis_rate_limit_per_sec), capacity=1)
     state = SqliteStateStore(secrets.state_db_path)
     token = TokenManager(
         base_url=rest_base,
