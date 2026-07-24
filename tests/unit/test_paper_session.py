@@ -1,0 +1,234 @@
+"""페이퍼 세션 오케스트레이션 테스트 (Phase 4 진행순서 10).
+
+전부 가짜 컴포넌트로 배선·수명주기만 검증한다 — 네트워크·실주문 없음.
+`run_paper` 는 배관만 담으므로, "무엇을 무엇에 연결하고 종료 시 무엇을 닫는가"를 본다.
+"""
+
+import asyncio
+from datetime import UTC, datetime
+
+from qus.adapters.kis.codec import ExecutionEvent, ExecutionKind
+from qus.core.models import Position, Side, Timeframe
+from qus.engine.paper import _reconcile_loop, make_execution_handler, run_paper
+
+NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
+
+
+class FakeBarSource:
+    def __init__(self) -> None:
+        self.handler = None
+        self.started: tuple | None = None
+        self.closed = False
+
+    def on_bar(self, handler) -> None:  # noqa: ANN001
+        self.handler = handler
+
+    async def start(self, symbols, tf) -> None:  # noqa: ANN001
+        self.started = (symbols, tf)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeExecWs:
+    def __init__(self) -> None:
+        self.records_handler = None
+        self.connected = False
+        self.subscribed: tuple | None = None
+        self.closed = False
+
+    def on_records(self, tr_id, handler) -> None:  # noqa: ANN001
+        self.records_handler = handler
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    async def subscribe(self, tr_id, tr_key) -> None:  # noqa: ANN001
+        self.subscribed = (tr_id, tr_key)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeBroker:
+    def __init__(self) -> None:
+        self.fill_handler = None
+        self.recovered = False
+        self.applied: list[ExecutionEvent] = []
+        self.reconcile_unknown_calls = 0
+        self.reconcile_pos_calls = 0
+
+    def recover(self) -> None:
+        self.recovered = True
+
+    def on_fill(self, handler) -> None:  # noqa: ANN001
+        self.fill_handler = handler
+
+    async def apply_execution(self, event: ExecutionEvent) -> None:
+        self.applied.append(event)
+
+    async def reconcile_unknowns(self) -> None:
+        self.reconcile_unknown_calls += 1
+
+    async def reconcile_positions(self, local) -> bool:  # noqa: ANN001
+        self.reconcile_pos_calls += 1
+        return True
+
+
+class FakeEngine:
+    def __init__(self) -> None:
+        self.restored = False
+        self.saved = 0
+        self._bar_handler = lambda bar: asyncio.sleep(0)  # noqa: ARG005
+
+    def restore_snapshot(self) -> bool:
+        self.restored = True
+        return False
+
+    def save_snapshot(self) -> None:
+        self.saved += 1
+
+    @property
+    def bar_handler(self):  # noqa: ANN201
+        return self._bar_handler
+
+    async def on_broker_fill(self, fill) -> None:  # noqa: ANN001
+        pass
+
+    def positions(self) -> list[Position]:
+        return []
+
+
+# ----------------------------------------------------------------------
+# run_paper 배선·수명주기
+# ----------------------------------------------------------------------
+async def test_run_paper_wires_and_shuts_down() -> None:
+    engine, source, broker, ws = FakeEngine(), FakeBarSource(), FakeBroker(), FakeExecWs()
+    stop = asyncio.Event()
+
+    async def stopper() -> None:
+        await asyncio.sleep(0)
+        stop.set()
+
+    await asyncio.gather(
+        run_paper(
+            engine=engine,
+            bar_source=source,
+            broker=broker,
+            exec_ws=ws,
+            exec_tr_key="myhtsid",
+            symbols=["AAPL"],
+            tf=Timeframe.M5,
+            stop=stop,
+            sleep=lambda s: asyncio.sleep(0),
+        ),
+        stopper(),
+    )
+
+    # 복구
+    assert engine.restored is True
+    assert broker.recovered is True
+    # 배선
+    assert source.handler is engine.bar_handler
+    assert broker.fill_handler == engine.on_broker_fill
+    assert ws.connected is True
+    assert ws.subscribed == ("H0GSCNI9", "myhtsid")
+    assert source.started == (["AAPL"], Timeframe.M5)
+    # 우아한 종료
+    assert source.closed is True
+    assert ws.closed is True
+    assert engine.saved >= 1
+
+
+async def test_run_paper_without_exec_ws() -> None:
+    engine, source, broker = FakeEngine(), FakeBarSource(), FakeBroker()
+    stop = asyncio.Event()
+    stop.set()  # 즉시 종료
+    await run_paper(
+        engine=engine,
+        bar_source=source,
+        broker=broker,
+        symbols=["AAPL"],
+        tf=Timeframe.M5,
+        stop=stop,
+        sleep=lambda s: asyncio.sleep(0),
+    )
+    assert source.closed is True
+    assert engine.saved >= 1
+
+
+# ----------------------------------------------------------------------
+# 체결통보 핸들러
+# ----------------------------------------------------------------------
+def _exec_fields() -> list[str]:
+    f = [""] * 25
+    f[2], f[4], f[7] = "0000004336", "02", "AAPL"
+    f[8], f[9], f[12], f[14], f[18] = "10", "001480100", "2", "01790", "6"
+    return f
+
+
+async def test_execution_handler_decodes_and_applies() -> None:
+    applied: list[ExecutionEvent] = []
+
+    async def apply(ev: ExecutionEvent) -> None:
+        applied.append(ev)
+
+    handler = make_execution_handler(apply)
+    await handler([_exec_fields()], NOW)
+
+    assert len(applied) == 1
+    assert applied[0].kind is ExecutionKind.FILLED
+    assert applied[0].symbol == "AAPL"
+    assert applied[0].side is Side.BUY
+
+
+async def test_execution_handler_drops_malformed() -> None:
+    applied: list[ExecutionEvent] = []
+
+    async def apply(ev: ExecutionEvent) -> None:
+        applied.append(ev)
+
+    handler = make_execution_handler(apply)
+    await handler([["too", "short"]], NOW)  # 필드 부족 → 드롭
+    assert applied == []
+
+
+# ----------------------------------------------------------------------
+# reconcile 루프
+# ----------------------------------------------------------------------
+async def test_reconcile_loop_runs_then_stops() -> None:
+    broker, engine = FakeBroker(), FakeEngine()
+    stop = asyncio.Event()
+    calls = {"n": 0}
+
+    async def sleep(_s: float) -> None:
+        calls["n"] += 1
+        if calls["n"] >= 2:  # 두 번째 sleep 에서 종료 → reconcile 은 1회 실행
+            stop.set()
+        await asyncio.sleep(0)
+
+    await _reconcile_loop(broker, engine, stop, 30.0, sleep)
+    assert broker.reconcile_unknown_calls == 1
+    assert broker.reconcile_pos_calls == 1
+
+
+async def test_reconcile_loop_survives_reconcile_error() -> None:
+    engine = FakeEngine()
+    stop = asyncio.Event()
+
+    class BadBroker(FakeBroker):
+        async def reconcile_unknowns(self) -> None:
+            raise RuntimeError("boom")
+
+    broker = BadBroker()
+    calls = {"n": 0}
+
+    async def sleep(_s: float) -> None:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            stop.set()
+        await asyncio.sleep(0)
+
+    # 예외가 나도 루프가 죽지 않고 stop 까지 돈다.
+    await _reconcile_loop(broker, engine, stop, 30.0, sleep)
+    assert stop.is_set()

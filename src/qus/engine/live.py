@@ -35,7 +35,7 @@ from decimal import Decimal
 import structlog
 
 from qus.core.errors import EngineError
-from qus.core.models import Bar, Fill, Order
+from qus.core.models import Bar, Fill, Order, Position
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
 from qus.core.ports import BrokerPort, IndicatorSet, StateStore
@@ -91,6 +91,40 @@ class LiveEngine:
     def bar_handler(self) -> Callable[[Bar], Awaitable[None]]:
         """`BarSource.on_bar` 에 등록할 핸들러."""
         return self._on_bar
+
+    async def on_broker_fill(self, fill: Fill) -> None:
+        """실브로커(KIS)의 체결통보로 **비동기로** 들어오는 체결을 반영한다 (Phase 4).
+
+        시뮬 브로커는 `on_bar` 에서 봉 경계에 체결을 준다(대칭성 경로). 실브로커는
+        체결 시각이 봉과 무관하므로 웹소켓 콜백으로 들어온 즉시 반영한다. 반영 순서는
+        `_on_bar` 의 체결 블록과 같다(포트폴리오→상태→리스크→전략). 전략 컨텍스트는
+        마지막으로 처리한 봉 기준이며, 아직 봉이 없으면 `strategy.on_fill` 은 건너뛴다.
+
+        `broker.on_fill(handler)` 에 이 메서드를 등록한다. 실브로커에는 `on_bar` 가
+        없어 `_on_bar` 의 체결 블록이 비므로 이중 반영은 없다.
+        """
+        before = self._portfolio.realized_pnl
+        self._portfolio.apply(fill)
+        self._fills.append(fill)
+        if self._state is not None:
+            self._state.record_fill(fill)
+        if self._risk is not None:
+            self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
+        if self._history:
+            bar = self._history[-1]
+            self._strategy.on_fill(fill, self._context(bar, self._history, {bar.symbol: bar.close}))
+        self.save_snapshot()
+        log.info(
+            "broker fill applied",
+            symbol=fill.symbol,
+            side=fill.side.value,
+            qty=str(fill.qty),
+            price=str(fill.price),
+        )
+
+    def positions(self) -> list[Position]:
+        """엔진이 보는(체결 기준) 현재 포지션. reconciliation 이 KIS 잔고와 대조한다."""
+        return [self._portfolio.positions[s] for s in sorted(self._portfolio.positions)]
 
     async def _on_bar(self, bar: Bar) -> None:
         if not bar.is_final:

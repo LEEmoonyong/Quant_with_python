@@ -92,7 +92,7 @@
 - [x] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리**(심볼 차단·입양·재시작복구) + reconciliation(체결내역 대조·미접수 확정·포지션 드리프트 경보). 체결통보는 apply_execution 으로 수신(1차), reconcile 은 보정망
 - [x] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세 (v2 IEX/SIP, 재연결+구독복구, Decimal 가격)
 - [x] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세(HDFSCNT0) + `is_delayed` 판정. 실전 전용(모의 미지원). 접속키 발급기(`auth.ApprovalManager`, /oauth2/Approval §19) 포함. codec.decode_price_tick(§18-1, LAST 형식·틱 시각은 실전 검증 필요 §20)
-- [ ] `src/qus/cli.py paper` 명령
+- [x] `src/qus/cli.py paper` 명령 (Alpaca 시세 → TickAggregatedBarSource → LiveEngine → KISBroker, KIS 체결통보 ws → apply_execution, reconcile 루프, 킬스위치·SIGINT 종료). `engine.on_broker_fill` 로 실브로커 비동기 체결 반영. KIS_ENV=paper 게이트. 실행은 멈춤 지점 #2
 - [ ] **모의투자 계좌로 최소 4주 무중단 운영**
 
 **DoD**: 4주간 크래시 0회. 재연결 후 구독 복구가 로그로 확인됨. 로컬 포지션과 KIS 잔고가 매일 장 마감 시 일치. 레이트리밋 에러 0회.

@@ -41,6 +41,7 @@ from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
 from qus.core.errors import ConfigError, QusError
 from qus.core.models import Bar, Timeframe
 from qus.core.ports import BarRepository, BarVendor
+from qus.core.strategy.base import Strategy
 
 log = structlog.get_logger(__name__)
 
@@ -150,6 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("./reports"),
         help="리포트 HTML 을 쓸 디렉터리 (기본: ./reports)",
+    )
+
+    paper = commands.add_parser(
+        "paper",
+        help="모의투자 계좌로 실시간 페이퍼 트레이딩 (KIS_ENV=paper 필수)",
+    )
+    paper.add_argument("--strategy", required=True, help="전략 이름 (sma_cross | rsi_reversion)")
+    paper.add_argument(
+        "--symbols", required=True, type=_parse_symbols, help="쉼표 구분 심볼 (예: AAPL,MSFT)"
+    )
+    paper.add_argument("--tf", required=True, type=_parse_timeframe, help="타임프레임 (예: 5m)")
+    paper.add_argument(
+        "--cash", type=Decimal, default=Decimal("100000"), help="엔진 기준 초기 자산 USD"
+    )
+    paper.add_argument(
+        "--param", action="append", default=[], metavar="KEY=VALUE", help="전략 파라미터"
     )
 
     data = commands.add_parser("data", help="시세 데이터 수집·점검")
@@ -466,16 +483,27 @@ def _parse_params(raw: Sequence[str]) -> dict[str, object]:
     return out
 
 
-def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
-    # 무거운 것들은 이 명령에서만 필요하다. data sync 가 지연 없이 뜨게 지역 import.
+def _instantiate_strategy(name: str, params: Sequence[str], tf: Timeframe) -> Strategy:
+    """전략 이름 → 인스턴스. backtest·paper 가 공유한다."""
     import importlib
 
+    if name not in _STRATEGIES:
+        raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
+    module, cls_name = _STRATEGIES[name]
+    strategy_cls = getattr(importlib.import_module(module), cls_name)
+    strategy: Strategy = strategy_cls(params=_parse_params(params), timeframe=tf)
+    return strategy
+
+
+def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
+    # 무거운 것들은 이 명령에서만 필요하다. data sync 가 지연 없이 뜨게 지역 import.
     from qus.adapters.broker.sim_broker import SimBroker, SimCosts
     from qus.adapters.indicators.numpy_set import NumpyIndicators
     from qus.engine.backtest import BacktestEngine
     from qus.research.report import build_metrics, render_html
 
     name: str = args.strategy
+    # 전략 이름은 봉을 읽기 전에 검증한다 — 오타면 데이터 조회로 시간 끌 이유가 없다.
     if name not in _STRATEGIES:
         raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
 
@@ -492,9 +520,7 @@ def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
             "(먼저 `data sync` 로 수집할 것)"
         )
 
-    module, cls_name = _STRATEGIES[name]
-    strategy_cls = getattr(importlib.import_module(module), cls_name)
-    strategy = strategy_cls(params=_parse_params(args.param), timeframe=tf)
+    strategy = _instantiate_strategy(name, args.param, tf)
 
     result = BacktestEngine(
         strategy,
@@ -529,6 +555,191 @@ def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 # ----------------------------------------------------------------------
+# paper (실시간 모의투자)
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class PaperSession:
+    """배선이 끝난 페이퍼 세션. `_build_paper` 가 만들고 `run_paper` 가 돌린다."""
+
+    engine: object
+    bar_source: object
+    broker: object
+    exec_ws: object
+    exec_tr_id: str
+    exec_tr_key: str
+    reconcile_interval_sec: float
+    kill_switch_file: Path
+    symbols: list[str]
+    tf: Timeframe
+
+
+def _build_paper(
+    args: argparse.Namespace, secrets: Secrets, settings: Mapping[str, Any]
+) -> PaperSession:
+    """페이퍼 세션 배선. **구체 KIS/Alpaca 클래스를 import 하는 유일한 곳** (backtest 와 같은 규약).
+
+    시세는 Alpaca(KIS HDFSCNT0 은 모의 미지원, §20), 주문·잔고·체결통보는 KIS 모의 도메인.
+    """
+    from qus.adapters.broker.kis_broker import KISBroker
+    from qus.adapters.data.alpaca_feed import AlpacaFeed
+    from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
+    from qus.adapters.indicators.numpy_set import NumpyIndicators
+    from qus.adapters.kis.auth import ApprovalManager, TokenManager
+    from qus.adapters.kis.ratelimit import TokenBucket
+    from qus.adapters.kis.rest import KisRestClient
+    from qus.adapters.kis.ws import KisWsClient
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+    from qus.config import load_risk_limits
+    from qus.core.risk import RiskManager
+    from qus.engine.live import LiveEngine
+    from qus.engine.paper import EXEC_TR_ID
+
+    # paper 명령은 실계좌에 닿지 않는다. 게이트를 여기서 강제한다 (핸드오프 §3).
+    if secrets.kis_env != "paper":
+        raise ConfigError(f"paper 명령은 KIS_ENV=paper 에서만 실행한다 (지금 {secrets.kis_env!r})")
+    if not secrets.app_key or not secrets.app_secret:
+        raise ConfigError("KIS 앱키/시크릿이 비어 있다 (.env 를 확인할 것)")
+    if not secrets.alpaca_api_key or not secrets.alpaca_api_secret:
+        raise ConfigError("ALPACA_API_KEY / ALPACA_API_SECRET 가 비어 있다 (페이퍼 시세용)")
+
+    kis = settings.get("kis")
+    if not isinstance(kis, dict):
+        raise ConfigError("설정에 kis 섹션이 없다")
+    rest_base = kis["rest"]["paper_base"]
+    ws_base = kis["ws"]["paper_base"]
+
+    bucket = TokenBucket(float(secrets.kis_rate_limit_per_sec))
+    state = SqliteStateStore(secrets.state_db_path)
+    token = TokenManager(
+        base_url=rest_base,
+        app_key=secrets.app_key,
+        app_secret=secrets.app_secret,
+        state=state,
+        rate_limiter=bucket,
+    )
+    rest = KisRestClient(
+        base_url=rest_base,
+        app_key=secrets.app_key,
+        app_secret=secrets.app_secret,
+        env="paper",
+        cano=secrets.account_no,
+        acnt_prdt_cd=secrets.kis_paper_account_product_code,
+        token=token,
+        rate_limiter=bucket,
+    )
+    broker = KISBroker(rest=rest, state=state)
+
+    feed = AlpacaFeed(
+        secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
+    )
+    bar_source = TickAggregatedBarSource(feed)
+
+    approval = ApprovalManager(
+        base_url=rest_base, app_key=secrets.app_key, app_secret=secrets.app_secret
+    )
+    exec_ws = KisWsClient(url=ws_base, approval_key=approval.approval_key)
+
+    limits = load_risk_limits(dict(settings))
+    risk = RiskManager(limits, kill_switch_file=secrets.kill_switch_file)
+    strategy = _instantiate_strategy(args.strategy, args.param, args.tf)
+    engine = LiveEngine(
+        strategy,
+        broker,
+        NumpyIndicators(),
+        initial_cash=args.cash,
+        target_weight_pct=limits.max_position_pct,
+        risk=risk,
+        state_store=state,
+    )
+
+    execution = settings.get("execution")
+    interval = 30.0
+    if isinstance(execution, dict):
+        interval = float(execution.get("reconcile_interval_sec", 30))
+
+    return PaperSession(
+        engine=engine,
+        bar_source=bar_source,
+        broker=broker,
+        exec_ws=exec_ws,
+        exec_tr_id=EXEC_TR_ID["paper"],
+        exec_tr_key=secrets.kis_hts_id,
+        reconcile_interval_sec=interval,
+        kill_switch_file=secrets.kill_switch_file,
+        symbols=args.symbols,
+        tf=args.tf,
+    )
+
+
+async def _run_paper_session(session: PaperSession) -> None:
+    """세션을 돌린다. 킬스위치 파일·SIGINT 로 멈추고 우아하게 종료한다."""
+    import contextlib
+    import signal
+
+    from qus.engine.paper import run_paper
+
+    stop = asyncio.Event()
+
+    async def kill_poller() -> None:
+        while not stop.is_set():
+            if session.kill_switch_file.exists():
+                log.warning(
+                    "kill switch file present; stopping", file=str(session.kill_switch_file)
+                )
+                stop.set()
+                break
+            await asyncio.sleep(1.0)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        # Windows asyncio 는 일부 시그널 핸들러를 지원하지 않는다. 지원 안 하면 넘어간다.
+        with contextlib.suppress(NotImplementedError, AttributeError):
+            loop.add_signal_handler(sig, stop.set)
+
+    poller = asyncio.create_task(kill_poller())
+    try:
+        await run_paper(
+            engine=session.engine,
+            bar_source=session.bar_source,
+            broker=session.broker,
+            exec_ws=session.exec_ws,
+            exec_tr_id=session.exec_tr_id,
+            exec_tr_key=session.exec_tr_key,
+            symbols=session.symbols,
+            tf=session.tf,
+            stop=stop,
+            reconcile_interval_sec=session.reconcile_interval_sec,
+        )
+    finally:
+        poller.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poller
+
+
+def _cmd_paper(args: argparse.Namespace, ctx: CliContext) -> int:
+    secrets = Secrets()
+    session = _build_paper(args, secrets, ctx.settings)
+
+    # 사람에게 무엇을 하려는지 분명히 알린다 — 이 명령은 모의계좌에 실제 주문을 낸다.
+    ctx.out.write(
+        "\n".join(
+            [
+                f"paper  {args.strategy}  {','.join(session.symbols)}  {session.tf.value}",
+                f"  KIS_ENV=paper (모의계좌), 시세=Alpaca, 체결통보=KIS {session.exec_tr_id}",
+                f"  reconcile {session.reconcile_interval_sec:.0f}s",
+                f"  kill switch: {session.kill_switch_file}",
+                "  모의계좌에 실제 주문을 제출한다. 멈추려면 Ctrl+C 또는 킬스위치 파일.",
+                "",
+            ]
+        )
+    )
+    ctx.out.flush()
+
+    asyncio.run(_run_paper_session(session))
+    return 0
+
+
+# ----------------------------------------------------------------------
 # 진입점
 # ----------------------------------------------------------------------
 def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None) -> int:
@@ -547,6 +758,8 @@ def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None)
 
         if args.command == "backtest":
             return _cmd_backtest(args, ctx)
+        if args.command == "paper":
+            return _cmd_paper(args, ctx)
         if args.command == "data" and args.data_command == "sync":
             return _cmd_data_sync(args, ctx)
     except QusError as exc:
