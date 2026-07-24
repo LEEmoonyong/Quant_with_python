@@ -89,8 +89,10 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
 ## 7. 현재 상태
 
 <!-- Claude Code가 Phase를 끝낼 때마다 이 줄만 갱신한다 -->
-**Phase: 3 완료** (실행 엔진·리스크). 테스트 871개 통과.
-**대칭성 테스트 통과** — BacktestEngine 과 LiveEngine+ReplayFeed 의 거래 내역이
-digest 수준에서 완전히 일치 (리스크 포함/미포함 양쪽). 강제 종료 후 복구 검증됨.
-다음: Phase 4 (KIS 연동·페이퍼). **새 세션에서 `docs/PHASE4_HANDOFF.md` 를 읽고 시작한다.**
-사용자 승인 필요, Manual 모드 전환, KIS 스펙은 KIS_NOTES.md 에 없으면 추측 금지.
+**Phase: 4 코딩 완료 (진행순서 1~10). 테스트 1062개 통과.** `bash scripts/check.sh` ALL PASS.
+KIS 어댑터 전부 구현: ratelimit·auth(TokenManager+ApprovalManager)·codec·rest(조회+주문)·
+kis_broker(UNKNOWN·reconcile)·ws(재연결·복호화, 순수 AES)·kis_feed·`cli paper`.
+KIS 스펙은 KIS_NOTES §9~§21 에 확정 기록. **아직 실행하지 않았다 — 실주문·라이브 검증 0회.**
+남은 것(코딩 아님): **진행순서 11 = 모의투자 4주 무중단 운영.** 첫 실주문은 **멈춤 지점 #2**
+(수량·금액·심볼 승인 필요, PHASE4_HANDOFF §3). `.env` 의 `KIS_ENV=paper`/`LIVE_TRADING_ENABLED=false`
+불변. **Phase 5 진입 전 `docs/PHASE5_PRECHECK.md` 의 검증 항목을 실제로 통과해야 한다.**

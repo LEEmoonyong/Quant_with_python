@@ -1,0 +1,106 @@
+# PHASE5_PRECHECK.md — Phase 5(실전) 진입 전 검증 항목
+
+> Phase 4 **코딩**은 끝났다(진행순서 1~10, 테스트 1062개 통과). 그러나 **실행·라이브
+> 검증은 0회**다. 코드가 맞는지와 실제로 도는지는 별개다. 이 문서는 실전(Phase 5)에
+> 들어가기 전에 **실측으로 통과시켜야 할 것**을 모은다. 항목마다 근거 위치를 단다.
+>
+> 원칙: 여기 있는 항목이 하나라도 미검증이면 실계좌(`LIVE_TRADING_ENABLED=true`,
+> `KIS_ENV=live`)로 넘어가지 않는다. **가장 비싼 실수는 "코드가 통과하니 되겠지"다.**
+
+---
+
+## A. 실행 전 준비 (모의투자 운영 시작 전)
+
+- [ ] `.env` 채워짐: KIS 모의 앱키·앱시크릿·계좌번호(8자리)·상품코드·HTS ID + Alpaca 키.
+      검증은 `bash scripts/check_env.sh` (값은 출력되지 않는다). **스크린샷·붙여넣기 금지** (핸드오프 §4).
+- [ ] `KIS_ENV=paper`, `LIVE_TRADING_ENABLED=false` 확인. **이 둘은 Phase 4 내내 불변** (핸드오프 §3).
+- [ ] `git log -p` 로 `.env` 가 커밋된 적 없는지 확인 (KICKOFF §7).
+- [ ] 실행은 워크트리가 아니라 **메인 체크아웃**에서 (KICKOFF §7).
+
+---
+
+## B. 첫 호출 로그로 확정해야 할 KIS 가정 (문서만으로는 미확정)
+
+각 항목은 **모의계좌 첫 실호출 로그**로 값을 눈으로 확인한다. 추측으로 코드를 쓰지
+않았으므로(규칙 준수), 실측 후 KIS_NOTES 를 "확정"으로 갱신한다.
+
+- [ ] **`expires_in` 실측값** (KIS_NOTES §9). 문서 예시 `7776000`(90일)이 유효기간 24시간과
+      모순. 첫 토큰 발급 로그에서 실제 값 확인. (만료 판정은 `access_token_token_expired`
+      기준이라 당장 위험하진 않으나, 값을 알아야 교차검증이 된다.)
+- [ ] **토큰 재발급 횟수 제한에 안 걸리는지** (KIS_NOTES §3-2·§9). "1일 1회 발급 원칙 + 6시간
+      갱신주기". `state.sqlite` 캐시가 재발급을 막는지 재시작 반복으로 확인.
+- [ ] **present-balance `output2.frcr_use_psbl_amt` 가 모의에서 실제로 오는지** (KIS_NOTES §17).
+      `cash()` 가 이 필드에 의존한다. 없으면 `decode_cash` 가 시끄럽게 실패하도록 돼 있으니,
+      첫 `cash()` 호출로 확인하고 필요 시 필드를 조정한다.
+- [ ] **미체결(`inquire-nccs`) 모의 미지원 재확인** (KIS_NOTES §10). paper 는 `inquire-ccnl`+잔고로
+      reconcile 하도록 이미 분기돼 있음. 실제로 nccs 가 막히는지 로그로 확인.
+
+### B-2. HDFSCNT0(KIS 실시간 시세) — **실전 전까지 미검증** (KIS_NOTES §20)
+
+> HDFSCNT0 은 **모의 미지원**이라 paper 4주 운영에서 실행되지 않는다(paper 시세는 Alpaca).
+> 아래는 **Phase 5 에서 KIS 실시간 시세를 붙일 때** 실전 샘플로 반드시 검증한다.
+
+- [ ] **`LAST` 형식** (§20 가정 1): pre-formatted(`"245.0100"`)로 가정해 `Decimal(LAST)` 파싱.
+      실전에서 정수형(`"2450100"`)이면 `ZDIV` 로 `scaleb(-ZDIV)` 해야 한다. **틀리면 가격이 10⁴배 어긋난다.**
+      → 실전 첫 HDFSCNT0 프레임을 로그로 떠서 `codec.decode_price_tick` 가정을 확정.
+- [ ] **틱 시각** (§20 가정 2): `KYMD`+`KHMS`(KST)로 가정. 실전 샘플로 확인.
+
+---
+
+## C. 코드로 남은 결정 (실전 넓히기 전에 채운다)
+
+Phase 4 는 페이퍼가 목표라 일부를 **인자 주입 + 기본값**으로 열어 뒀다. 실전·다종목 전에 채운다.
+
+- [ ] **심볼 → 거래소 매핑** (KIS_NOTES §11 열린 질문). `KISBroker`·`KisFeed` 는 지금 모든 심볼을
+      **NASDAQ 기본값**으로 본다(`resolve_exchange` 주입 가능). NYSE·AMEX 종목을 거래하면
+      `OVRS_EXCG_CD` 가 틀려 주문이 거부되거나 엉뚱하게 나간다. 후보: (a) `config/universe.yaml`
+      에 거래소 컬럼, (b) present-balance/현재가 응답에서 취득. **NASDAQ 외 종목 거래 전 필수.**
+- [ ] **MARKETABLE_LIMIT 지정가 계산** (KIS_NOTES §3-6). 현재 planner 는 `limit_price=bar.close`
+      로 제출한다(마감가 지정가). §3-6 의 "반대편 호가 + N틱"은 아직 아니다. 실전에서는
+      HDFSCNT0 의 `PBID`/`PASK`(§18-1)로 반대편 호가를 계산하도록 채운다. (페이퍼는 현 방식으로 관측.)
+- [ ] **웹소켓 동시구독 상한 강제** (KIS_NOTES §3-3, `KIS_WS_MAX_SUBSCRIPTIONS`). 유니버스가 커지면
+      LiveEngine 이 구독 수를 상한으로 잘라야 한다. 소수 종목 페이퍼에서는 문제 없으나 실전 전 확인.
+- [ ] **시세 지연 상태 연동** (KIS_NOTES §21, ROADMAP Phase 5). `KisFeed.is_delayed` 는 지금
+      생성자 인자(기본 False). 실제 시세 신청 상태를 조회해 채우는 로직은 Phase 5 몫.
+
+---
+
+## D. 모의투자 무중단 운영 검증 (Phase 4 DoD — 실제로 해본다)
+
+ROADMAP Phase 4 DoD + KICKOFF §7. **코드가 아니라 운영으로** 통과시킨다.
+
+- [ ] **4주간 크래시 0회** (ROADMAP DoD). `python -m qus.cli paper --strategy ... --symbols ... --tf 5m`.
+- [ ] **재연결 후 구독 복구가 로그로 확인됨** — 네트워크를 끊었다 붙여 `ws.py`/`alpaca_feed`
+      재연결·재구독 로그 확인 (KICKOFF §7).
+- [ ] **로컬 포지션 ↔ KIS 잔고가 매일 장 마감 시 일치** — `reconcile_positions` 경보 0회
+      (지속 불일치 시 `position drift alert`).
+- [ ] **레이트리밋 에러 0회** — 모든 REST 가 토큰 버킷 통과(§3-1). 에러 나면 버킷 속도 하향 로그 확인.
+- [ ] **강제 종료 후 재시작 시 포지션·미체결·UNKNOWN 복구** — `engine.restore_snapshot` +
+      `broker.recover` (KICKOFF §7, SPEC N4).
+- [ ] **킬스위치를 실행 중에 실제로 눌러본다** — 킬스위치 파일 생성 시 신규 진입 중단 + 세션 종료 (KICKOFF §7).
+- [ ] **주문 타임아웃을 인위적으로 만들어 중복 주문이 안 나가는지** — 단위 테스트로는 증명됨
+      (`test_submit_timeout_does_not_retry_no_duplicate`). **실운영에서도** UNKNOWN→심볼 차단→
+      reconcile 해소가 로그로 도는지 확인 (KICKOFF §7).
+
+---
+
+## E. 첫 실주문 = 멈춤 지점 #2 (사용자 승인)
+
+- [ ] `paper` 세션이 **첫 실주문을 내기 전**, 수량·금액·심볼을 사용자에게 보여주고 **명시적 승인**을
+      받는다 (PHASE4_HANDOFF §3 멈춤 지점 #2). 코드 작성과 실행은 별개다.
+
+---
+
+## F. 실계좌(Phase 5) 전환 — KICKOFF §7 최종 체크
+
+위(A~E)를 4주로 통과한 뒤에만. `LIVE_TRADING_ENABLED` 를 켜는 지점은 코드에서 단 한 곳
+(`Secrets.require_live_gate()`)인지, 최대 손실 시나리오 금액이 감당 가능한지 (KICKOFF §7).
+**실전 도메인 전환은 `.env` 의 `KIS_ENV=live` 만** (URL 하드코딩 금지, KIS_NOTES §8).
+
+---
+
+### 요약: 지금 어디인가
+
+- **코드**: Phase 4 진행순서 1~10 완료. 테스트 1062개. `scripts/check.sh` ALL PASS.
+- **실행**: 0회. 위 B(실측 확정)·D(무중단 운영)·E(첫 주문 승인)가 전부 미완.
+- **다음 한 걸음**: `bash scripts/check_env.sh` 로 `.env` 형식 점검 → `paper` 첫 실행(멈춤 지점 #2에서 승인).
