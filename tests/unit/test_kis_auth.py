@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from qus.adapters.kis.auth import TokenManager
+from qus.adapters.kis.auth import ApprovalManager, TokenManager
 from qus.adapters.store.sqlite_state import SqliteStateStore
 from qus.core.errors import AuthError
 
@@ -251,3 +251,71 @@ async def test_concurrent_calls_issue_once(store: SqliteStateStore) -> None:
     await asyncio.gather(*(tm.token() for _ in range(5)))
 
     assert rec.calls == 1  # 락으로 중복 발급 방지
+
+
+# ----------------------------------------------------------------------
+# ApprovalManager — 웹소켓 접속키 (§19)
+# ----------------------------------------------------------------------
+def make_approval(recorder: Recorder | None = None) -> tuple[ApprovalManager, Recorder]:
+    rec = recorder or Recorder(httpx.Response(200, json={"approval_key": "a2585daf-xyz"}))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(rec))
+    mgr = ApprovalManager(base_url=BASE, app_key=APP_KEY, app_secret=APP_SECRET, client=client)
+    return mgr, rec
+
+
+async def test_approval_key_issued() -> None:
+    mgr, rec = make_approval()
+    assert await mgr.approval_key() == "a2585daf-xyz"
+    assert rec.calls == 1
+    req = rec.requests[0]
+    assert str(req.url) == f"{BASE}/oauth2/Approval"
+
+
+async def test_approval_request_uses_secretkey_field() -> None:
+    """★ 함정 ★ WS 는 secretkey 필드에 appsecret 값을 넣는다 (§19)."""
+    mgr, rec = make_approval()
+    await mgr.approval_key()
+    body = rec.last_json()
+    assert body == {
+        "grant_type": "client_credentials",
+        "appkey": APP_KEY,
+        "secretkey": APP_SECRET,  # 값은 appsecret 과 동일, 이름만 secretkey
+    }
+    assert "appsecret" not in body
+
+
+async def test_approval_key_cached() -> None:
+    mgr, rec = make_approval()
+    await mgr.approval_key()
+    await mgr.approval_key()
+    assert rec.calls == 1  # 두 번째는 HTTP 없이 캐시
+
+
+async def test_approval_invalidate_forces_reissue() -> None:
+    mgr, rec = make_approval(
+        Recorder(
+            httpx.Response(200, json={"approval_key": "k1"}),
+            httpx.Response(200, json={"approval_key": "k2"}),
+        )
+    )
+    assert await mgr.approval_key() == "k1"
+    mgr.invalidate()
+    assert await mgr.approval_key() == "k2"
+    assert rec.calls == 2
+
+
+async def test_approval_http_error_raises() -> None:
+    mgr, _ = make_approval(Recorder(httpx.Response(403, text="denied")))
+    with pytest.raises(AuthError):
+        await mgr.approval_key()
+
+
+async def test_approval_missing_key_raises() -> None:
+    mgr, _ = make_approval(Recorder(httpx.Response(200, json={"nope": "x"})))
+    with pytest.raises(AuthError):
+        await mgr.approval_key()
+
+
+async def test_approval_repr_hides_base_only() -> None:
+    mgr, _ = make_approval()
+    assert APP_SECRET not in repr(mgr)

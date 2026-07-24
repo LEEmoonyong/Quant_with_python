@@ -292,3 +292,39 @@ status_name, ord_tmd)로. `odno==""` 인 빈 행은 건너뛴다. reconciliation
   - `CNTG_QTY`: 주문통보=주문수량, 체결통보=체결수량. `ODER_QTY`: 체결통보 시 주문수량. `CNTG_UNPR`=체결단가.
   - **★ CNTG_UNPR 소수점 함정 ★**: 국가별 소수점 생략 위치가 다르다. **미국 4자리** — `"001480100"` → `148.0100`. 일본1/중국3/홍콩3/베트남0. codec 이 나라별로 소수점 삽입. (`CNTG_UNPR12` 는 12자리 버전.)
 - **★ task 7 함의 ★**: 미체결조회(`inquire-nccs`)가 모의 미지원이지만 **체결통보(`H0GSCNI9`)는 모의 지원** → 페이퍼에서도 실시간 체결/접수 알림을 받는다. reconciliation·UNKNOWN 해소의 1차 신호는 이 통보, 대조는 체결내역(`inquire-ccnl`)·잔고.
+
+## 19. 실시간 웹소켓 접속키 발급 [실시간-000] — 확정 (실측 2026-07-24)
+
+`POST /oauth2/Approval` (실전 9443 / 모의 29443). `content-type: application/json; utf-8`.
+요청 Body: `grant_type="client_credentials"`, `appkey`, **`secretkey`**.
+응답 Body: `approval_key`(String 286). rt_cd 봉투 없이 approval_key 만 온다(성공 시).
+
+**★ 함정 ★ `secretkey` 값은 REST 의 `appsecret` 과 동일하다** (문서 명시: "appsecret와 secretkey는 동일").
+즉 값은 같고 **필드명만** REST=`appsecret` / WS=`secretkey` 로 다르다.
+
+유효기간 24시간이나 **세션 연결 시 초기 1회만** 사용 → 세션이 살아있으면 재발급 불필요.
+→ `ApprovalManager` 는 메모리에 1회 캐시하고, 없을 때만 발급한다. ws 구독 헤더의 `approval_key` 로 쓴다.
+
+## 20. 실시간지연체결가 `HDFSCNT0` 틱 디코딩 — 구현 + ★미확인 가정★
+
+§18-1 의 26필드를 `Tick` 으로 변환(`codec.decode_price_tick`). **HDFSCNT0 은 모의 미지원이라
+페이퍼에서 실행되지 않는다** — `kis_feed` 는 실전 전용이고, 아래 두 가정은 **Phase 5 전 실전
+샘플로 반드시 검증**해야 한다(§18-1 문서에 응답 예시가 없어 확정 불가):
+
+1. **`LAST`(현재가) 형식** — 현재가상세 REST(§15)가 `"245.0100"` 처럼 **이미 소수점 찍힌** 문자열을
+   주므로, 실시간 `LAST` 도 pre-formatted 로 가정하고 `Decimal(LAST)` 로 파싱한다. 만약 실전에서
+   정수형(`"2450100"`)으로 오면 `ZDIV`(소수점자리수)로 `scaleb(-ZDIV)` 해야 한다 → **실전 로그로 확인.**
+2. **틱 시각** — `KYMD`(한국일자 YYMMDD, idx6) + `KHMS`(한국시간 HHMMSS, idx7)를 KST 로 보고 UTC 변환.
+   파싱 실패 시 수신시각(received_at)으로 폴백.
+
+`size` 는 `EVOL`(체결량, idx19). `symbol` 은 `SYMB`(idx1).
+
+**거래소코드 3중 체계에 시세 추가**: 주문 `NASD/NYSE/AMEX`, 현재가/시세 `NAS/NYS/AMS`.
+tr_key = `D`+시장구분(`NAS/NYS/AMS`)+종목코드 (무료=`D`, 유료실시간=`R`). 미국 무료는 0분지연(실시간).
+
+## 21. is_delayed 판정 (KIS_NOTES §3-5)
+
+미국 무료 HDFSCNT0 은 **0분지연 = 실시간**이므로 `is_delayed=False`. 아시아는 15분지연.
+US 전용인 우리 시스템에선 False 가 맞다. 다만 **실제 시세 신청 상태 확인은 Phase 5** 몫
+(ROADMAP Phase 5 "실시간 시세 신청 상태 확인"). task 9 의 `KisFeed.is_delayed` 는 생성자 인자로
+받아 노출하고(기본 False=미국 실시간), 실제 신청상태 연동은 Phase 5 에서 채운다.

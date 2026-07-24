@@ -91,7 +91,7 @@
 - [x] `src/qus/adapters/kis/codec.py`: 응답 → 도메인 모델 변환 (주문 요청/응답, 잔고→Position, 체결내역→ExecutionRecord, 거래소코드·TR ID. 정정취소·현재가 디코딩은 해당 스펙 도착 시 추가, KIS_NOTES §11-14)
 - [x] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리**(심볼 차단·입양·재시작복구) + reconciliation(체결내역 대조·미접수 확정·포지션 드리프트 경보). 체결통보는 apply_execution 으로 수신(1차), reconcile 은 보정망
 - [x] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세 (v2 IEX/SIP, 재연결+구독복구, Decimal 가격)
-- [ ] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세 + `is_delayed` 판정
+- [x] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세(HDFSCNT0) + `is_delayed` 판정. 실전 전용(모의 미지원). 접속키 발급기(`auth.ApprovalManager`, /oauth2/Approval §19) 포함. codec.decode_price_tick(§18-1, LAST 형식·틱 시각은 실전 검증 필요 §20)
 - [ ] `src/qus/cli.py paper` 명령
 - [ ] **모의투자 계좌로 최소 4주 무중단 운영**
 

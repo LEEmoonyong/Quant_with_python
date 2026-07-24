@@ -492,3 +492,47 @@ def test_decode_execution_report_sell_side() -> None:
 def test_decode_execution_report_short_payload_raises() -> None:
     with pytest.raises(BrokerError):
         codec.decode_execution_report(["1", "2", "3"], received_at=AS_OF)
+
+
+# ----------------------------------------------------------------------
+# 시세용 거래소코드 + 체결가 → Tick (§18-1)
+# ----------------------------------------------------------------------
+def test_feed_exchange_codes() -> None:
+    assert codec.feed_exchange_code(codec.UsExchange.NASDAQ) == "NAS"
+    assert codec.feed_exchange_code(codec.UsExchange.NYSE) == "NYS"
+    assert codec.feed_exchange_code(codec.UsExchange.AMEX) == "AMS"
+
+
+def _tick_fields(*, symbol: str = "AAPL", last: str = "245.0100", evol: str = "100") -> list[str]:
+    f = [""] * 26
+    f[1] = symbol  # SYMB
+    f[6], f[7] = "260724", "230530"  # KYMD, KHMS (KST)
+    f[11] = last  # LAST
+    f[19] = evol  # EVOL
+    return f
+
+
+def test_decode_price_tick() -> None:
+    tick = codec.decode_price_tick(_tick_fields(), received_at=AS_OF)
+    assert tick.symbol == "AAPL"
+    assert tick.price == Decimal("245.0100")
+    assert tick.size == Decimal("100")
+    # KYMD/KHMS = 2026-07-24 23:05:30 KST → 14:05:30 UTC.
+    assert tick.ts == datetime(2026, 7, 24, 14, 5, 30, tzinfo=UTC)
+
+
+def test_decode_price_tick_bad_time_falls_back_to_received() -> None:
+    f = _tick_fields()
+    f[6], f[7] = "", ""  # 시각 없음 → 수신시각 폴백
+    tick = codec.decode_price_tick(f, received_at=AS_OF)
+    assert tick.ts == AS_OF
+
+
+def test_decode_price_tick_zero_price_raises() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_price_tick(_tick_fields(last="0"), received_at=AS_OF)
+
+
+def test_decode_price_tick_short_payload_raises() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_price_tick(["a", "b"], received_at=AS_OF)

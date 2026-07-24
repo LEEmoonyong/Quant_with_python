@@ -1,0 +1,106 @@
+"""KisFeed — `MarketDataFeed` 포트의 KIS 웹소켓 구현 (Phase 4 진행순서 9).
+
+KIS 실시간체결가(`HDFSCNT0`, §18-1)를 `Tick` 으로 흘린다. `KisWsClient`(전송)와
+`codec.decode_price_tick`(파싱) 위에 얇게 얹혀, `TickAggregatedBarSource` 가 Alpaca 든
+KIS 든 모르고 쓰게 한다(같은 포트).
+
+## ★ 실전 전용 ★
+
+`HDFSCNT0` 은 **모의투자 미지원**이다(§18-1). 따라서 페이퍼 단계(task 11)에서는
+이 피드가 아니라 `AlpacaFeed` 를 쓴다. `KisFeed` 는 실전(Phase 5)에서만 경로에 들어가며,
+그 전에 §20 의 두 가정(`LAST` 형식·틱 시각)을 실전 로그로 검증해야 한다.
+
+## tr_key
+
+구독키는 `D`+시장구분(`NAS/NYS/AMS`)+종목코드다(§18-1). 심볼→거래소 매핑은
+`resolve_exchange` 로 주입받는다(broker 와 같은 열린 질문, KIS_NOTES §11).
+
+## is_delayed
+
+미국 무료 시세는 0분지연=실시간이라 기본 `False` (§21). 실제 시세 신청 상태 연동은
+Phase 5 의 몫이므로 생성자 인자로 노출만 한다.
+"""
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+
+import structlog
+
+from qus.adapters.kis import codec
+from qus.adapters.kis.ws import KisWsClient
+from qus.core.errors import BrokerError, ValidationError
+from qus.core.models import Tick
+
+log = structlog.get_logger(__name__)
+
+_TR_ID = "HDFSCNT0"
+#: 무료(지연) 시세 프리픽스. 미국은 0분지연이라 사실상 실시간 (§18-1). 유료는 "R".
+_FREE_PREFIX = "D"
+
+
+class KisFeed:
+    """`MarketDataFeed` 구현 — KIS 실시간체결가."""
+
+    def __init__(
+        self,
+        *,
+        ws: KisWsClient,
+        resolve_exchange: Callable[[str], codec.UsExchange] | None = None,
+        delayed: bool = False,
+    ) -> None:
+        self._ws = ws
+        self._exchange = resolve_exchange or (lambda _symbol: codec.UsExchange.NASDAQ)
+        self._delayed = delayed
+        self._handler: Callable[[Tick], Awaitable[None]] | None = None
+        self._keys: dict[str, str] = {}  # symbol → tr_key
+
+    def __repr__(self) -> str:
+        return f"KisFeed(subscribed={sorted(self._keys)!r}, delayed={self._delayed})"
+
+    # ------------------------------------------------------------------
+    # MarketDataFeed 포트
+    # ------------------------------------------------------------------
+    def on_tick(self, handler: Callable[[Tick], Awaitable[None]]) -> None:
+        self._handler = handler
+
+    async def connect(self) -> None:
+        self._ws.on_records(_TR_ID, self._on_records)
+        await self._ws.connect()
+
+    async def subscribe(self, symbols: list[str]) -> None:
+        for symbol in symbols:
+            tr_key = self._tr_key(symbol)
+            self._keys[symbol] = tr_key
+            await self._ws.subscribe(_TR_ID, tr_key)
+
+    async def unsubscribe(self, symbols: list[str]) -> None:
+        for symbol in symbols:
+            tr_key = self._keys.pop(symbol, None) or self._tr_key(symbol)
+            await self._ws.unsubscribe(_TR_ID, tr_key)
+
+    async def close(self) -> None:
+        await self._ws.close()
+
+    @property
+    def is_delayed(self) -> bool:
+        """미국 무료 시세는 실시간(0분지연)이라 기본 False (§21). Phase 5 에서 신청상태 연동."""
+        return self._delayed
+
+    # ------------------------------------------------------------------
+    # 내부
+    # ------------------------------------------------------------------
+    def _tr_key(self, symbol: str) -> str:
+        return f"{_FREE_PREFIX}{codec.feed_exchange_code(self._exchange(symbol))}{symbol}"
+
+    async def _on_records(self, records: list[list[str]], received_at: datetime) -> None:
+        handler = self._handler
+        if handler is None:
+            return
+        for fields in records:
+            try:
+                tick = codec.decode_price_tick(fields, received_at=received_at)
+            except (BrokerError, ValidationError, ArithmeticError) as exc:
+                # 틱 하나가 망가져도 스트림을 죽이지 않는다(alpaca_feed 와 같은 규약).
+                log.warning("dropped malformed kis tick", error=str(exc))
+                continue
+            await handler(tick)

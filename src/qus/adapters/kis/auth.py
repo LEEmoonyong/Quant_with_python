@@ -49,6 +49,9 @@ _EXPIRY_FMT = "%Y-%m-%d %H:%M:%S"
 #: 캐시 스냅샷 키. 환경별로 분리하려면 배선에서 넘긴다.
 _DEFAULT_CACHE_KEY = "kis_access_token"
 
+#: 웹소켓 접속키 발급 경로 (§19).
+_APPROVAL_PATH = "/oauth2/Approval"
+
 
 class RateLimiter(Protocol):
     """토큰 버킷의 최소 표면. `ratelimit.TokenBucket` 이 이를 만족한다."""
@@ -232,3 +235,77 @@ class TokenManager:
                 "expires_at": tok.expires_at,
             },
         )
+
+
+class ApprovalManager:
+    """웹소켓 접속키(`approval_key`)를 발급·캐시한다 (§19).
+
+    접속키는 **세션 연결 시 초기 1회만** 쓰이고 유효기간 24시간이라, 프로세스 메모리에
+    한 번 캐시하면 충분하다(재시작 시 재발급, 한 번의 값싼 호출). `KisWsClient` 의
+    `approval_key` 로 이 인스턴스의 `approval_key` 메서드를 그대로 넘긴다.
+
+    ★ 함정 (§19): 요청 필드명이 `secretkey` 지만 **값은 REST 의 appsecret 과 동일**하다.
+    이름만 다르다. 여기서 `app_secret` 을 `secretkey` 로 실어 보낸다.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        app_key: str,
+        app_secret: str,
+        client: httpx.AsyncClient | None = None,
+        rate_limiter: RateLimiter | None = None,
+    ) -> None:
+        self._base = base_url.rstrip("/")
+        self._app_key = app_key
+        self._app_secret = app_secret
+        self._client = client if client is not None else httpx.AsyncClient()
+        self._limiter = rate_limiter
+        self._key: str | None = None
+        self._lock = asyncio.Lock()
+
+    def __repr__(self) -> str:
+        return f"ApprovalManager(base_url={self._base!r})"
+
+    async def approval_key(self) -> str:
+        """유효한 접속키. 없으면 1회 발급해 캐시한다."""
+        if self._key is not None:
+            return self._key
+        async with self._lock:
+            if self._key is not None:
+                return self._key
+            self._key = await self._issue()
+            return self._key
+
+    def invalidate(self) -> None:
+        """세션이 죽어 접속키를 새로 받아야 할 때 캐시를 비운다."""
+        self._key = None
+
+    async def _issue(self) -> str:
+        if self._limiter is not None:
+            await self._limiter.acquire()  # 예외 없이 토큰 버킷 통과 (§3-1)
+        body = {
+            "grant_type": "client_credentials",
+            "appkey": self._app_key,
+            "secretkey": self._app_secret,  # ★ 값은 appsecret 과 동일, 이름만 secretkey (§19)
+        }
+        try:
+            resp = await self._client.post(
+                f"{self._base}{_APPROVAL_PATH}",
+                content=json.dumps(body),
+                headers={"content-type": "application/json; utf-8"},
+            )
+        except httpx.HTTPError as exc:
+            raise AuthError(f"접속키 발급 요청 실패: {type(exc).__name__}") from exc
+        if resp.status_code != 200:
+            raise AuthError(f"접속키 발급 HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise AuthError("접속키 응답이 JSON 이 아니다") from exc
+        key = data.get("approval_key") if isinstance(data, dict) else None
+        if not isinstance(key, str) or not key:
+            raise AuthError("응답에 approval_key 가 없다")
+        log.info("kis approval key issued")  # 키 값은 로그에 남기지 않는다
+        return key

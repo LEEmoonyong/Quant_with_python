@@ -18,13 +18,16 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from qus.core.errors import BrokerError, ValidationError
-from qus.core.models import Order, OrderType, Position, Side
+from qus.core.models import Order, OrderType, Position, Side, Tick
+
+_KST = ZoneInfo("Asia/Seoul")
 
 KisEnv = Literal["paper", "live"]
 
@@ -49,6 +52,13 @@ _ORDER_EXCH_CODE: dict[UsExchange, str] = {
     UsExchange.NASDAQ: "NASD",
     UsExchange.NYSE: "NYSE",
     UsExchange.AMEX: "AMEX",
+}
+
+#: 시세/현재가용 거래소코드 (§15·§18-1). 주문용(`NASD`)과 또 다르다.
+_FEED_EXCH_CODE: dict[UsExchange, str] = {
+    UsExchange.NASDAQ: "NAS",
+    UsExchange.NYSE: "NYS",
+    UsExchange.AMEX: "AMS",
 }
 
 #: 주문 TR ID (§10·§12). 매도가 실전/모의에서 규칙이 달라 치환으로 만들 수 없다.
@@ -77,6 +87,11 @@ _ORD_DVSN: dict[OrderType, str] = {
 
 def order_exchange_code(exchange: UsExchange) -> str:
     return _ORDER_EXCH_CODE[exchange]
+
+
+def feed_exchange_code(exchange: UsExchange) -> str:
+    """실시간 시세 tr_key 용 거래소코드 (`NAS`/`NYS`/`AMS`, §18-1)."""
+    return _FEED_EXCH_CODE[exchange]
 
 
 def order_tr_id(env: KisEnv, side: Side) -> str:
@@ -436,6 +451,43 @@ def _ws_price(fields: Sequence[str]) -> Decimal | None:
     places = _UNPR_DECIMALS.get(fields[_ODER_COND].strip(), _DEFAULT_UNPR_DECIMALS)
     price = _decimal(raw, "CNTG_UNPR").scaleb(-places)
     return price if price > 0 else None
+
+
+# ----------------------------------------------------------------------
+# 웹소켓 실시간체결가 → Tick (§18-1, HDFSCNT0)
+# ----------------------------------------------------------------------
+# §18-1 필드 인덱스(0-based). 순서가 스펙이다.
+_TICK_SYMB, _TICK_KYMD, _TICK_KHMS, _TICK_LAST, _TICK_EVOL = 1, 6, 7, 11, 19
+_MIN_TICK_FIELDS = 20  # EVOL(19)까지 필요
+
+
+def decode_price_tick(fields: Sequence[str], *, received_at: datetime) -> Tick:
+    """실시간체결가 페이로드(`^` 분리)를 `Tick` 으로 (§18-1).
+
+    ★ 미확인 가정 (§20, 실전 샘플로 검증 필요): `LAST` 는 현재가상세 REST 처럼 이미
+    소수점이 찍힌 문자열(`"245.0100"`)로 본다. 정수형이면 `ZDIV` 로 스케일해야 한다.
+    시각은 `KYMD`(한국일자)+`KHMS`(한국시간) KST → UTC, 파싱 실패 시 수신시각.
+    """
+    if len(fields) < _MIN_TICK_FIELDS:
+        raise BrokerError(f"체결가 필드 수 부족: {len(fields)} < {_MIN_TICK_FIELDS}")
+    symbol = fields[_TICK_SYMB].strip()
+    price = _decimal(fields[_TICK_LAST] or "0", "LAST")
+    if price <= 0:
+        raise BrokerError(f"체결가가 0 이하다: {fields[_TICK_LAST]!r}")
+    size = _decimal(fields[_TICK_EVOL] or "0", "EVOL")
+    ts = _kst_ts(fields[_TICK_KYMD].strip(), fields[_TICK_KHMS].strip()) or received_at
+    return Tick(symbol=symbol, ts=ts, price=price, size=size)
+
+
+def _kst_ts(ymd6: str, hms6: str) -> datetime | None:
+    """`YYMMDD`+`HHMMSS`(KST)를 UTC 로. 형식이 안 맞으면 None(호출부가 수신시각으로 폴백)."""
+    if len(ymd6) != 6 or len(hms6) != 6 or not (ymd6 + hms6).isdigit():
+        return None
+    try:
+        naive = datetime.strptime(f"20{ymd6}{hms6}", "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    return naive.replace(tzinfo=_KST).astimezone(UTC)
 
 
 # ----------------------------------------------------------------------
