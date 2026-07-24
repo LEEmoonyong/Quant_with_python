@@ -70,7 +70,7 @@ class FakeBroker:
     async def reconcile_unknowns(self) -> None:
         self.reconcile_unknown_calls += 1
 
-    async def reconcile_positions(self, local) -> bool:  # noqa: ANN001
+    async def reconcile_positions(self, local, *, symbols=None) -> bool:  # noqa: ANN001
         self.reconcile_pos_calls += 1
         return True
 

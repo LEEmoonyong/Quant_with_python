@@ -300,22 +300,32 @@ class KISBroker:
                 misses=misses,
             )
 
-    async def reconcile_positions(self, local: list[Position]) -> bool:
+    async def reconcile_positions(
+        self, local: list[Position], *, symbols: set[str] | None = None
+    ) -> bool:
         """로컬 포지션을 KIS 잔고와 대조한다. 일치하면 True.
 
         미국 결제 주기와 KIS 정산 시점 차이로 일시적 불일치는 정상이므로,
         **즉시 오류가 아니라 연속 `drift_limit` 회 불일치 시 경보**한다 (KIS_NOTES §4).
+
+        `symbols` 를 주면 **그 심볼만** 대조한다. 엔진이 거래하지 않는 계좌의 기존
+        보유(예: 다른 종목)까지 비교하면 영원히 불일치로 경보가 울린다(실측 2026-07-24,
+        GOOGL). 엔진의 관심은 자기가 거래·보유하는 심볼뿐이다.
         """
         remote = await self._rest.positions()
-        if _qty_map(local) == _qty_map(remote):
+        local_map, remote_map = _qty_map(local), _qty_map(remote)
+        if symbols is not None:
+            local_map = {s: q for s, q in local_map.items() if s in symbols}
+            remote_map = {s: q for s, q in remote_map.items() if s in symbols}
+        if local_map == remote_map:
             self._pos_mismatch_streak = 0
             return True
         self._pos_mismatch_streak += 1
         log.warning(
             "position mismatch",
             streak=self._pos_mismatch_streak,
-            local=_qty_map(local),
-            remote=_qty_map(remote),
+            local=local_map,
+            remote=remote_map,
         )
         if self._pos_mismatch_streak >= self._drift_limit:
             log.error("position drift alert", streak=self._pos_mismatch_streak)

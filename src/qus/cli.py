@@ -821,7 +821,14 @@ def _cmd_paper(args: argparse.Namespace, ctx: CliContext) -> int:
         )
         ctx.out.flush()
 
-        asyncio.run(_run_paper_session(session))
+        try:
+            asyncio.run(_run_paper_session(session))
+        except KeyboardInterrupt:
+            # Ctrl+C: run_paper 의 finally 가 이미 우아하게 종료(스냅샷 저장·연결 닫기)했다.
+            # 트레이스백 대신 한 줄로 끝낸다.
+            log.info("paper interrupted by user")
+            ctx.out.write("\npaper 세션을 종료했습니다 (Ctrl+C).\n")
+            ctx.out.flush()
     finally:
         lock.unlink(missing_ok=True)
     return 0

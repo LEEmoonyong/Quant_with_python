@@ -317,6 +317,20 @@ async def test_reconcile_positions_drift_alerts_after_limit(state: SqliteStateSt
     assert await broker.reconcile_positions(local) is False  # 2회 연속 → 경보(로그)
 
 
+async def test_reconcile_positions_ignores_unmanaged_symbols(state: SqliteStateStore) -> None:
+    """★ 실측(GOOGL) ★ 거래하지 않는 계좌 기존 보유는 대조에서 제외한다."""
+    rest = FakeRest()
+    # KIS 에는 GOOGL 1주가 있지만 우리는 AAPL 만 거래한다.
+    rest._positions = [
+        Position(symbol="GOOGL", qty=Decimal("1"), avg_price=Decimal("100"), opened_at=NOW)
+    ]
+    broker, _ = make_broker(state, rest)
+    # AAPL 로 좁히면 GOOGL 은 무시 → 일치.
+    assert await broker.reconcile_positions([], symbols={"AAPL"}) is True
+    # 좁히지 않으면 GOOGL 때문에 불일치.
+    assert await broker.reconcile_positions([]) is False
+
+
 # ======================================================================
 # 복구 · 위임 · 취소
 # ======================================================================

@@ -63,18 +63,22 @@ async def _reconcile_loop(
     stop: asyncio.Event,
     interval_sec: float,
     sleep: Callable[[float], Awaitable[None]],
+    symbols: set[str] | None = None,
 ) -> None:
     """주기적으로 UNKNOWN·포지션을 KIS 와 대조한다 (보정망, KIS_NOTES §4).
 
-    reconcile 실패가 세션을 죽이면 안 되므로 넓게 잡아 로그만 남기고 계속한다.
+    포지션 대조는 **거래하는 심볼만** 본다 — 계좌의 무관한 기존 보유까지 비교하면
+    영원히 불일치 경보가 울린다. reconcile 실패가 세션을 죽이면 안 되므로 넓게 잡아
+    로그만 남기고 계속한다.
     """
     while not stop.is_set():
         await sleep(interval_sec)
         if stop.is_set():
             break
         try:
+            local_positions = engine.positions()  # type: ignore[attr-defined]
             await broker.reconcile_unknowns()  # type: ignore[attr-defined]
-            await broker.reconcile_positions(engine.positions())  # type: ignore[attr-defined]
+            await broker.reconcile_positions(local_positions, symbols=symbols)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 — reconcile 실패가 세션을 멈추면 안 된다
             log.warning("reconcile failed", error=str(exc))
 
@@ -115,7 +119,7 @@ async def run_paper(
     # 3. 봉 소스 시작(피드 연결·구독 포함)
     await bar_source.start(symbols, tf)  # type: ignore[attr-defined]
     reconcile_task = asyncio.create_task(
-        _reconcile_loop(broker, engine, stop, reconcile_interval_sec, sleep)
+        _reconcile_loop(broker, engine, stop, reconcile_interval_sec, sleep, set(symbols))
     )
     log.info("paper session started", symbols=symbols, tf=tf.value, exec=exec_ws is not None)
 
