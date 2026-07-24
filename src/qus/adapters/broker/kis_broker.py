@@ -26,21 +26,24 @@ PENDING_NEW ──접수──▶ NEW ──▶ PARTIALLY_FILLED ──▶ FILLE
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from enum import StrEnum
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
 import structlog
 
 from qus.adapters.kis import codec
+from qus.adapters.kis.codec import ExecutionEvent, ExecutionKind
 from qus.adapters.kis.rest import KisRestClient
 from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
-from qus.core.models import Fill, Order, OrderStatus, Position, Side
+from qus.core.models import Fill, Order, OrderStatus, Position
 
 log = structlog.get_logger(__name__)
+
+# ExecutionEvent·ExecutionKind 는 codec 이 소유한다(§18-2 파싱이 KIS 스펙이라).
+# 여기서 re-export 해 기존 import 경로(`kis_broker.ExecutionEvent`)를 유지한다.
+__all__ = ["ExecutionEvent", "ExecutionKind", "KISBroker", "OrderStateStore"]
 
 
 class OrderStateStore(Protocol):
@@ -64,33 +67,6 @@ _DEFAULT_UNKNOWN_MISS_LIMIT = 3
 
 #: 로컬↔KIS 포지션 연속 불일치 경보 임계 (KIS_NOTES §4: N회 연속 불일치 시 경보).
 _DEFAULT_DRIFT_LIMIT = 3
-
-
-class ExecutionKind(StrEnum):
-    """체결통보의 정규화된 종류. KIS 필드(`CNTG_YN`/`RFUS_YN`/`RCTF_CLS`) 해석은
-    codec(task 8)이 하고, broker 는 이 정규화된 값만 받는다."""
-
-    ACCEPTED = "ACCEPTED"  # 주문 접수 확인
-    FILLED = "FILLED"  # (부분)체결
-    REJECTED = "REJECTED"
-    CANCELED = "CANCELED"
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionEvent:
-    """체결통보 한 건의 정규화 형태. KIS 문자열이 없는 broker 입력 계약이다.
-
-    task 8 의 웹소켓 codec 이 `H0GSCNI9` 페이로드(§18-2)를 이걸로 변환해 넣는다.
-    `reconcile_unknowns` 도 체결내역을 같은 의미로 다룬다.
-    """
-
-    broker_order_id: str  # "{BRNC_NO}/{ODER_NO}" — 우리 규약
-    symbol: str
-    side: Side
-    kind: ExecutionKind
-    qty: Decimal  # 체결이면 이번 체결수량, 접수면 주문수량
-    price: Decimal | None  # 체결가(체결일 때만)
-    ts: datetime
 
 
 class KISBroker:

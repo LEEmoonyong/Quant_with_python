@@ -432,3 +432,63 @@ def test_read_cursor_last_page() -> None:
     assert codec.read_cursor({}, "D").has_more is False
     assert codec.read_cursor({}, "E").has_more is False
     assert codec.read_cursor({}, "").has_more is False
+
+
+# ----------------------------------------------------------------------
+# 웹소켓 체결통보 → ExecutionEvent (§18-2)
+# ----------------------------------------------------------------------
+def _exec_fields(
+    *,
+    oder_no: str = "0000004336",
+    seln: str = "02",  # 매수
+    rctf: str = "0",
+    symbol: str = "AAPL",
+    cntg_qty: str = "10",
+    cntg_unpr: str = "001480100",  # 미국 4자리 → 148.0100
+    rfus: str = "0",
+    cntg_yn: str = "2",  # 체결
+    brnc: str = "01790",
+    oder_cond: str = "6",  # NASDAQ
+) -> list[str]:
+    f = [""] * 25
+    f[2], f[4], f[5], f[7] = oder_no, seln, rctf, symbol
+    f[8], f[9], f[11], f[12] = cntg_qty, cntg_unpr, rfus, cntg_yn
+    f[14], f[18] = brnc, oder_cond
+    return f
+
+
+def test_decode_execution_report_fill() -> None:
+    ev = codec.decode_execution_report(_exec_fields(), received_at=AS_OF)
+    assert ev.kind is codec.ExecutionKind.FILLED
+    assert ev.broker_order_id == "01790/0000004336"
+    assert ev.symbol == "AAPL"
+    assert ev.side is Side.BUY
+    assert ev.qty == Decimal("10")
+    assert ev.price == Decimal("148.0100")  # 미국 4자리 소수점 삽입
+    assert ev.ts == AS_OF
+
+
+def test_decode_execution_report_accepted() -> None:
+    ev = codec.decode_execution_report(_exec_fields(cntg_yn="1"), received_at=AS_OF)
+    assert ev.kind is codec.ExecutionKind.ACCEPTED
+    assert ev.price is None  # 접수는 체결가 없음
+
+
+def test_decode_execution_report_rejected() -> None:
+    ev = codec.decode_execution_report(_exec_fields(rfus="1", cntg_yn="1"), received_at=AS_OF)
+    assert ev.kind is codec.ExecutionKind.REJECTED
+
+
+def test_decode_execution_report_canceled() -> None:
+    ev = codec.decode_execution_report(_exec_fields(rctf="2", cntg_yn="1"), received_at=AS_OF)
+    assert ev.kind is codec.ExecutionKind.CANCELED
+
+
+def test_decode_execution_report_sell_side() -> None:
+    ev = codec.decode_execution_report(_exec_fields(seln="01"), received_at=AS_OF)
+    assert ev.side is Side.SELL
+
+
+def test_decode_execution_report_short_payload_raises() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_execution_report(["1", "2", "3"], received_at=AS_OF)

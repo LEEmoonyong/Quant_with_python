@@ -16,6 +16,7 @@
 출처(universe/현재가/하드코딩)는 broker/배선의 몫이라 codec 은 거래소를 **인자로 받는다**.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -344,6 +345,97 @@ def decode_executions(resp: dict[str, object]) -> list[ExecutionRecord]:
             )
         )
     return records
+
+
+# ----------------------------------------------------------------------
+# 웹소켓 체결통보 → ExecutionEvent (§18-2, H0GSCNI0/H0GSCNI9)
+# ----------------------------------------------------------------------
+class ExecutionKind(StrEnum):
+    """체결통보의 정규화된 종류. KIS 필드 해석은 여기(codec)서 하고, broker 는 이 값만 받는다."""
+
+    ACCEPTED = "ACCEPTED"  # 주문 접수 확인
+    FILLED = "FILLED"  # (부분)체결
+    REJECTED = "REJECTED"
+    CANCELED = "CANCELED"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionEvent:
+    """체결통보 한 건의 정규화 형태. KIS 문자열이 없는 broker 입력 계약이다 (§18-2).
+
+    `broker.apply_execution` 이 이걸 받아 주문 상태를 전이한다. codec 에 두는 이유는
+    (a) 필드 해석이 KIS 스펙이고 (b) broker→codec 은 있지만 codec→broker 는 없어야
+    순환 import 가 안 생기기 때문이다.
+    """
+
+    broker_order_id: str  # "{BRNC_NO}/{ODER_NO}" — 우리 규약
+    symbol: str
+    side: Side
+    kind: ExecutionKind
+    qty: Decimal  # 체결이면 이번 체결수량, 접수면 주문수량 (둘 다 CNTG_QTY 위치)
+    price: Decimal | None  # 체결가(체결일 때만)
+    ts: datetime
+
+
+#: 매도매수구분(`SELN_BYOV_CLS`) → Side. 01매도/03전매도, 02매수/04환매수 (§18-2).
+_WS_SIDE: dict[str, Side] = {"01": Side.SELL, "03": Side.SELL, "02": Side.BUY, "04": Side.BUY}
+
+#: `CNTG_UNPR` 국가별 소수점 자리수. `ODER_COND`(해외종목구분) 기준. 미국 4자리 (§18-2).
+_UNPR_DECIMALS: dict[str, int] = {"6": 4, "7": 4, "8": 4, "9": 4, "D": 1, "E": 0, "F": 0}
+_DEFAULT_UNPR_DECIMALS = 4  # 미국
+
+# §18-2 체결통보 페이로드 필드 인덱스(0-based). 순서가 곧 스펙이다.
+_ODER_NO, _OODER_NO, _SELN_BYOV, _RCTF = 2, 3, 4, 5
+_STCK_SHRN, _CNTG_QTY, _CNTG_UNPR, _RFUS_YN, _CNTG_YN = 7, 8, 9, 11, 12
+_BRNC_NO, _ODER_COND = 14, 18
+_MIN_EXEC_FIELDS = 19  # ODER_COND(18)까지는 반드시 있어야 한다
+
+
+def decode_execution_report(fields: Sequence[str], *, received_at: datetime) -> ExecutionEvent:
+    """체결통보 페이로드(`^` 분리, 복호화된 뒤)를 `ExecutionEvent` 로 (§18-2).
+
+    체결시간(`STCK_CNTG_HOUR`)은 거래소에 따라 안 오므로, 수신 시각(`received_at`)을
+    쓴다(문서 권고). `CNTG_UNPR` 은 국가별 소수점 생략이라 자리수를 삽입한다.
+    """
+    if len(fields) < _MIN_EXEC_FIELDS:
+        raise BrokerError(f"체결통보 필드 수 부족: {len(fields)} < {_MIN_EXEC_FIELDS}")
+
+    seln = fields[_SELN_BYOV].strip()
+    side = _WS_SIDE.get(seln)
+    if side is None:
+        raise BrokerError(f"알 수 없는 매도매수구분: {seln!r}")
+
+    kind = _exec_kind(fields)
+    price = _ws_price(fields) if kind is ExecutionKind.FILLED else None
+    return ExecutionEvent(
+        broker_order_id=f"{fields[_BRNC_NO].strip()}/{fields[_ODER_NO].strip()}",
+        symbol=fields[_STCK_SHRN].strip(),
+        side=side,
+        kind=kind,
+        qty=_decimal(fields[_CNTG_QTY] or "0", "CNTG_QTY"),
+        price=price,
+        ts=received_at,
+    )
+
+
+def _exec_kind(fields: Sequence[str]) -> ExecutionKind:
+    # 순서 주의: 거부 > 체결 > 취소확정 > 접수.
+    if fields[_RFUS_YN].strip() == "1":
+        return ExecutionKind.REJECTED
+    if fields[_CNTG_YN].strip() == "2":  # 2:체결
+        return ExecutionKind.FILLED
+    if fields[_RCTF].strip() == "2":  # 2:취소
+        return ExecutionKind.CANCELED
+    return ExecutionKind.ACCEPTED  # 1:주문·정정·취소·거부 접수 통보
+
+
+def _ws_price(fields: Sequence[str]) -> Decimal | None:
+    raw = fields[_CNTG_UNPR].strip()
+    if not raw:
+        return None
+    places = _UNPR_DECIMALS.get(fields[_ODER_COND].strip(), _DEFAULT_UNPR_DECIMALS)
+    price = _decimal(raw, "CNTG_UNPR").scaleb(-places)
+    return price if price > 0 else None
 
 
 # ----------------------------------------------------------------------
