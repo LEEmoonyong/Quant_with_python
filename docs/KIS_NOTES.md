@@ -174,15 +174,17 @@
 
 §12 로 `/order` 요청·응답과 주문용 거래소코드·주문구분은 확정됐다. **남은 것:**
 
-- [ ] `/order-rvsecncl`(정정취소) 요청 Body — 원주문번호 지정 필드(`ORGN_ODNO`?·`KRX_FWDG_ORD_ORGNO`?), 정정/취소 구분값(`RVSE_CNCL_DVSN_CD`?)
-- [x] `/inquire-balance`(잔고) 응답 Body — §13 확정
-- [x] `/inquire-ccnl`(주문체결내역) 응답 Body — §14 확정
-- [~] 현재가 — §15 확정하되 **모의 미지원 + 호가(bid/ask) 없음**. 페이퍼 가격은 Alpaca 피드로.
-- [ ] **해외주식 호가(orderbook, bid/ask)** REST — 현재가상세엔 없다. MARKETABLE_LIMIT 반대편호가용(실전)
-- [ ] 웹소켓 체결통보/체결가 페이로드 **필드 순서**(파이프 `^`)·암호화 여부 (§1-4)
+**Phase 4 스펙은 전부 확보됐다** (2026-07-24, 4개 카테고리 xlsx). 남은 것 없음.
+- [x] `/order-rvsecncl`(정정취소) — §16 확정
+- [x] `/inquire-balance`(잔고) — §13 확정
+- [x] `/inquire-ccnl`(주문체결내역) — §14 확정
+- [x] 현금(cash) — §17 확정(present-balance output2)
+- [x] 현재가상세 — §15 (모의 미지원, 페이퍼는 Alpaca)
+- [x] 호가(bid/ask) — 별도 REST 불필요. 실시간체결가 `HDFSCNT0` 의 `PBID`/`PASK` 로 대체(§18-1)
+- [x] 웹소켓 체결가·체결통보 필드순서·암호화 — §18 확정
 
-**열린 설계 질문**: 주문은 `OVRS_EXCG_CD` 가 필수인데 심볼→거래소(AAPL=NASD 등) 매핑의 출처가 미정.
-후보: (a) `config/universe.yaml` 에 거래소 컬럼 추가, (b) 현재가 조회 응답에서 취득, (c) 하드코딩.
+**열린 설계 질문(코드 시점에 결정)**: 주문은 `OVRS_EXCG_CD` 가 필수인데 심볼→거래소(AAPL=NASD 등) 매핑의 출처가 미정.
+후보: (a) `config/universe.yaml` 에 거래소 컬럼 추가, (b) present-balance/현재가 응답에서 취득, (c) 하드코딩.
 codec 은 거래소를 **인자로 받고**, 이 매핑 책임은 broker/배선(task 7)으로 미룬다. 추측하지 않는다.
 
 ## 13. 해외주식 잔고 [v1_해외주식-006] — 확정 스펙 (실측 2026-07-24)
@@ -236,3 +238,57 @@ status_name, ord_tmd)로. `odno==""` 인 빈 행은 건너뛴다. reconciliation
    **매수/매도 호가는 별도 `해외주식 호가` API** 가 있어야 한다(§11 목록에 추가). 실전 MARKETABLE_LIMIT 구현 시 필요.
 - → **거래소코드 체계가 3개**다: 주문 `NASD/NYSE/AMEX`, 현재가 `NAS/NYS/AMS`, 시세(웹소켓) `DNAS...`. codec 이 각각 매핑을 단일 관리.
 - 현재가 codec 디코딩은 KIS 실전 시세를 붙일 때(task 9 부근) 구현. 지금(페이퍼)은 Alpaca 로 충분하므로 보류.
+
+## 16. 해외주식 정정취소주문 [v1_해외주식-003] — 확정 (실측 2026-07-24)
+
+`POST /uapi/overseas-stock/v1/trading/order-rvsecncl`. TR `TTTT1004U`(실전)/`VTTT1004U`(모의). **BODY key 대문자.**
+매수/매도 구분 없이 **환경당 TR 하나**(주문과 달리 매도/매수로 안 갈림).
+요청 Body: `CANO`,`ACNT_PRDT_CD`,`OVRS_EXCG_CD`(NASD/NYSE/AMEX),`PDNO`(종목),
+`ORGN_ODNO`(**원주문번호=주문 응답/체결내역의 `ODNO`**),`RVSE_CNCL_DVSN_CD`(**01정정/02취소**),
+`ORD_QTY`,`OVRS_ORD_UNPR`(**취소 시 `"0"`**),`MGCO_APTM_ODNO`(N),`ORD_SVR_DVSN_CD`(N,`"0"`).
+응답 output: 주문과 동일(`KRX_FWDG_ORD_ORGNO`,`ODNO`,`ORD_TMD`).
+
+**★ codec/broker 함의 ★**:
+- 취소는 `ORGN_ODNO`(= `ODNO`만) + `OVRS_EXCG_CD` + `PDNO` + `ORD_QTY` 가 필요. **`KRX_FWDG_ORD_ORGNO`(지점)는 취소에 안 쓴다.**
+  → 우리 `broker_order_id`(`"{org}/{odno}"`)에서 **odno 부분만** `ORGN_ODNO` 로 쓴다.
+- `BrokerPort.cancel(client_order_id)` 만으로는 부족 — 원주문의 symbol·exchange·qty 를 로컬 주문 저장소에서 조회해야 한다(broker, task 7).
+
+## 17. 현금(cash) 조회 — 두 경로 (실측 2026-07-24)
+
+`cash()`(USD/KRW dict, §5)를 채울 소스. **잔고(§13)에는 현금이 없다.**
+
+**A. 체결기준현재잔고 [v1_해외주식-008]** — `GET .../trading/inquire-present-balance`, TR `CTRP6504R`/`VTRP6504R`.
+요청 Query: `CANO`,`ACNT_PRDT_CD`,`WCRC_FRCR_DVSN_CD`(01원화/02외화),`NATN_CD`(000전체/840미국),`TR_MKET_CD`(00전체/01나스닥…),`INQR_DVSN_CD`(00전체).
+- `output1`: 종목별 잔고(§13 대안). `output2`: **통화별** — `crcy_cd`,`frcr_dncl_amt_2`(외화예수금=현금),`frcr_use_psbl_amt`(외화사용가능),`frcr_drwg_psbl_amt_1`(출금가능),`frst_bltn_exrt`(환율).
+- `output3`: 계좌합계(총평가·총자산 등)인데 **모의투자 미지원**(모의는 output1·output2 만).
+- → **`cash()` USD 는 output2 에서 `crcy_cd=="USD"` 행의 `frcr_use_psbl_amt`(사용가능) 사용.** 모의에서 동작(output2 는 지원).
+
+**B. 매수가능금액조회 [v1_해외주식-014]** — `GET .../trading/inquire-psamount`, TR `TTTS3007R`/`VTTS3007R`.
+요청 Query: `CANO`,`ACNT_PRDT_CD`,`OVRS_EXCG_CD`,`OVRS_ORD_UNPR`,`ITEM_CD`(종목·단가 **필수**).
+응답 output: `ord_psbl_frcr_amt`(주문가능외화금액),`ovrs_ord_psbl_amt`,`max_ord_psbl_qty`,`exrt`(환율) 등.
+- 종목·단가를 줘야 하는 "이 종목 몇 주 살 수 있나" 성격. 일반 `cash()` 엔 A 가 적합. B 는 사이징 검증용 보조.
+
+→ **결정: `cash()` 는 A(present-balance output2)로 구현.** task 5 에서.
+
+## 18. 웹소켓 실시간 §1-4 — 확정 (실측 2026-07-24)
+
+**공통 프레임**: 수신은 파이프 `|` 로 `{암호화플래그}|{tr_id}|{건수}|{body}`. `body` 는 `^` 구분 문자열(건수만큼 반복).
+암호화플래그 `0`=평문, `1`=AES 암호문(아래 체결통보). 구독 요청은 JSON `{"header":{approval_key,custtype,tr_type,content-type:"utf-8"},"body":{"input":{"tr_id","tr_key"}}}`. `tr_type` `1`=등록/`2`=해제.
+
+### 18-1. 실시간지연체결가 `HDFSCNT0` [실시간-007] — **모의 미지원**
+- `tr_key` = `D`+시장구분(3)+종목코드. 무료(지연)=`D`, 유료(실시간)=`R` 프리픽스. 미국 시장구분 `NAS/NYS/AMS`(현재가와 동일 체계).
+  미국은 0분지연(사실상 실시간). **모의 미지원 → 페이퍼 가격은 Alpaca**(재확인).
+- **응답 필드 순서**(`^`, 26개): `RSYM^SYMB^ZDIV^TYMD^XYMD^XHMS^KYMD^KHMS^OPEN^HIGH^LOW^LAST^SIGN^DIFF^RATE^PBID^PASK^VBID^VASK^EVOL^TVOL^TAMT^BIVL^ASVL^STRN^MTYP`
+  - `LAST`=현재가, `PBID`/`PASK`=**매수/매도 호가**(bid/ask 가 여기 있다!), `VBID`/`VASK`=호가잔량, `ZDIV`=소수점자리수, `KHMS`=한국시간.
+  - → 실전 MARKETABLE_LIMIT 은 별도 호가 REST 없이 이 피드의 `PBID`/`PASK` 로 반대편 호가를 얻을 수 있다.
+
+### 18-2. 실시간체결통보 `H0GSCNI0`(실전)/`H0GSCNI9`(모의) [실시간-009] — **모의 지원**
+- `tr_key` = **HTS ID**(종목 아님). 계좌 단위 체결 알림. 모의 도메인 `ws://ops.koreainvestment.com:31000`.
+- **★ 암호화됨 ★**: 구독 성공 응답의 `body.output` 에 `{iv, key}` 가 온다(`key` 32바이트, `iv` 16바이트). 이후 push 는 프레임 암호화플래그 `1`, body 는 base64 **AES-CBC** 암호문 → `key`/`iv` 로 복호화 후 `^` 파싱.
+  구독 ack 예: `{"header":{"tr_id","tr_key","encrypt":"N"},"body":{"rt_cd":"0","msg_cd":"OPSP0000","msg1":"SUBSCRIBE SUCCESS","output":{"iv":"...","key":"..."}}}`.
+- **복호화 후 필드 순서**(`^`, 25개): `CUST_ID^ACNT_NO^ODER_NO^OODER_NO^SELN_BYOV_CLS^RCTF_CLS^ODER_KIND2^STCK_SHRN_ISCD^CNTG_QTY^CNTG_UNPR^STCK_CNTG_HOUR^RFUS_YN^CNTG_YN^ACPT_YN^BRNC_NO^ODER_QTY^ACNT_NAME^CNTG_ISNM^ODER_COND^DEBT_GB^DEBT_DATE^START_TM^END_TM^TM_DIV_TP^CNTG_UNPR12`
+  - `ODER_NO`=주문번호, `OODER_NO`=원주문번호, `BRNC_NO`=지점번호 → **`broker_order_id` = `"{BRNC_NO}/{ODER_NO}"`** 로 우리 규약과 매칭.
+  - `SELN_BYOV_CLS`(01매도/02매수/03전매도/04환매수), `RCTF_CLS`(0정상/1정정/2취소), `CNTG_YN`(**1=주문·정정·취소·거부 / 2=체결**), `RFUS_YN`(0정상/1거부), `ACPT_YN`(1접수/2확인/3취소).
+  - `CNTG_QTY`: 주문통보=주문수량, 체결통보=체결수량. `ODER_QTY`: 체결통보 시 주문수량. `CNTG_UNPR`=체결단가.
+  - **★ CNTG_UNPR 소수점 함정 ★**: 국가별 소수점 생략 위치가 다르다. **미국 4자리** — `"001480100"` → `148.0100`. 일본1/중국3/홍콩3/베트남0. codec 이 나라별로 소수점 삽입. (`CNTG_UNPR12` 는 12자리 버전.)
+- **★ task 7 함의 ★**: 미체결조회(`inquire-nccs`)가 모의 미지원이지만 **체결통보(`H0GSCNI9`)는 모의 지원** → 페이퍼에서도 실시간 체결/접수 알림을 받는다. reconciliation·UNKNOWN 해소의 1차 신호는 이 통보, 대조는 체결내역(`inquire-ccnl`)·잔고.
