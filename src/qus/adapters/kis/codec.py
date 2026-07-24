@@ -27,6 +27,13 @@ from qus.core.models import Order, OrderType, Position, Side
 
 KisEnv = Literal["paper", "live"]
 
+#: 엔드포인트 경로. KIS 문자열이라 여기(codec)에 모은다 (핸드오프 §1).
+PATH_ORDER = "/uapi/overseas-stock/v1/trading/order"
+PATH_CANCEL = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
+PATH_BALANCE = "/uapi/overseas-stock/v1/trading/inquire-balance"
+PATH_CCNL = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+PATH_PRESENT_BALANCE = "/uapi/overseas-stock/v1/trading/inquire-present-balance"
+
 
 class UsExchange(StrEnum):
     """미국 거래소. 주문 시 `OVRS_EXCG_CD` 로 변환된다."""
@@ -54,6 +61,11 @@ _ORDER_TR_ID: dict[tuple[KisEnv, Side], str] = {
 #: 정정·취소 TR ID (§10).
 _CANCEL_TR_ID: dict[KisEnv, str] = {"live": "TTTT1004U", "paper": "VTTT1004U"}
 
+#: 조회 TR ID (§10·§13·§14·§17).
+_BALANCE_TR_ID: dict[KisEnv, str] = {"live": "TTTS3012R", "paper": "VTTS3012R"}
+_CCNL_TR_ID: dict[KisEnv, str] = {"live": "TTTS3035R", "paper": "VTTS3035R"}
+_PRESENT_BAL_TR_ID: dict[KisEnv, str] = {"live": "CTRP6504R", "paper": "VTRP6504R"}
+
 #: 도메인 주문유형 → `ORD_DVSN`. 둘 다 지정가(00)로 나간다.
 #: MARKETABLE_LIMIT 은 호가 조회로 지정가를 만들어 제출하므로 KIS 에는 지정가다 (§3-6).
 _ORD_DVSN: dict[OrderType, str] = {
@@ -72,6 +84,18 @@ def order_tr_id(env: KisEnv, side: Side) -> str:
 
 def cancel_tr_id(env: KisEnv) -> str:
     return _CANCEL_TR_ID[env]
+
+
+def balance_tr_id(env: KisEnv) -> str:
+    return _BALANCE_TR_ID[env]
+
+
+def executions_tr_id(env: KisEnv) -> str:
+    return _CCNL_TR_ID[env]
+
+
+def present_balance_tr_id(env: KisEnv) -> str:
+    return _PRESENT_BAL_TR_ID[env]
 
 
 def _num(value: Decimal) -> str:
@@ -275,3 +299,114 @@ def decode_executions(resp: dict[str, object]) -> list[ExecutionRecord]:
             )
         )
     return records
+
+
+# ----------------------------------------------------------------------
+# 현금 → cash dict (§17, present-balance output2)
+# ----------------------------------------------------------------------
+def decode_cash(resp: dict[str, object]) -> dict[str, Decimal]:
+    """`/inquire-present-balance` 응답의 `output2`(통화별)를 `{통화: 사용가능금액}` 으로.
+
+    `frcr_use_psbl_amt`(외화사용가능금액)를 현금으로 본다 (§17). `output3`(계좌합계)는
+    모의 미지원이라 쓰지 않는다. `cash()` 규약(USD/KRW dict, §5)에 맞춘다.
+    """
+    check_rt_cd(resp)
+    rows = resp.get("output2")
+    if not isinstance(rows, list):
+        return {}
+    cash: dict[str, Decimal] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        crcy = str(row.get("crcy_cd", "")).strip()
+        if not crcy:
+            continue
+        cash[crcy] = _decimal(row.get("frcr_use_psbl_amt", "0"), "frcr_use_psbl_amt")
+    return cash
+
+
+# ----------------------------------------------------------------------
+# 조회 요청 쿼리 빌더 — KIS 필드명은 전부 여기에만 (핸드오프 §1)
+# ----------------------------------------------------------------------
+#: 잔고/체결내역 조회의 미국 전체 거래소코드. 모의에서 `NASD`=미국전체 (§13).
+US_ALL_EXCG = "NASD"
+
+
+def balance_query(
+    *, cano: str, acnt_prdt_cd: str, exchange_code: str, currency: str, ctx_fk: str, ctx_nk: str
+) -> dict[str, str]:
+    """`/inquire-balance` Query (§13)."""
+    return {
+        "CANO": cano,
+        "ACNT_PRDT_CD": acnt_prdt_cd,
+        "OVRS_EXCG_CD": exchange_code,
+        "TR_CRCY_CD": currency,
+        "CTX_AREA_FK200": ctx_fk,
+        "CTX_AREA_NK200": ctx_nk,
+    }
+
+
+def executions_query(
+    *,
+    cano: str,
+    acnt_prdt_cd: str,
+    start_yyyymmdd: str,
+    end_yyyymmdd: str,
+    symbol: str,
+    exchange_code: str,
+    ctx_fk: str,
+    ctx_nk: str,
+) -> dict[str, str]:
+    """`/inquire-ccnl` Query (§14). 전체조회는 symbol=""·exchange="%"."""
+    return {
+        "CANO": cano,
+        "ACNT_PRDT_CD": acnt_prdt_cd,
+        "PDNO": symbol,
+        "ORD_STRT_DT": start_yyyymmdd,
+        "ORD_END_DT": end_yyyymmdd,
+        "SLL_BUY_DVSN": "00",  # 전체
+        "CCLD_NCCS_DVSN": "00",  # 전체(체결+미체결)
+        "OVRS_EXCG_CD": exchange_code,
+        "SORT_SQN": "DS",  # 정순
+        "ORD_DT": "",
+        "ORD_GNO_BRNO": "",
+        "ODNO": "",  # ODNO 로는 검색 불가 (§14)
+        "CTX_AREA_FK200": ctx_fk,
+        "CTX_AREA_NK200": ctx_nk,
+    }
+
+
+def present_balance_query(*, cano: str, acnt_prdt_cd: str) -> dict[str, str]:
+    """`/inquire-present-balance` Query — 외화·미국 전체 (§17)."""
+    return {
+        "CANO": cano,
+        "ACNT_PRDT_CD": acnt_prdt_cd,
+        "WCRC_FRCR_DVSN_CD": "02",  # 외화
+        "NATN_CD": "000",  # 전체 국가
+        "TR_MKET_CD": "00",  # 전체 시장
+        "INQR_DVSN_CD": "00",  # 전체
+    }
+
+
+# ----------------------------------------------------------------------
+# 연속조회 커서 (ctx_area_fk200/nk200 + 응답헤더 tr_cont)
+# ----------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class PageCursor:
+    """연속조회 상태. `has_more` 면 `ctx_fk`/`ctx_nk` 를 다음 요청 Query 에 넣는다."""
+
+    ctx_fk: str
+    ctx_nk: str
+    has_more: bool
+
+
+def read_cursor(resp: dict[str, object], tr_cont: str) -> PageCursor:
+    """응답 body 의 `ctx_area_*` 와 응답헤더 `tr_cont` 로 다음 페이지 여부를 판정.
+
+    `tr_cont` `F`/`M` = 다음 데이터 있음, `D`/`E` = 마지막 (§13·§14).
+    """
+    return PageCursor(
+        ctx_fk=str(resp.get("ctx_area_fk200", "")).strip(),
+        ctx_nk=str(resp.get("ctx_area_nk200", "")).strip(),
+        has_more=tr_cont.strip().upper() in ("F", "M"),
+    )

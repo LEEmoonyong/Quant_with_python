@@ -310,3 +310,91 @@ def test_decode_executions_skips_empty_odno() -> None:
 def test_decode_executions_propagates_failure() -> None:
     with pytest.raises(BrokerError):
         codec.decode_executions({"rt_cd": "1", "msg_cd": "E", "msg1": "f"})
+
+
+# ----------------------------------------------------------------------
+# 조회 TR ID (§13·§14·§17)
+# ----------------------------------------------------------------------
+def test_query_tr_ids() -> None:
+    assert codec.balance_tr_id("live") == "TTTS3012R"
+    assert codec.balance_tr_id("paper") == "VTTS3012R"
+    assert codec.executions_tr_id("paper") == "VTTS3035R"
+    assert codec.present_balance_tr_id("paper") == "VTRP6504R"
+
+
+# ----------------------------------------------------------------------
+# 현금 → cash dict (§17)
+# ----------------------------------------------------------------------
+def test_decode_cash() -> None:
+    resp = {
+        "rt_cd": "0",
+        "msg_cd": "x",
+        "msg1": "y",
+        "output2": [
+            {"crcy_cd": "USD", "frcr_use_psbl_amt": "1234.56"},
+            {"crcy_cd": "KRW", "frcr_use_psbl_amt": "5000000"},
+        ],
+    }
+    cash = codec.decode_cash(resp)
+    assert cash == {"USD": Decimal("1234.56"), "KRW": Decimal("5000000")}
+
+
+def test_decode_cash_empty() -> None:
+    assert codec.decode_cash({"rt_cd": "0", "msg_cd": "x", "msg1": "y"}) == {}
+
+
+def test_decode_cash_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_cash({"rt_cd": "1", "msg_cd": "E", "msg1": "f"})
+
+
+# ----------------------------------------------------------------------
+# 쿼리 빌더 — KIS 필드명은 codec 에만 (핸드오프 §1)
+# ----------------------------------------------------------------------
+def test_balance_query() -> None:
+    q = codec.balance_query(
+        cano=CANO, acnt_prdt_cd=PRDT, exchange_code="NASD", currency="USD", ctx_fk="", ctx_nk=""
+    )
+    assert q["CANO"] == CANO
+    assert q["OVRS_EXCG_CD"] == "NASD"
+    assert q["TR_CRCY_CD"] == "USD"
+    assert q["CTX_AREA_FK200"] == ""
+
+
+def test_executions_query_defaults_to_all() -> None:
+    q = codec.executions_query(
+        cano=CANO,
+        acnt_prdt_cd=PRDT,
+        start_yyyymmdd="20260701",
+        end_yyyymmdd="20260724",
+        symbol="",
+        exchange_code="%",
+        ctx_fk="",
+        ctx_nk="",
+    )
+    assert q["SLL_BUY_DVSN"] == "00"
+    assert q["CCLD_NCCS_DVSN"] == "00"
+    assert q["ODNO"] == ""  # ODNO 로는 검색 불가 (§14)
+
+
+def test_present_balance_query() -> None:
+    q = codec.present_balance_query(cano=CANO, acnt_prdt_cd=PRDT)
+    assert q["WCRC_FRCR_DVSN_CD"] == "02"  # 외화
+    assert q["NATN_CD"] == "000"
+
+
+# ----------------------------------------------------------------------
+# 연속조회 커서 (§13·§14)
+# ----------------------------------------------------------------------
+def test_read_cursor_has_more() -> None:
+    resp = {"ctx_area_fk200": "FK ", "ctx_area_nk200": "NK "}
+    cur = codec.read_cursor(resp, "M")
+    assert cur.has_more is True
+    assert cur.ctx_fk == "FK"
+    assert cur.ctx_nk == "NK"
+
+
+def test_read_cursor_last_page() -> None:
+    assert codec.read_cursor({}, "D").has_more is False
+    assert codec.read_cursor({}, "E").has_more is False
+    assert codec.read_cursor({}, "").has_more is False

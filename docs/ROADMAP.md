@@ -86,7 +86,7 @@
 
 - [x] `src/qus/adapters/kis/ratelimit.py`: 토큰 버킷 (`degrade()`/`restore()` 로 유량 자동 하향·복구, KIS_NOTES §6)
 - [x] `src/qus/adapters/kis/auth.py`: TokenManager (SQLite 캐시, 만료 임박 시에만 갱신, KST 만료 파싱, KIS_NOTES §9)
-- [ ] `src/qus/adapters/kis/rest.py`: 현재가·잔고·주문·정정취소·체결조회 (모의투자 도메인 우선)
+- [~] `src/qus/adapters/kis/rest.py`: **조회 완료** (잔고→Position, 체결내역→ExecutionRecord, 현금→cash, 연속조회·유량·인증). 주문·정정취소 전송은 task 6(멈춤 지점). 현재가는 모의 미지원이라 Alpaca 사용(KIS_NOTES §15)
 - [ ] `src/qus/adapters/kis/ws.py`: 웹소켓 + 지수백오프 재연결 + 구독 자동 복구 + 하트비트
 - [x] `src/qus/adapters/kis/codec.py`: 응답 → 도메인 모델 변환 (주문 요청/응답, 잔고→Position, 체결내역→ExecutionRecord, 거래소코드·TR ID. 정정취소·현재가 디코딩은 해당 스펙 도착 시 추가, KIS_NOTES §11-14)
 - [ ] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리** + reconciliation 루프
