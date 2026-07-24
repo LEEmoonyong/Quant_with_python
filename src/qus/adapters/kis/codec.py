@@ -143,6 +143,51 @@ def encode_order(
     return body
 
 
+#: 정정취소 구분코드 (§16).
+_RVSE = "01"  # 정정
+_CNCL = "02"  # 취소
+
+
+def split_broker_order_id(broker_order_id: str) -> tuple[str, str]:
+    """`"{org}/{odno}"` 를 (org, odno) 로. 형식이 아니면 통째로 odno 취급.
+
+    codec 이 만든 규약이므로 codec 이 되돌린다. cancel 은 odno(=`ORGN_ODNO`)만 쓴다 (§16).
+    """
+    org, _, odno = broker_order_id.partition("/")
+    return (org, odno) if odno else ("", org)
+
+
+def encode_cancel(
+    order: Order,
+    *,
+    exchange: UsExchange,
+    cano: str,
+    acnt_prdt_cd: str,
+) -> dict[str, str]:
+    """취소를 `/order-rvsecncl` 요청 Body 로 (§16). 정정이 아니라 **취소**만 만든다.
+
+    원주문번호는 `broker_order_id` 의 odno 부분(`ORGN_ODNO`). 지점코드는 취소에 쓰지 않는다.
+    `broker_order_id` 가 없으면(미접수 주문) 취소 대상이 없으므로 거부한다.
+    """
+    if not order.broker_order_id:
+        raise ValidationError(
+            f"broker_order_id 가 없는 주문은 취소할 수 없다: {order.client_order_id} "
+            "(접수되지 않은 주문이다)"
+        )
+    _, odno = split_broker_order_id(order.broker_order_id)
+    return {
+        "CANO": cano,
+        "ACNT_PRDT_CD": acnt_prdt_cd,
+        "OVRS_EXCG_CD": _ORDER_EXCH_CODE[exchange],
+        "PDNO": order.symbol,
+        "ORGN_ODNO": odno,
+        "RVSE_CNCL_DVSN_CD": _CNCL,  # 02 : 취소
+        "ORD_QTY": _num(order.qty),
+        "OVRS_ORD_UNPR": "0",  # 취소 시 0 (§16)
+        "ORD_SVR_DVSN_CD": "0",
+    }
+
+
 # ----------------------------------------------------------------------
 # 응답 envelope (§6)
 # ----------------------------------------------------------------------

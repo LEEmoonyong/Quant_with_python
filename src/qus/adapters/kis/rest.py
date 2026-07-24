@@ -19,7 +19,9 @@
 연속조회의 페이지마다 별도 호출이므로 페이지마다 acquire 한다.
 """
 
+import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Protocol
@@ -28,8 +30,8 @@ import httpx
 import structlog
 
 from qus.adapters.kis import codec
-from qus.core.errors import BrokerError
-from qus.core.models import Position
+from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
+from qus.core.models import Order, OrderStatus, Position
 
 log = structlog.get_logger(__name__)
 
@@ -159,8 +161,89 @@ class KisRestClient:
         return codec.decode_cash(resp)
 
     # ------------------------------------------------------------------
+    # 주문 전송 (§12·§16) — ★ UNKNOWN 경로를 먼저 읽을 것 ★
+    # ------------------------------------------------------------------
+    async def submit(self, order: Order, *, exchange: codec.UsExchange) -> Order:
+        """매수/매도 주문을 전송한다. 접수되면 `broker_order_id`·status(NEW) 채워 반환.
+
+        결과는 세 갈래뿐이다 (KIS_NOTES §6):
+        - 전송 여부 불명(타임아웃·비200·연결오류) → `OrderStateUnknown`. **재시도 안 함.**
+          호출부(broker)는 이 심볼을 UNKNOWN 으로 두고 신규 주문을 막은 뒤 체결내역으로 대조.
+        - `rt_cd != "0"` → `OrderRejected`. 주문이 나가지 않은 것이 확실.
+        - 성공 → 접수(NEW).
+        """
+        body = codec.encode_order(
+            order, exchange=exchange, cano=self._cano, acnt_prdt_cd=self._prdt
+        )
+        tr_id = codec.order_tr_id(self._env, order.side)
+        data = await self._post_order(codec.PATH_ORDER, tr_id, body, order.client_order_id)
+        ack = codec.decode_order_ack(data)
+        return replace(order, broker_order_id=ack.broker_order_id, status=OrderStatus.NEW)
+
+    async def cancel(self, order: Order, *, exchange: codec.UsExchange) -> Order:
+        """원주문을 취소한다. `broker_order_id` 없는(미접수) 주문은 인코딩에서 거부된다 (§16).
+
+        전송 실패 시 정책은 submit 과 같다 — 취소가 나갔는지 불명이면 `OrderStateUnknown`.
+        """
+        body = codec.encode_cancel(
+            order, exchange=exchange, cano=self._cano, acnt_prdt_cd=self._prdt
+        )
+        tr_id = codec.cancel_tr_id(self._env)
+        data = await self._post_order(codec.PATH_CANCEL, tr_id, body, order.client_order_id)
+        ack = codec.decode_order_ack(data)
+        return replace(order, status=OrderStatus.CANCELED, broker_order_id=ack.broker_order_id)
+
+    async def _post_order(
+        self, path: str, tr_id: str, body: dict[str, str], client_order_id: str
+    ) -> dict[str, object]:
+        """주문류 POST 의 공통 골격. **불명확한 결과는 전부 UNKNOWN 으로 올린다.**
+
+        여기서 재시도하지 않는 것이 핵심이다. 타임아웃 뒤 재전송이 곧 중복 주문이다.
+        """
+        await self._limiter.acquire()  # 예외 없이 토큰 버킷 통과 (§3-1)
+        headers = await self._headers(tr_id)
+        try:
+            resp = await self._client.post(
+                f"{self._base}{path}", content=json.dumps(body), headers=headers
+            )
+        except httpx.HTTPError as exc:
+            # 타임아웃/연결오류: 서버가 받았는지 알 수 없다. 실패로 단정하지 않는다.
+            # 예외 메시지에 요청 바디(시크릿·계좌)를 싣지 않는다.
+            raise OrderStateUnknown(
+                f"주문 전송 응답 불명({type(exc).__name__}): client_order_id={client_order_id}. "
+                "재전송 금지, 체결내역으로 대조 필요"
+            ) from exc
+        if resp.status_code != 200:
+            # 비200 도 접수 여부 불명 — UNKNOWN. (조회의 비200 은 BrokerError 지만 주문은 다르다.)
+            raise OrderStateUnknown(
+                f"주문 전송 HTTP {resp.status_code} — 접수 여부 불명: "
+                f"client_order_id={client_order_id}"
+            )
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise OrderStateUnknown(f"주문 응답이 매핑이 아니다: client_order_id={client_order_id}")
+        if data.get("rt_cd") != "0":
+            # 명시적 거부 = 주문이 나가지 않았다(확실). 재시도 가능한 상태.
+            raise OrderRejected(f"KIS {data.get('msg_cd')}: {data.get('msg1')}")
+        return data
+
+    # ------------------------------------------------------------------
     # HTTP 기계장치
     # ------------------------------------------------------------------
+    async def _headers(self, tr_id: str, tr_cont: str = "") -> dict[str, str]:
+        """공통 헤더. authorization 은 매 호출 최신 토큰, 앱키/시크릿은 헤더에만."""
+        headers = {
+            "content-type": "application/json; charset=utf-8",
+            "authorization": await self._token.authorization(),
+            "appkey": self._app_key,
+            "appsecret": self._app_secret,
+            "tr_id": tr_id,
+            "custtype": self._custtype,
+        }
+        if tr_cont:
+            headers["tr_cont"] = tr_cont
+        return headers
+
     async def _paginate(
         self,
         path: str,
@@ -186,16 +269,7 @@ class KisRestClient:
     ) -> tuple[dict[str, object], str]:
         """GET 한 번. 유량 통과 → 헤더 조립 → 상태코드 검사 → (body, 응답 tr_cont)."""
         await self._limiter.acquire()  # 예외 없이 토큰 버킷 통과 (§3-1)
-        headers = {
-            "content-type": "application/json; charset=utf-8",
-            "authorization": await self._token.authorization(),
-            "appkey": self._app_key,
-            "appsecret": self._app_secret,
-            "tr_id": tr_id,
-            "custtype": self._custtype,
-        }
-        if tr_cont:
-            headers["tr_cont"] = tr_cont
+        headers = await self._headers(tr_id, tr_cont)
         try:
             resp = await self._client.get(f"{self._base}{path}", params=params, headers=headers)
         except httpx.HTTPError as exc:

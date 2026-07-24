@@ -183,6 +183,40 @@ def test_decode_order_ack_propagates_failure() -> None:
 
 
 # ----------------------------------------------------------------------
+# 정정취소 인코딩 (§16)
+# ----------------------------------------------------------------------
+def _order_with_boid(boid: str | None = "01790/0000004336") -> Order:
+    o = order()
+    o.broker_order_id = boid
+    return o
+
+
+def test_split_broker_order_id() -> None:
+    assert codec.split_broker_order_id("01790/0000004336") == ("01790", "0000004336")
+    # 슬래시 없으면 통째로 odno.
+    assert codec.split_broker_order_id("0000004336") == ("", "0000004336")
+
+
+def test_encode_cancel() -> None:
+    body = codec.encode_cancel(
+        _order_with_boid(), exchange=codec.UsExchange.NASDAQ, cano=CANO, acnt_prdt_cd=PRDT
+    )
+    assert body["ORGN_ODNO"] == "0000004336"  # odno 부분만 (§16)
+    assert body["RVSE_CNCL_DVSN_CD"] == "02"  # 취소
+    assert body["OVRS_ORD_UNPR"] == "0"  # 취소 시 0
+    assert body["OVRS_EXCG_CD"] == "NASD"
+    assert body["PDNO"] == "AAPL"
+    assert all(k == k.upper() for k in body)
+
+
+def test_encode_cancel_requires_broker_order_id() -> None:
+    with pytest.raises(ValidationError):
+        codec.encode_cancel(
+            _order_with_boid(None), exchange=codec.UsExchange.NASDAQ, cano=CANO, acnt_prdt_cd=PRDT
+        )
+
+
+# ----------------------------------------------------------------------
 # 잔고 → Position (§13) — 문서의 실제 응답 예시 사용
 # ----------------------------------------------------------------------
 def _balance_resp() -> dict[str, object]:
