@@ -125,17 +125,61 @@
 + 잔고(`inquire-balance`, `VTTS3012R`)** 로 한다. 미체결 조회는 실전 전환 후에만 경로에 넣는다.
 이 분기를 task 5·7 에서 `KIS_ENV` 로 강제한다.
 
-## 11. 아직 받아야 할 것 (codec.py 를 쓰기 전)
+## 12. 해외주식 주문 [v1_해외주식-001] — 확정 스펙 (문서 실측 2026-07-24)
 
-경로·TR ID 는 §10 으로 확정됐으나, **codec.py 는 필드명이 있어야 한다.** 다음의
-**요청/응답 Body 필드 표**(인증-001 문서처럼 Element/Type/Required/Description)가 필요하다:
+> 사용자가 `해외주식 주문[v1_해외주식-001].xlsx` 로 확인. `POST /uapi/overseas-stock/v1/trading/order`.
+> **POST BODY 의 key 는 전부 대문자.** 응답 `rt_cd != "0"` 이면 실패(§6).
 
-- [ ] `/order` **요청** 필드 — 계좌번호(CANO)·상품코드(ACNT_PRDT_CD)·**주문용 거래소코드**·종목코드·수량·단가·주문구분 등 정확한 Element 명
-- [ ] `/order` **응답** 필드 — 주문번호(ODNO?)·지점코드(KRX_FWDG_ORD_ORGNO?)·주문시각 등
-- [ ] `/order-rvsecncl` 요청 필드 — **원주문번호를 어떤 필드로 지정하는가**, 정정/취소 구분값
-- [ ] `/inquire-balance` 응답 필드 — 보유수량·평단·평가금액·통화
-- [ ] `/inquire-ccnl` 응답 필드 — 체결수량·체결단가·주문상태
-- [ ] **지정가/시장가 주문구분 코드값** (§1-2)
-- [ ] **거래소코드 값** (§1-5) — 주문용이 시세용(`DNAS...`)과 다른지, NASD/NYSE/AMEX 각 값
-- [ ] 현재가/호가(시세) 경로·TR ID·응답 필드 — 위 스크린샷(주문/계좌)에 없다. `해외주식현재가` 카테고리 문서 별도 필요
-- [ ] 웹소켓 체결통보/체결가 페이로드 **필드 순서**(파이프 `^` 구분)·암호화 여부 (§1-4)
+**요청 Header** (핵심): `content-type: application/json; charset=utf-8`, `authorization: "Bearer {token}"`,
+`appkey`, `appsecret`, `tr_id`(13), `custtype`(B:법인/P:개인, N).
+
+**tr_id (미국)**: 실전 매수 `TTTT1002U` / 매도 `TTTT1006U`, 모의 매수 `VTTT1002U` / 매도 `VTTT1001U`.
+
+**요청 Body**
+
+| Element | Type | Req | Len | 값·설명 |
+|---|---|---|---|---|
+| `CANO` | string | Y | 8 | 종합계좌번호(계좌 앞 8자리) |
+| `ACNT_PRDT_CD` | string | Y | 2 | 계좌상품코드(뒤 2자리, 기본 `01`) |
+| `OVRS_EXCG_CD` | string | Y | 4 | **주문용 거래소코드** (아래) |
+| `PDNO` | string | Y | 12 | 종목코드(예: `AAPL`) |
+| `ORD_QTY` | string | Y | 10 | 주문수량 |
+| `OVRS_ORD_UNPR` | string | Y | 31 | 1주당 단가. 시장가 등 단가 불필요 시 `"0"` |
+| `SLL_TYPE` | string | N | 2 | 공란=매수, `00`=매도 |
+| `ORD_SVR_DVSN_CD` | string | Y | 1 | `"0"` (Default) |
+| `ORD_DVSN` | string | Y | 2 | 주문구분(아래). **모의는 `00`(지정가)만 지원** |
+| `CTAC_TLNO`,`MGCO_APTM_ODNO` | string | N | | 연락처·운용사지정주문번호(빈 문자열 가능) |
+| `START_TIME`,`END_TIME`,`ALGO_ORD_TMD_DVSN_CD` | string | N | | TWAP/VWAP 알고주문 전용 |
+
+**`OVRS_EXCG_CD` (주문용 거래소코드, §1-5 확정)** — 시세용(`DNAS...`)과 **다르다**:
+`NASD`=나스닥, `NYSE`=뉴욕, `AMEX`=아멕스 (그 외 SEHK/SHAA/SZAA/TKSE/HASE/VNSE).
+
+**`ORD_DVSN` (주문구분, §1-2 확정)**:
+- 미국 매수(`TTTT1002U`): `00`=지정가, `32`=LOO, `34`=LOC, `35`=TWAP, `36`=VWAP. **일반 시장가 코드 없음.**
+- 미국 매도(`TTTT1006U`): `00`=지정가, `31`=MOO, `33`=MOC, `32`=LOO, `34`=LOC, `35`=TWAP, `36`=VWAP.
+- **모의투자는 매수/매도 모두 `00`(지정가)만.**
+- → 우리 도메인 `OrderType.LIMIT`·`MARKETABLE_LIMIT` 둘 다 `ORD_DVSN="00"` 으로 보낸다. `MARKETABLE_LIMIT` 은 호가 조회로 지정가를 만들어 보내므로 KIS 에는 지정가다(§3-6). 미국 정규장 일반 시장가는 쓰지 않는다.
+
+**응답 Body**: `rt_cd`(1), `msg_cd`(8), `msg1`(80), `output`(object):
+- `KRX_FWDG_ORD_ORGNO`(5): 주문 지점코드(정정취소에 필요할 가능성 높음 → 보존)
+- `ODNO`(10): 주문번호
+- `ORD_TMD`(6): 주문시각 `HHMMSS` (**날짜 없음, KST**. 도메인 시각으로 만들려면 오늘 KST 날짜와 결합해 UTC 변환 — broker 책임)
+
+응답 예시 output: `{"KRX_FWDG_ORD_ORGNO":"01790","ODNO":"0000004336","ORD_TMD":"160524"}`.
+
+**codec 결정**: `broker_order_id` 는 `KRX_FWDG_ORD_ORGNO` 와 `ODNO` 를 **둘 다** 보존해야 한다
+(정정취소 원주문 지정용). codec 내부 규약으로 `"{ORGNO}/{ODNO}"` 로 합치고, cancel 인코더에서 분해한다.
+
+## 11. 아직 받아야 할 것 (codec.py 완성 전)
+
+§12 로 `/order` 요청·응답과 주문용 거래소코드·주문구분은 확정됐다. **남은 것:**
+
+- [ ] `/order-rvsecncl`(정정취소) 요청 Body — 원주문번호 지정 필드(`ORGN_ODNO`?·`KRX_FWDG_ORD_ORGNO`?), 정정/취소 구분값(`RVSE_CNCL_DVSN_CD`?)
+- [ ] `/inquire-balance`(잔고) 응답 Body — 보유수량·평단·평가금액·통화
+- [ ] `/inquire-ccnl`(주문체결내역) 응답 Body — 체결수량·체결단가·주문상태 (모의 UNKNOWN 해소용, §10)
+- [ ] 현재가/호가(시세) 경로·TR ID·응답 Body — `해외주식현재가` 카테고리 별도 (MARKETABLE_LIMIT 호가용)
+- [ ] 웹소켓 체결통보/체결가 페이로드 **필드 순서**(파이프 `^`)·암호화 여부 (§1-4)
+
+**열린 설계 질문**: 주문은 `OVRS_EXCG_CD` 가 필수인데 심볼→거래소(AAPL=NASD 등) 매핑의 출처가 미정.
+후보: (a) `config/universe.yaml` 에 거래소 컬럼 추가, (b) 현재가 조회 응답에서 취득, (c) 하드코딩.
+codec 은 거래소를 **인자로 받고**, 이 매핑 책임은 broker/배선(task 7)으로 미룬다. 추측하지 않는다.
