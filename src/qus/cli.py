@@ -26,7 +26,7 @@ CLI 가 사람에게 보여주는 요약은 로그가 아니라 프로그램의 
 import argparse
 import asyncio
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -253,20 +253,55 @@ def _create_vendor(name: str, secrets: Secrets) -> BarVendor:
     raise ConfigError(f"알 수 없는 벤더다: {name!r} (yfinance | alpaca | stooq)")
 
 
+class _LazyBarRepository:
+    """`BarRepository` 지연 래퍼 — **처음 쓸 때** DuckDB 를 연다.
+
+    `paper`·`live` 는 저장된 봉을 읽지 않으므로 DuckDB 가 필요 없다. 그런데
+    `build_context` 가 모든 명령에 대해 repo 를 즉시 만들면, paper 실행 시에도
+    DuckDB 파일을 열어 **다른 세션과 파일 락이 충돌**한다(PID 락 사고, 2026-07-24).
+    지연 로딩으로 repo 를 실제로 쓰는 backtest·data sync 에서만 열게 한다.
+    """
+
+    def __init__(self, factory: Callable[[], BarRepository]) -> None:
+        self._factory = factory
+        self._real: BarRepository | None = None
+
+    def _repo(self) -> BarRepository:
+        if self._real is None:
+            self._real = self._factory()
+        return self._real
+
+    def load(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]:
+        return self._repo().load(symbol, tf, start, end)
+
+    def upsert(self, bars: Iterable[Bar], source: str) -> int:
+        return self._repo().upsert(bars, source)
+
+    def last_ts(self, symbol: str, tf: Timeframe) -> datetime | None:
+        return self._repo().last_ts(symbol, tf)
+
+    def resync_adjusted(self, symbol: str) -> int:
+        return self._repo().resync_adjusted(symbol)
+
+
 def build_context(args: argparse.Namespace) -> CliContext:
     """실행용 기본 배선. 테스트는 이 함수를 거치지 않고 가짜를 넣는다."""
-    # DuckDB/pyarrow 도 여기서만 필요하다. 위 `_create_vendor` 와 같은 이유로 지역 import.
-    from qus.adapters.store.duckdb_repo import DuckDBBarRepository
-
     secrets = Secrets()
     settings = load_yaml(args.config)
 
-    duckdb_path = Path(secrets.duckdb_path)
-    duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-    repo = DuckDBBarRepository(
-        parquet_root=Path(secrets.data_dir) / "parquet",
-        duckdb_path=duckdb_path,
-    )
+    def make_repo() -> BarRepository:
+        # DuckDB/pyarrow 는 여기서만 필요하다. 지역 import + 지연 생성으로,
+        # repo 를 실제로 쓰는 명령(backtest/data sync)에서만 파일을 연다.
+        from qus.adapters.store.duckdb_repo import DuckDBBarRepository
+
+        duckdb_path = Path(secrets.duckdb_path)
+        duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+        return DuckDBBarRepository(
+            parquet_root=Path(secrets.data_dir) / "parquet",
+            duckdb_path=duckdb_path,
+        )
+
+    repo = _LazyBarRepository(make_repo)
 
     def vendor_factory(tf: Timeframe) -> BarVendor:
         return _create_vendor(_vendor_name(settings, tf), secrets)

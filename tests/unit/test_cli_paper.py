@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from qus.cli import PaperSession, _build_paper, build_parser
+from qus.cli import PaperSession, _build_paper, _LazyBarRepository, build_parser
 from qus.config import Secrets, load_yaml
 from qus.core.errors import ConfigError
 from qus.core.models import Timeframe
@@ -48,6 +48,21 @@ def settings() -> dict:
 # ----------------------------------------------------------------------
 # 파서
 # ----------------------------------------------------------------------
+def test_lazy_repo_defers_construction() -> None:
+    """★ DuckDB 락 사고 방지 ★ 지연 repo 는 쓰기 전엔 팩토리를 부르지 않는다.
+
+    paper 는 repo 를 안 쓰므로 DuckDB 파일이 열리지 않아야 다른 세션과 락 충돌이 없다.
+    """
+    calls = {"n": 0}
+
+    def factory():  # noqa: ANN202
+        calls["n"] += 1
+        raise AssertionError("불려선 안 된다")
+
+    _LazyBarRepository(factory)
+    assert calls["n"] == 0  # 생성만으로는 팩토리 미호출
+
+
 def test_parser_accepts_paper() -> None:
     ns = paper_args()
     assert ns.command == "paper"
