@@ -175,11 +175,64 @@
 §12 로 `/order` 요청·응답과 주문용 거래소코드·주문구분은 확정됐다. **남은 것:**
 
 - [ ] `/order-rvsecncl`(정정취소) 요청 Body — 원주문번호 지정 필드(`ORGN_ODNO`?·`KRX_FWDG_ORD_ORGNO`?), 정정/취소 구분값(`RVSE_CNCL_DVSN_CD`?)
-- [ ] `/inquire-balance`(잔고) 응답 Body — 보유수량·평단·평가금액·통화
-- [ ] `/inquire-ccnl`(주문체결내역) 응답 Body — 체결수량·체결단가·주문상태 (모의 UNKNOWN 해소용, §10)
-- [ ] 현재가/호가(시세) 경로·TR ID·응답 Body — `해외주식현재가` 카테고리 별도 (MARKETABLE_LIMIT 호가용)
+- [x] `/inquire-balance`(잔고) 응답 Body — §13 확정
+- [x] `/inquire-ccnl`(주문체결내역) 응답 Body — §14 확정
+- [~] 현재가 — §15 확정하되 **모의 미지원 + 호가(bid/ask) 없음**. 페이퍼 가격은 Alpaca 피드로.
+- [ ] **해외주식 호가(orderbook, bid/ask)** REST — 현재가상세엔 없다. MARKETABLE_LIMIT 반대편호가용(실전)
 - [ ] 웹소켓 체결통보/체결가 페이로드 **필드 순서**(파이프 `^`)·암호화 여부 (§1-4)
 
 **열린 설계 질문**: 주문은 `OVRS_EXCG_CD` 가 필수인데 심볼→거래소(AAPL=NASD 등) 매핑의 출처가 미정.
 후보: (a) `config/universe.yaml` 에 거래소 컬럼 추가, (b) 현재가 조회 응답에서 취득, (c) 하드코딩.
 codec 은 거래소를 **인자로 받고**, 이 매핑 책임은 broker/배선(task 7)으로 미룬다. 추측하지 않는다.
+
+## 13. 해외주식 잔고 [v1_해외주식-006] — 확정 스펙 (실측 2026-07-24)
+
+`GET /uapi/overseas-stock/v1/trading/inquire-balance`. TR `TTTS3012R`(실전)/`VTTS3012R`(모의).
+요청 Query: `CANO`,`ACNT_PRDT_CD`,`OVRS_EXCG_CD`(모의는 `NAS`=나스닥/`NASD`=미국전체 등),`TR_CRCY_CD`(`USD`…),
+`CTX_AREA_FK200`/`CTX_AREA_NK200`(연속조회, 최초 공란). 한 번에 최대 100건, `tr_cont` F/M=다음 D/E=마지막.
+
+응답 `output1`(array, 종목별) 핵심 필드:
+- `ovrs_pdno` 종목코드 · `ovrs_item_name` 종목명
+- `ovrs_cblc_qty` **보유수량** · `ord_psbl_qty` 매도가능수량 · `pchs_avg_pric` **매입평균가(평단)**
+- `now_pric2` 현재가 · `ovrs_stck_evlu_amt` 평가금액 · `frcr_evlu_pfls_amt` 평가손익 · `evlu_pfls_rt` 손익률
+- `tr_crcy_cd` 통화 · `ovrs_excg_cd` 거래소
+`output2`(object, 계좌합계): `tot_evlu_pfls_amt`,`tot_pftrt`,`frcr_buy_amt_smtl1` 등.
+
+**codec 결정**: `Position`(symbol=`ovrs_pdno`, qty=`ovrs_cblc_qty`, avg_price=`pchs_avg_pric`)로 디코딩.
+`ovrs_cblc_qty==0` 인 **빈 행은 건너뛴다**(예시 2번째 행처럼 전부 0). `opened_at` 은 잔고에 없으므로
+조회시각(`as_of`)을 인자로 받는다. **잔고에 현금(cash)은 없다** — `cash()`(USD/KRW)는 다른 엔드포인트
+(`inquire-psamount` 매수가능금액 또는 `inquire-present-balance`)가 필요. task 5 에서 별도 확인.
+
+## 14. 해외주식 주문체결내역 [v1_해외주식-007] — 확정 스펙 (실측 2026-07-24)
+
+`GET /uapi/overseas-stock/v1/trading/inquire-ccnl`. TR `TTTS3035R`(실전)/`VTTS3035R`(모의).
+**미체결(`inquire-nccs`)이 모의 미지원이라, 페이퍼 UNKNOWN 해소·정합성은 이 API 로 한다**(§10).
+요청 Query: `CANO`,`ACNT_PRDT_CD`,`PDNO`(전체=`""`),`ORD_STRT_DT`/`ORD_END_DT`(YYYYMMDD, **KST**),
+`SLL_BUY_DVSN`(00전체/01매도/02매수),`CCLD_NCCS_DVSN`(00전체/01체결/02미체결),`OVRS_EXCG_CD`(전체=`%` 또는 `NASD`),
+`SORT_SQN`(DS/AS),`ORD_DT`/`ORD_GNO_BRNO`/`ODNO`(전부 `""`; **ODNO 로는 검색 불가**),`CTX_AREA_FK200`/`NK200`.
+모의는 한 번에 15건, 실전 20건.
+
+응답 `output`(array) 핵심 필드:
+- `ord_gno_brno` 주문지점번호(= `KRX_FWDG_ORD_ORGNO`) · `odno` 주문번호 · `orgn_odno` **원주문번호**
+- `pdno` 종목코드 · `sll_buy_dvsn_cd`(01매도/02매수) · `rvse_cncl_dvsn`(01정정/02취소, 신규는 공란)
+- `ft_ord_qty` 주문수량 · `ft_ccld_qty` **체결수량** · `ft_ccld_unpr3` **체결단가** · `ft_ccld_amt3` 체결금액 · `nccs_qty` 미체결수량
+- `prcs_stat_name` **처리상태명**(완료/거부/접수) · `rjct_rson`/`rjct_rson_name` 거부사유 · `ord_tmd` 주문시각(HHMMSS)
+
+**codec 결정**: 우리 `broker_order_id` 규약 `"{org}/{odno}"` = `"{ord_gno_brno}/{odno}"` 로 **정확히 매칭된다**.
+디코딩은 codec 내부 `ExecutionRecord`(broker_order_id, side, order_qty, filled_qty, unfilled_qty, avg_fill_price,
+status_name, ord_tmd)로. `odno==""` 인 빈 행은 건너뛴다. reconciliation 정책(상태명→OrderStatus)은 broker(task 7).
+
+## 15. 해외주식 현재가상세 [v1_해외주식-029] — 확정 스펙 + ★함정★ (실측 2026-07-24)
+
+`GET /uapi/overseas-price/v1/quotations/price-detail`. TR `HHDFS76200200`. **모의투자 미지원.**
+요청 Query: `AUTH`(공란),`EXCD`(**또 다른 거래소코드 체계**: `NAS`=나스닥/`NYS`=뉴욕/`AMS`=아멕스 — 주문 `NASD/NYSE/AMEX`,
+시세 `DNAS...` 와 전부 다르다),`SYMB` 종목코드.
+응답 `output`: `last` 현재가, `open/high/low`, `base` 전일종가, `e_hogau` **호가단위(tick)**, `zdiv` 소수점자리수,
+`vnit` 매매단위, PER/PBR/EPS/BPS 등. `rsym` 은 `DNASTSLA` 형태(시세 거래소코드 확인 가능).
+
+**★ 두 가지 함정 ★**:
+1. **모의투자 미지원** — 페이퍼에서는 이 API 로 현재가를 못 받는다. → **페이퍼의 가격 소스는 Alpaca 피드**(이미 구현). KIS 시세는 실전에서만.
+2. **호가(bid/ask)가 없다** — 이건 "현재가상세"라 `last`+`e_hogau`(틱)만 준다. MARKETABLE_LIMIT 의 "반대편 호가 + N틱"(§3-6)에 필요한
+   **매수/매도 호가는 별도 `해외주식 호가` API** 가 있어야 한다(§11 목록에 추가). 실전 MARKETABLE_LIMIT 구현 시 필요.
+- → **거래소코드 체계가 3개**다: 주문 `NASD/NYSE/AMEX`, 현재가 `NAS/NYS/AMS`, 시세(웹소켓) `DNAS...`. codec 이 각각 매핑을 단일 관리.
+- 현재가 codec 디코딩은 KIS 실전 시세를 붙일 때(task 9 부근) 구현. 지금(페이퍼)은 Alpaca 로 충분하므로 보류.

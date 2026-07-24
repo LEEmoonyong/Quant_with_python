@@ -5,8 +5,9 @@
 한곳에 모으는 이유는, 잘못된 필드명이 조용히 빈 응답을 만들거나 **엉뚱한 주문을
 내는** 가장 비싼 실수이기 때문이다 — 그 위험을 한 파일로 격리한다.
 
-확정 스펙은 `docs/KIS_NOTES.md §10·§12`. 현재는 **주문(`/order`) 경로만** 구현한다.
-잔고·체결내역·정정취소·현재가·웹소켓 디코딩은 각 스펙(§11 목록)이 도착하면 추가한다.
+확정 스펙은 `docs/KIS_NOTES.md §10·§12·§13·§14`. 현재 구현: **주문(`/order`) 요청/응답,
+잔고(`/inquire-balance`) → Position, 체결내역(`/inquire-ccnl`) → ExecutionRecord.**
+정정취소·현재가·웹소켓 디코딩은 각 스펙(§11 목록)이 도착하면 추가한다.
 
 ## 거래소코드는 시세용과 주문용이 다르다 (§1-5)
 
@@ -16,12 +17,13 @@
 """
 
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Literal
 
 from qus.core.errors import BrokerError, ValidationError
-from qus.core.models import Order, OrderType, Side
+from qus.core.models import Order, OrderType, Position, Side
 
 KisEnv = Literal["paper", "live"]
 
@@ -120,15 +122,32 @@ def encode_order(
 # ----------------------------------------------------------------------
 # 응답 envelope (§6)
 # ----------------------------------------------------------------------
-def raise_for_status(resp: dict[str, object]) -> dict[str, object]:
-    """`rt_cd != "0"` 이면 `msg_cd`/`msg1` 을 담아 도메인 예외로 (§6). 성공 시 `output` 반환.
+def check_rt_cd(resp: dict[str, object]) -> None:
+    """`rt_cd != "0"` 이면 `msg_cd`/`msg1` 을 담아 도메인 예외로 (§6).
 
     조용히 통과시키지 않는다 — 실패를 삼키면 실패한 주문을 성공으로 오인한다.
     """
     if resp.get("rt_cd") != "0":
         raise BrokerError(f"KIS {resp.get('msg_cd')}: {resp.get('msg1')}")
+
+
+def raise_for_status(resp: dict[str, object]) -> dict[str, object]:
+    """성공이면 `output`(dict) 을 반환. 실패면 `check_rt_cd` 가 예외를 던진다.
+
+    잔고처럼 output 이 `output1`/`output2` 로 나뉘는 응답은 이걸 쓰지 않고
+    `check_rt_cd` 를 직접 부른 뒤 각 배열을 읽는다.
+    """
+    check_rt_cd(resp)
     output = resp.get("output")
     return output if isinstance(output, dict) else {}
+
+
+def _decimal(value: object, field: str) -> Decimal:
+    """KIS 문자열 숫자를 Decimal 로. 파싱 실패는 시끄럽게 (조용한 0 금지)."""
+    try:
+        return Decimal(str(value).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise BrokerError(f"{field} 를 숫자로 못 읽었다: {value!r}") from exc
 
 
 # ----------------------------------------------------------------------
@@ -159,3 +178,100 @@ def decode_order_ack(resp: dict[str, object]) -> OrderAck:
         )
     except KeyError as exc:
         raise BrokerError(f"주문 응답에 필드가 없다: {exc.args[0]}") from exc
+
+
+# ----------------------------------------------------------------------
+# 잔고 → Position (§13)
+# ----------------------------------------------------------------------
+def decode_balance(resp: dict[str, object], *, as_of: datetime) -> list[Position]:
+    """`/inquire-balance` 응답의 `output1` 을 `Position` 리스트로.
+
+    보유수량 0 인 행은 건너뛴다 — KIS 는 빈 슬롯을 전부 0 인 행으로 채워 보낸다.
+    `opened_at` 은 잔고에 없으므로 조회시각 `as_of` 를 쓴다(관측 시점).
+    잔고에 현금은 없다. `cash()` 는 다른 엔드포인트가 필요하다 (§13).
+    """
+    check_rt_cd(resp)
+    rows = resp.get("output1")
+    if not isinstance(rows, list):
+        return []
+    positions: list[Position] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("ovrs_pdno", "")).strip()
+        qty = _decimal(row.get("ovrs_cblc_qty", "0"), "ovrs_cblc_qty")
+        if not symbol or qty == 0:
+            continue  # 빈 슬롯
+        positions.append(
+            Position(
+                symbol=symbol,
+                qty=qty,
+                avg_price=_decimal(row.get("pchs_avg_pric", "0"), "pchs_avg_pric"),
+                opened_at=as_of,
+            )
+        )
+    return positions
+
+
+# ----------------------------------------------------------------------
+# 주문체결내역 → ExecutionRecord (§14) — reconciliation·UNKNOWN 해소용
+# ----------------------------------------------------------------------
+#: KIS 매도매수구분코드 → 도메인 Side (§14).
+_SLL_BUY: dict[str, Side] = {"01": Side.SELL, "02": Side.BUY}
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionRecord:
+    """체결내역 한 건. reconciliation 이 로컬 주문과 대조하는 원본이다.
+
+    상태명(`status_name`)→`OrderStatus` 변환 같은 **정책 판단은 broker(task 7)** 의 몫이다.
+    codec 은 필드를 도메인 타입으로 옮기기만 한다.
+    """
+
+    broker_order_id: str  # "{ord_gno_brno}/{odno}" — 우리 규약과 일치 (§14)
+    orgn_odno: str  # 원주문번호(정정취소 원주문)
+    symbol: str
+    side: Side | None  # 빈 행이면 None
+    order_qty: Decimal
+    filled_qty: Decimal
+    unfilled_qty: Decimal
+    avg_fill_price: Decimal | None  # 체결 전이면 None(0/공란)
+    status_name: str  # 처리상태명: 완료/거부/접수
+    rvse_cncl: str  # 01정정/02취소/'' 신규
+    ord_tmd: str  # HHMMSS (KST)
+
+
+def decode_executions(resp: dict[str, object]) -> list[ExecutionRecord]:
+    """`/inquire-ccnl` 응답을 `ExecutionRecord` 리스트로.
+
+    `output` 은 배열이지만 KIS 가 단일 object 로 줄 때도 있어 둘 다 받는다.
+    `odno` 가 빈 행(조회 결과 없음)은 건너뛴다.
+    """
+    check_rt_cd(resp)
+    output = resp.get("output")
+    rows = output if isinstance(output, list) else [output] if isinstance(output, dict) else []
+    records: list[ExecutionRecord] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        odno = str(row.get("odno", "")).strip()
+        org = str(row.get("ord_gno_brno", "")).strip()
+        if not odno:
+            continue
+        fill_unpr = _decimal(row.get("ft_ccld_unpr3", "0"), "ft_ccld_unpr3")
+        records.append(
+            ExecutionRecord(
+                broker_order_id=f"{org}/{odno}",
+                orgn_odno=str(row.get("orgn_odno", "")).strip(),
+                symbol=str(row.get("pdno", "")).strip(),
+                side=_SLL_BUY.get(str(row.get("sll_buy_dvsn_cd", "")).strip()),
+                order_qty=_decimal(row.get("ft_ord_qty", "0"), "ft_ord_qty"),
+                filled_qty=_decimal(row.get("ft_ccld_qty", "0"), "ft_ccld_qty"),
+                unfilled_qty=_decimal(row.get("nccs_qty", "0"), "nccs_qty"),
+                avg_fill_price=fill_unpr if fill_unpr > 0 else None,
+                status_name=str(row.get("prcs_stat_name", "")).strip(),
+                rvse_cncl=str(row.get("rvse_cncl_dvsn", "")).strip(),
+                ord_tmd=str(row.get("ord_tmd", "")).strip(),
+            )
+        )
+    return records

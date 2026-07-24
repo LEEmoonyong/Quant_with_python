@@ -12,7 +12,9 @@ import pytest
 
 from qus.adapters.kis import codec
 from qus.core.errors import BrokerError, ValidationError
-from qus.core.models import Order, OrderType, Side
+from qus.core.models import Order, OrderType, Position, Side
+
+AS_OF = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
 
 CANO = "81000000"
 PRDT = "01"
@@ -178,3 +180,133 @@ def test_decode_order_ack_propagates_failure() -> None:
     resp = {"rt_cd": "1", "msg_cd": "APBK9999", "msg1": "거부"}
     with pytest.raises(BrokerError):
         codec.decode_order_ack(resp)
+
+
+# ----------------------------------------------------------------------
+# 잔고 → Position (§13) — 문서의 실제 응답 예시 사용
+# ----------------------------------------------------------------------
+def _balance_resp() -> dict[str, object]:
+    return {
+        "rt_cd": "0",
+        "msg_cd": "KIOK0510",
+        "msg1": "조회가 완료되었습니다",
+        "output1": [
+            {
+                "ovrs_pdno": "TSLA",
+                "ovrs_item_name": "테슬라",
+                "ovrs_cblc_qty": "744",
+                "ord_psbl_qty": "744",
+                "pchs_avg_pric": "5832.2148",
+                "now_pric2": "1064.400000",
+                "tr_crcy_cd": "USD",
+                "ovrs_excg_cd": "NASD",
+            },
+            {  # 빈 슬롯 — 전부 0/공란. 건너뛰어야 한다.
+                "ovrs_pdno": "",
+                "ovrs_cblc_qty": "0",
+                "pchs_avg_pric": "0.0000",
+                "tr_crcy_cd": "",
+            },
+        ],
+        "output2": {"tot_evlu_pfls_amt": "791913.60000000"},
+    }
+
+
+def test_decode_balance_positions() -> None:
+    positions = codec.decode_balance(_balance_resp(), as_of=AS_OF)
+    assert len(positions) == 1
+    pos = positions[0]
+    assert isinstance(pos, Position)
+    assert pos.symbol == "TSLA"
+    assert pos.qty == Decimal("744")
+    assert pos.avg_price == Decimal("5832.2148")
+    assert pos.opened_at == AS_OF
+
+
+def test_decode_balance_skips_zero_qty_rows() -> None:
+    positions = codec.decode_balance(_balance_resp(), as_of=AS_OF)
+    assert all(p.qty > 0 for p in positions)
+
+
+def test_decode_balance_empty() -> None:
+    resp = {"rt_cd": "0", "msg_cd": "x", "msg1": "y", "output1": []}
+    assert codec.decode_balance(resp, as_of=AS_OF) == []
+
+
+def test_decode_balance_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_balance({"rt_cd": "1", "msg_cd": "E", "msg1": "f"}, as_of=AS_OF)
+
+
+# ----------------------------------------------------------------------
+# 체결내역 → ExecutionRecord (§14)
+# ----------------------------------------------------------------------
+def test_decode_executions() -> None:
+    resp = {
+        "rt_cd": "0",
+        "msg_cd": "KIOK0560",
+        "msg1": "조회완료",
+        "output": [
+            {
+                "ord_gno_brno": "01790",
+                "odno": "0000004336",
+                "orgn_odno": "0000000000",
+                "sll_buy_dvsn_cd": "02",
+                "rvse_cncl_dvsn": "",
+                "pdno": "AAPL",
+                "ft_ord_qty": "10",
+                "ft_ccld_qty": "7",
+                "ft_ccld_unpr3": "145.30",
+                "nccs_qty": "3",
+                "prcs_stat_name": "접수",
+                "ord_tmd": "160524",
+            }
+        ],
+    }
+    recs = codec.decode_executions(resp)
+    assert len(recs) == 1
+    r = recs[0]
+    # broker_order_id 규약이 주문 응답(§12)과 정확히 맞물린다.
+    assert r.broker_order_id == "01790/0000004336"
+    assert r.side is Side.BUY
+    assert r.order_qty == Decimal("10")
+    assert r.filled_qty == Decimal("7")
+    assert r.unfilled_qty == Decimal("3")
+    assert r.avg_fill_price == Decimal("145.30")
+    assert r.status_name == "접수"
+
+
+def test_decode_executions_accepts_single_object() -> None:
+    # KIS 가 output 을 배열이 아니라 단일 object 로 줄 때도 있다(문서 예시).
+    resp = {
+        "rt_cd": "0",
+        "msg_cd": "x",
+        "msg1": "y",
+        "output": {
+            "ord_gno_brno": "01790",
+            "odno": "0000004336",
+            "sll_buy_dvsn_cd": "01",
+            "pdno": "AAPL",
+            "ft_ord_qty": "5",
+            "ft_ccld_qty": "5",
+            "ft_ccld_unpr3": "0",
+            "nccs_qty": "0",
+            "prcs_stat_name": "완료",
+            "ord_tmd": "160000",
+        },
+    }
+    recs = codec.decode_executions(resp)
+    assert len(recs) == 1
+    assert recs[0].side is Side.SELL
+    assert recs[0].avg_fill_price is None  # 단가 0 → None
+
+
+def test_decode_executions_skips_empty_odno() -> None:
+    # 조회 결과 없음 — odno 공란 행(문서의 빈 응답 예시).
+    resp = {"rt_cd": "0", "msg_cd": "x", "msg1": "y", "output": {"odno": "", "ft_ord_qty": "0"}}
+    assert codec.decode_executions(resp) == []
+
+
+def test_decode_executions_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_executions({"rt_cd": "1", "msg_cd": "E", "msg1": "f"})
