@@ -1,0 +1,359 @@
+"""KISBroker 테스트 (Phase 4 진행순서 7).
+
+**UNKNOWN 을 먼저 검증한다** (ARCHITECTURE §7). 핵심 불변식:
+- 접수 여부 모르는 주문은 `UNKNOWN`, 그 심볼의 신규 주문은 막힌다(중복 방지).
+- 체결통보(`apply_execution`) 또는 reconcile 로 UNKNOWN 이 풀리면 심볼이 열린다.
+
+rest 는 가짜(FakeRest)로 주입 — 네트워크·실주문 없음. state 는 실제 SQLite.
+"""
+
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from qus.adapters.broker.kis_broker import ExecutionEvent, ExecutionKind, KISBroker
+from qus.adapters.kis import codec
+from qus.adapters.store.sqlite_state import SqliteStateStore
+from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
+from qus.core.models import Order, OrderStatus, OrderType, Position, Side
+
+NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
+
+
+class FakeRest:
+    """KISBroker 가 부르는 rest 표면만 흉내 낸다."""
+
+    def __init__(self) -> None:
+        self.submit_calls: list[Order] = []
+        self.cancel_calls: list[Order] = []
+        self.raise_on_submit: Exception | None = None
+        self.ack_broker_id = "01790/0000004336"
+        self._positions: list[Position] = []
+        self._cash: dict[str, Decimal] = {}
+        self._executions: list[codec.ExecutionRecord] = []
+
+    async def submit(self, order: Order, *, exchange: codec.UsExchange) -> Order:
+        self.submit_calls.append(order)
+        if self.raise_on_submit is not None:
+            raise self.raise_on_submit
+        return replace(order, broker_order_id=self.ack_broker_id, status=OrderStatus.NEW)
+
+    async def cancel(self, order: Order, *, exchange: codec.UsExchange) -> None:
+        self.cancel_calls.append(order)
+
+    async def positions(self) -> list[Position]:
+        return list(self._positions)
+
+    async def cash(self) -> dict[str, Decimal]:
+        return dict(self._cash)
+
+    async def executions(self, *, start: date, end: date) -> list[codec.ExecutionRecord]:
+        return list(self._executions)
+
+
+@pytest.fixture
+def state(tmp_path: Path) -> SqliteStateStore:
+    return SqliteStateStore(tmp_path / "state.sqlite")
+
+
+def make_broker(
+    state: SqliteStateStore, rest: FakeRest, **kw: object
+) -> tuple[KISBroker, FakeRest]:
+    broker = KISBroker(
+        rest=rest,  # type: ignore[arg-type]
+        state=state,
+        now=lambda: NOW,
+        **kw,  # type: ignore[arg-type]
+    )
+    return broker, rest
+
+
+def make_order(
+    *, symbol: str = "AAPL", side: Side = Side.BUY, qty: str = "10", cid: str = "c1"
+) -> Order:
+    return Order(
+        client_order_id=cid,
+        symbol=symbol,
+        side=side,
+        qty=Decimal(qty),
+        type=OrderType.LIMIT,
+        created_at=NOW,
+        limit_price=Decimal("150.00"),
+    )
+
+
+def exec_event(
+    *,
+    kind: ExecutionKind,
+    symbol: str = "AAPL",
+    side: Side = Side.BUY,
+    qty: str = "10",
+    price: str | None = "150.00",
+    boid: str = "01790/0000004336",
+) -> ExecutionEvent:
+    return ExecutionEvent(
+        broker_order_id=boid,
+        symbol=symbol,
+        side=side,
+        kind=kind,
+        qty=Decimal(qty),
+        price=Decimal(price) if price is not None else None,
+        ts=NOW,
+    )
+
+
+# ======================================================================
+# UNKNOWN 우선 — 중복 주문 방지
+# ======================================================================
+async def test_submit_timeout_sets_unknown_and_reraises(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("timeout")
+    broker, _ = make_broker(state, rest)
+
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order())
+
+    order = await broker.get_order("c1")
+    assert order.status is OrderStatus.UNKNOWN
+    # 상태저장소에도 UNKNOWN 으로 남는다(재시작 복구용).
+    assert state.unknown_orders()[0].client_order_id == "c1"
+
+
+async def test_unknown_blocks_new_order_same_symbol(state: SqliteStateStore) -> None:
+    """★ 핵심 ★ UNKNOWN 이 있는 심볼엔 신규 주문이 나가지 않는다."""
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("timeout")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1"))
+
+    # 같은 심볼 신규 주문 → 막힌다. rest.submit 은 호출되지 않는다(중복 없음).
+    rest.raise_on_submit = None
+    before = len(rest.submit_calls)
+    with pytest.raises(BrokerError):
+        await broker.submit(make_order(cid="c2"))
+    assert len(rest.submit_calls) == before  # 전송 시도 없음
+
+
+async def test_unknown_does_not_block_other_symbol(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("t")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(symbol="AAPL", cid="c1"))
+
+    rest.raise_on_submit = None
+    result = await broker.submit(make_order(symbol="MSFT", cid="c2"))
+    assert result.status is OrderStatus.NEW
+
+
+async def test_rejected_does_not_block_symbol(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest.raise_on_submit = OrderRejected("APBK: 잔고부족")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderRejected):
+        await broker.submit(make_order(cid="c1"))
+    assert (await broker.get_order("c1")).status is OrderStatus.REJECTED
+
+    # 거부는 "안 나간 것 확실" → 심볼 안 막힘.
+    rest.raise_on_submit = None
+    result = await broker.submit(make_order(cid="c2"))
+    assert result.status is OrderStatus.NEW
+
+
+# ======================================================================
+# 정상 경로 · 멱등
+# ======================================================================
+async def test_submit_success(state: SqliteStateStore) -> None:
+    broker, rest = make_broker(state, FakeRest())
+    result = await broker.submit(make_order())
+    assert result.status is OrderStatus.NEW
+    assert result.broker_order_id == "01790/0000004336"
+    assert len(rest.submit_calls) == 1
+
+
+async def test_duplicate_submit_is_idempotent(state: SqliteStateStore) -> None:
+    broker, rest = make_broker(state, FakeRest())
+    first = await broker.submit(make_order(cid="c1"))
+    again = await broker.submit(make_order(cid="c1"))
+    assert again is first
+    assert len(rest.submit_calls) == 1  # 두 번째는 전송 안 함
+
+
+# ======================================================================
+# 체결통보 반영 (apply_execution)
+# ======================================================================
+async def test_apply_execution_accepted(state: SqliteStateStore) -> None:
+    broker, _ = make_broker(state, FakeRest())
+    await broker.submit(make_order())
+    await broker.apply_execution(exec_event(kind=ExecutionKind.ACCEPTED))
+    assert (await broker.get_order("c1")).status is OrderStatus.NEW
+
+
+async def test_apply_execution_fill_emits_and_fills(state: SqliteStateStore) -> None:
+    broker, _ = make_broker(state, FakeRest())
+    fills = []
+
+    async def on_fill(f):  # noqa: ANN001, ANN202
+        fills.append(f)
+
+    broker.on_fill(on_fill)
+    await broker.submit(make_order(qty="10"))
+
+    await broker.apply_execution(exec_event(kind=ExecutionKind.FILLED, qty="10", price="151.0"))
+
+    order = await broker.get_order("c1")
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_qty == Decimal("10")
+    assert len(fills) == 1
+    assert fills[0].price == Decimal("151.0")
+
+
+async def test_apply_execution_partial_fill(state: SqliteStateStore) -> None:
+    broker, _ = make_broker(state, FakeRest())
+    await broker.submit(make_order(qty="10"))
+    await broker.apply_execution(exec_event(kind=ExecutionKind.FILLED, qty="4", price="150"))
+    order = await broker.get_order("c1")
+    assert order.status is OrderStatus.PARTIALLY_FILLED
+    assert order.filled_qty == Decimal("4")
+
+
+async def test_apply_execution_resolves_unknown_and_unblocks(state: SqliteStateStore) -> None:
+    """UNKNOWN 이 체결통보로 풀리면 그 심볼이 다시 열린다."""
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("t")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1", symbol="AAPL"))
+
+    # 통보가 와서 접수됨을 확인 → UNKNOWN 입양 → NEW.
+    await broker.apply_execution(exec_event(kind=ExecutionKind.ACCEPTED, symbol="AAPL"))
+    assert (await broker.get_order("c1")).status is OrderStatus.NEW
+
+    # 이제 같은 심볼 신규 주문이 나간다.
+    rest.raise_on_submit = None
+    result = await broker.submit(make_order(cid="c2", symbol="AAPL"))
+    assert result.status is OrderStatus.NEW
+
+
+async def test_apply_execution_untracked_is_ignored(state: SqliteStateStore) -> None:
+    broker, _ = make_broker(state, FakeRest())
+    # 추적하지 않는 주문의 통보 — 크래시 없이 무시.
+    await broker.apply_execution(exec_event(kind=ExecutionKind.FILLED, boid="99/99", symbol="ZZZ"))
+
+
+# ======================================================================
+# reconcile — UNKNOWN 보정망
+# ======================================================================
+async def test_reconcile_resolves_unknown_from_executions(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("t")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1", symbol="AAPL", qty="10"))
+
+    rest._executions = [
+        codec.ExecutionRecord(
+            broker_order_id="01790/0000004336",
+            orgn_odno="",
+            symbol="AAPL",
+            side=Side.BUY,
+            order_qty=Decimal("10"),
+            filled_qty=Decimal("10"),
+            unfilled_qty=Decimal("0"),
+            avg_fill_price=Decimal("150"),
+            status_name="완료",
+            rvse_cncl="",
+            ord_tmd="160524",
+        )
+    ]
+    await broker.reconcile_unknowns()
+
+    order = await broker.get_order("c1")
+    assert order.status is OrderStatus.FILLED
+    assert order.broker_order_id == "01790/0000004336"
+
+
+async def test_reconcile_rejects_unknown_after_miss_limit(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("t")
+    broker, _ = make_broker(state, rest, unknown_miss_limit=3)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1"))
+
+    # 체결내역이 계속 비어 있음 → 3회 미발견이면 미접수(REJECTED)로 확정.
+    for _ in range(3):
+        await broker.reconcile_unknowns()
+
+    assert (await broker.get_order("c1")).status is OrderStatus.REJECTED
+
+
+# ======================================================================
+# 포지션 드리프트
+# ======================================================================
+async def test_reconcile_positions_match(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest._positions = [
+        Position(symbol="AAPL", qty=Decimal("10"), avg_price=Decimal("150"), opened_at=NOW)
+    ]
+    broker, _ = make_broker(state, rest)
+    local = [Position(symbol="AAPL", qty=Decimal("10"), avg_price=Decimal("140"), opened_at=NOW)]
+    # 평단이 달라도 수량이 같으면 일치로 본다.
+    assert await broker.reconcile_positions(local) is True
+
+
+async def test_reconcile_positions_drift_alerts_after_limit(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest._positions = [
+        Position(symbol="AAPL", qty=Decimal("5"), avg_price=Decimal("150"), opened_at=NOW)
+    ]
+    broker, _ = make_broker(state, rest, drift_limit=2)
+    local = [Position(symbol="AAPL", qty=Decimal("10"), avg_price=Decimal("150"), opened_at=NOW)]
+
+    assert await broker.reconcile_positions(local) is False
+    assert await broker.reconcile_positions(local) is False  # 2회 연속 → 경보(로그)
+
+
+# ======================================================================
+# 복구 · 위임 · 취소
+# ======================================================================
+async def test_recover_loads_open_and_unknown(state: SqliteStateStore) -> None:
+    o = make_order(cid="c1")
+    o.status = OrderStatus.NEW
+    o.broker_order_id = "01790/0000004336"
+    state.record_order(o)
+    broker, _ = make_broker(state, FakeRest())
+
+    broker.recover()
+
+    restored = await broker.get_order("c1")
+    assert restored.status is OrderStatus.NEW
+
+
+async def test_positions_and_cash_delegate(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest._positions = [
+        Position(symbol="AAPL", qty=Decimal("3"), avg_price=Decimal("100"), opened_at=NOW)
+    ]
+    rest._cash = {"USD": Decimal("1000")}
+    broker, _ = make_broker(state, rest)
+    assert (await broker.positions())[0].symbol == "AAPL"
+    assert await broker.cash() == {"USD": Decimal("1000")}
+
+
+async def test_cancel_delegates_and_keeps_status(state: SqliteStateStore) -> None:
+    broker, rest = make_broker(state, FakeRest())
+    await broker.submit(make_order(cid="c1"))
+    await broker.cancel("c1")
+    assert len(rest.cancel_calls) == 1
+    # 취소 확정은 체결통보로 — 아직 CANCELED 아니다.
+    assert (await broker.get_order("c1")).status is OrderStatus.NEW
+
+
+async def test_cancel_unknown_order_raises(state: SqliteStateStore) -> None:
+    broker, _ = make_broker(state, FakeRest())
+    with pytest.raises(BrokerError):
+        await broker.cancel("nope")

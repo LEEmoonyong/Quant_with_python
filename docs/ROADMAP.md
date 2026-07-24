@@ -89,7 +89,7 @@
 - [x] `src/qus/adapters/kis/rest.py`: 조회(잔고·체결내역·현금) + **주문 전송(매수·매도·취소)**. UNKNOWN(타임아웃·비200·전송오류) 경로 우선 구현 — 재시도 없이 OrderStateUnknown, rt_cd 거부는 OrderRejected. 타임아웃 시 중복 주문 방지 테스트로 증명. 현재가는 모의 미지원이라 Alpaca 사용(KIS_NOTES §15)
 - [ ] `src/qus/adapters/kis/ws.py`: 웹소켓 + 지수백오프 재연결 + 구독 자동 복구 + 하트비트
 - [x] `src/qus/adapters/kis/codec.py`: 응답 → 도메인 모델 변환 (주문 요청/응답, 잔고→Position, 체결내역→ExecutionRecord, 거래소코드·TR ID. 정정취소·현재가 디코딩은 해당 스펙 도착 시 추가, KIS_NOTES §11-14)
-- [ ] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리** + reconciliation 루프
+- [x] `src/qus/adapters/broker/kis_broker.py`: `BrokerPort` 구현 + **UNKNOWN 상태 처리**(심볼 차단·입양·재시작복구) + reconciliation(체결내역 대조·미접수 확정·포지션 드리프트 경보). 체결통보는 apply_execution 으로 수신(1차), reconcile 은 보정망
 - [x] `src/qus/adapters/data/alpaca_feed.py`: 무료 WebSocket 시세 (v2 IEX/SIP, 재연결+구독복구, Decimal 가격)
 - [ ] `src/qus/adapters/data/kis_feed.py`: KIS 웹소켓 시세 + `is_delayed` 판정
 - [ ] `src/qus/cli.py paper` 명령

@@ -180,18 +180,20 @@ class KisRestClient:
         ack = codec.decode_order_ack(data)
         return replace(order, broker_order_id=ack.broker_order_id, status=OrderStatus.NEW)
 
-    async def cancel(self, order: Order, *, exchange: codec.UsExchange) -> Order:
-        """원주문을 취소한다. `broker_order_id` 없는(미접수) 주문은 인코딩에서 거부된다 (§16).
+    async def cancel(self, order: Order, *, exchange: codec.UsExchange) -> None:
+        """원주문 취소를 **접수**시킨다. 미접수(broker_order_id 없는) 주문은 인코딩에서 거부 (§16).
 
-        전송 실패 시 정책은 submit 과 같다 — 취소가 나갔는지 불명이면 `OrderStateUnknown`.
+        취소 *접수*(ack)는 취소 *확정*이 아니다 — 실제 취소는 체결통보(`RCTF_CLS=2`)로
+        비동기 확인된다. 그래서 여기서 원주문 상태·broker_order_id 를 건드리지 않는다.
+        (취소 요청은 자기 자신의 ODNO 를 새로 발급받는데, 그걸 원주문에 덮으면 안 된다.)
+        전송 실패 시 정책은 submit 과 같다 — 불명이면 `OrderStateUnknown`.
         """
         body = codec.encode_cancel(
             order, exchange=exchange, cano=self._cano, acnt_prdt_cd=self._prdt
         )
         tr_id = codec.cancel_tr_id(self._env)
         data = await self._post_order(codec.PATH_CANCEL, tr_id, body, order.client_order_id)
-        ack = codec.decode_order_ack(data)
-        return replace(order, status=OrderStatus.CANCELED, broker_order_id=ack.broker_order_id)
+        codec.decode_order_ack(data)  # rt_cd·필드 검증만. 확정은 체결통보로.
 
     async def _post_order(
         self, path: str, tr_id: str, body: dict[str, str], client_order_id: str
