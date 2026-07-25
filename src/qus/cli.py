@@ -26,9 +26,9 @@ CLI 가 사람에게 보여주는 요약은 로그가 아니라 프로그램의 
 import argparse
 import asyncio
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, TextIO
@@ -606,6 +606,62 @@ class PaperSession:
     kill_switch_file: Path
     symbols: list[str]
     tf: Timeframe
+    preload: Callable[[], Awaitable[list[Bar]]] | None = None
+
+
+#: 미국 정규장 길이(초). 워밍업 조회 구간을 봉 수에서 역산할 때 쓴다.
+_TRADING_SECONDS_PER_DAY = 6.5 * 3600
+
+#: 워밍업 프리로드 여유분. `warmup + 이만큼`을 받아 지표 경계를 넉넉히 덮는다.
+_WARMUP_BUFFER = 10
+
+
+def _warmup_lookback(tf: Timeframe, need: int) -> timedelta:
+    """최근 `need` 개 봉을 확실히 덮는 조회 구간 길이 (Phase 4-1 ①).
+
+    실제 조회는 이 구간을 받아 마지막 `need` 개만 취한다. 주말·휴장을 넉넉히
+    감안해 크게 잡는다 — 넉넉히 받아 잘라내는 쪽이 모자란 것보다 안전하다.
+    """
+    secs = tf.seconds()
+    if secs >= 86_400:  # D1/W1: 봉 하나가 하루 이상이라 봉 수 ≈ 거래일 수
+        trading_units = max(need, 1)
+    else:
+        per_day = max(1, int(_TRADING_SECONDS_PER_DAY // secs))
+        trading_units = max(-(-need // per_day), 1)  # ceil
+    unit_days = 7 if tf is Timeframe.W1 else 1  # 주봉은 단위가 주다
+    return timedelta(days=trading_units * unit_days * 2 + 7)
+
+
+def _make_warmup_preloader(
+    vendor: BarVendor,
+    symbol: str,
+    tf: Timeframe,
+    warmup: int,
+    *,
+    buffer: int = _WARMUP_BUFFER,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> Callable[[], Awaitable[list[Bar]]]:
+    """`run_paper(preload=...)` 에 넣을 워밍업 조회 콜백을 만든다 (Phase 4-1 ①).
+
+    최근 `warmup + buffer` 개 마감 봉을 벤더에서 받아 돌려준다. 워밍업이 필요 없는
+    전략(`warmup <= 0`)이면 조회 없이 빈 리스트다. 일회용 벤더이므로 조회 뒤 닫는다.
+    """
+
+    async def preload() -> list[Bar]:
+        if warmup <= 0:
+            return []
+        need = warmup + buffer
+        end = now_fn()
+        start = end - _warmup_lookback(tf, need)
+        try:
+            bars = await vendor.fetch(symbol, tf, start, end)
+        finally:
+            aclose = getattr(vendor, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        return bars[-need:] if len(bars) > need else bars
+
+    return preload
 
 
 def _build_paper(
@@ -618,6 +674,7 @@ def _build_paper(
     from qus.adapters.broker.kis_broker import KISBroker
     from qus.adapters.data.alpaca_feed import AlpacaFeed
     from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
+    from qus.adapters.data.vendor_rest import AlpacaVendor
     from qus.adapters.indicators.numpy_set import NumpyIndicators
     from qus.adapters.kis.auth import ApprovalManager, TokenManager
     from qus.adapters.kis.ratelimit import TokenBucket
@@ -695,6 +752,14 @@ def _build_paper(
     if isinstance(execution, dict):
         interval = float(execution.get("reconcile_interval_sec", 30))
 
+    # 워밍업 프리로드(Phase 4-1 ①): 시세와 같은 Alpaca REST 로 최근 봉을 미리 받아
+    # 첫 라이브 봉부터 신호가 나게 한다. 단일 심볼 엔진이므로 symbols[0] 를 쓴다
+    # (다종목은 task ④). 워밍업이 없는 전략이면 조회 없이 건너뛴다.
+    warmup_vendor = AlpacaVendor(
+        secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
+    )
+    preload = _make_warmup_preloader(warmup_vendor, args.symbols[0], args.tf, strategy.warmup_bars)
+
     return PaperSession(
         engine=engine,
         bar_source=bar_source,
@@ -706,6 +771,7 @@ def _build_paper(
         kill_switch_file=secrets.kill_switch_file,
         symbols=args.symbols,
         tf=args.tf,
+        preload=preload,
     )
 
 
@@ -747,6 +813,7 @@ async def _run_paper_session(session: PaperSession) -> None:
             tf=session.tf,
             stop=stop,
             reconcile_interval_sec=session.reconcile_interval_sec,
+            preload=session.preload,
         )
     finally:
         poller.cancel()

@@ -79,6 +79,7 @@ class FakeEngine:
     def __init__(self) -> None:
         self.restored = False
         self.saved = 0
+        self.preloaded: list | None = None
         self._bar_handler = lambda bar: asyncio.sleep(0)  # noqa: ARG005
 
     def restore_snapshot(self) -> bool:
@@ -87,6 +88,9 @@ class FakeEngine:
 
     def save_snapshot(self) -> None:
         self.saved += 1
+
+    def preload_warmup(self, bars) -> None:  # noqa: ANN001
+        self.preloaded = list(bars)
 
     @property
     def bar_handler(self):  # noqa: ANN201
@@ -138,6 +142,88 @@ async def test_run_paper_wires_and_shuts_down() -> None:
     assert source.closed is True
     assert ws.closed is True
     assert engine.saved >= 1
+
+
+async def test_run_paper_preloads_warmup_before_start() -> None:
+    """프리로드 봉이 bar_source.start 전에 engine.preload_warmup 으로 들어간다 (Phase 4-1 ①)."""
+    engine, source, broker = FakeEngine(), FakeBarSource(), FakeBroker()
+    stop = asyncio.Event()
+    bars = ["b1", "b2", "b3"]  # 내용은 상관없다 — 배선만 본다
+
+    async def preload():  # noqa: ANN202
+        # 프리로드 시점에 봉 소스는 아직 시작 전이어야 한다.
+        assert source.started is None
+        return bars
+
+    async def stopper() -> None:
+        await asyncio.sleep(0)
+        stop.set()
+
+    await asyncio.gather(
+        run_paper(
+            engine=engine,
+            bar_source=source,
+            broker=broker,
+            symbols=["AAPL"],
+            tf=Timeframe.M5,
+            stop=stop,
+            preload=preload,
+            sleep=lambda s: asyncio.sleep(0),
+        ),
+        stopper(),
+    )
+
+    assert engine.preloaded == bars
+    assert source.started == (["AAPL"], Timeframe.M5)
+
+
+async def test_run_paper_preload_failure_does_not_stop_session() -> None:
+    """프리로드 조회가 실패해도 세션은 계속된다 — 워밍업은 최적화지 필수가 아니다."""
+    engine, source, broker = FakeEngine(), FakeBarSource(), FakeBroker()
+    stop = asyncio.Event()
+
+    async def preload():  # noqa: ANN202
+        raise RuntimeError("vendor down")
+
+    async def stopper() -> None:
+        await asyncio.sleep(0)
+        stop.set()
+
+    await asyncio.gather(
+        run_paper(
+            engine=engine,
+            bar_source=source,
+            broker=broker,
+            symbols=["AAPL"],
+            tf=Timeframe.M5,
+            stop=stop,
+            preload=preload,
+            sleep=lambda s: asyncio.sleep(0),
+        ),
+        stopper(),
+    )
+
+    assert engine.preloaded is None  # 프리로드는 실패
+    assert source.started == (["AAPL"], Timeframe.M5)  # 그래도 세션은 시작
+    assert source.closed is True
+
+
+async def test_run_paper_without_preload_is_ok() -> None:
+    """preload 인자가 없으면 프리로드 없이 (기존 동작) 돈다."""
+    engine, source, broker = FakeEngine(), FakeBarSource(), FakeBroker()
+    stop = asyncio.Event()
+    stop.set()
+    await run_paper(
+        engine=engine,
+        bar_source=source,
+        broker=broker,
+        symbols=["AAPL"],
+        tf=Timeframe.M5,
+        stop=stop,
+        sleep=lambda s: asyncio.sleep(0),
+    )
+    assert engine.preloaded is None
+    assert source.closed is True
 
 
 async def test_run_paper_without_exec_ws() -> None:

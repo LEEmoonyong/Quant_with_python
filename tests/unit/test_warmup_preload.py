@@ -1,0 +1,289 @@
+"""워밍업 프리로드 — 대기 없이 첫 라이브 봉부터 신호 (Phase 4-1 ①).
+
+세션 시작 시 최근 마감 봉을 미리 넣어 전략을 즉시 "워밍업 완료" 상태로 만든다.
+**프리로드 봉으로는 절대 주문을 내지 않는다** — 히스토리·지표만 채우고
+`strategy.on_start` 를 한 번 호출한 뒤, 첫 라이브 봉부터 차트와 같은 타이밍에
+신호가 난다. 여기서는 그 세 가지(히스토리 시딩·on_start 1회·프리로드 중 주문 0건)를
+증명하고, cli 배선용 헬퍼(조회 구간·마지막 need 개 슬라이스)도 검증한다.
+"""
+
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from qus.adapters.indicators.numpy_set import NumpyIndicators
+from qus.cli import _make_warmup_preloader, _warmup_lookback
+from qus.core.errors import EngineError
+from qus.core.models import Bar, Side, Signal, Timeframe
+from qus.core.strategy.base import Strategy
+from qus.core.strategy.context import StrategyContext
+from qus.engine.live import LiveEngine
+from tests.fakes.fake_vendor import FakeVendor
+
+NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
+
+
+# ----------------------------------------------------------------------
+# 가짜 컴포넌트
+# ----------------------------------------------------------------------
+class SpyBroker:
+    """실브로커처럼 `on_bar` 가 없는 브로커. submit 호출을 기록한다."""
+
+    def __init__(self) -> None:
+        self.submitted: list = []
+        self._fill_handler = None
+
+    def on_fill(self, handler) -> None:  # noqa: ANN001
+        self._fill_handler = handler
+
+    async def submit(self, order):  # noqa: ANN001, ANN201
+        self.submitted.append(order)
+        return order
+
+
+class WarmupSpyStrategy(Strategy):
+    """워밍업 4봉. on_start·on_bar 호출을 기록하고 라이브 봉마다 매수 신호를 낸다."""
+
+    name = "warmup_spy"
+
+    def __init__(
+        self,
+        params: Mapping[str, object] | None = None,
+        timeframe: Timeframe = Timeframe.M5,
+    ) -> None:
+        super().__init__(params, timeframe)
+        self.on_start_calls = 0
+        self.on_start_len = 0
+        self.on_bar_calls = 0
+
+    def compute_warmup(self) -> int:
+        return 4
+
+    def on_start(self, warmup: list[Bar], ctx: StrategyContext) -> None:
+        self.on_start_calls += 1
+        self.on_start_len = len(warmup)
+
+    def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
+        self.on_bar_calls += 1
+        return [
+            Signal(
+                symbol=bar.symbol,
+                side=Side.BUY,
+                strength=1.0,
+                reason="spy buy",
+                stop_price=bar.close - Decimal("1"),
+            )
+        ]
+
+
+def make_bar(ts: datetime, close: str, symbol: str = "AAPL", tf: Timeframe = Timeframe.M5) -> Bar:
+    price = Decimal(close)
+    return Bar(
+        symbol=symbol,
+        ts=ts,
+        tf=tf,
+        open=price,
+        high=price,
+        low=price,
+        close=price,
+        volume=Decimal("100"),
+    )
+
+
+def make_series(n: int, *, start: datetime = NOW, symbol: str = "AAPL") -> list[Bar]:
+    """`n` 개의 M5 봉. 5분 간격, 종가는 100 부터 1씩 증가."""
+    return [
+        make_bar(start + timedelta(minutes=5 * i), str(100 + i), symbol=symbol) for i in range(n)
+    ]
+
+
+def make_engine(strategy: Strategy, broker: SpyBroker) -> LiveEngine:
+    return LiveEngine(
+        strategy,
+        broker,
+        NumpyIndicators(),
+        initial_cash=Decimal("100000"),
+        target_weight_pct=Decimal("20"),
+    )
+
+
+# ----------------------------------------------------------------------
+# LiveEngine.preload_warmup
+# ----------------------------------------------------------------------
+def test_preload_seeds_history_and_calls_on_start_once() -> None:
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+
+    engine.preload_warmup(make_series(6))  # warmup=4, 6봉이면 충분
+
+    assert strat.on_start_calls == 1
+    assert strat.on_start_len == 6
+
+
+async def test_preload_submits_no_orders() -> None:
+    """프리로드 구간에서는 planner/submit 을 절대 타지 않는다 (핵심 불변식)."""
+    strat = WarmupSpyStrategy()
+    broker = SpyBroker()
+    engine = make_engine(strat, broker)
+
+    engine.preload_warmup(make_series(6))
+
+    assert broker.submitted == []
+    assert strat.on_bar_calls == 0  # on_bar 도 프리로드에서 불리지 않는다
+
+
+async def test_first_live_bar_produces_order_after_preload() -> None:
+    """프리로드로 워밍업이 차면 첫 라이브 봉에서 바로 신호→주문이 나간다."""
+    strat = WarmupSpyStrategy()
+    broker = SpyBroker()
+    engine = make_engine(strat, broker)
+
+    series = make_series(6)
+    engine.preload_warmup(series)
+
+    live = make_bar(series[-1].ts + timedelta(minutes=5), "106")
+    await engine.bar_handler(live)
+
+    assert strat.on_bar_calls == 1
+    assert len(broker.submitted) == 1
+    assert broker.submitted[0].symbol == "AAPL"
+
+
+async def test_on_start_not_called_again_on_live_bars() -> None:
+    """프리로드에서 on_start 를 이미 불렀으면 라이브 봉에서 다시 부르지 않는다."""
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+
+    series = make_series(6)
+    engine.preload_warmup(series)
+    live = make_bar(series[-1].ts + timedelta(minutes=5), "106")
+    await engine.bar_handler(live)
+
+    assert strat.on_start_calls == 1
+
+
+async def test_preload_below_warmup_defers_on_start_to_live() -> None:
+    """프리로드가 워밍업 미만이면 on_start 는 라이브에서 봉이 찰 때 정상 경로로 불린다."""
+    strat = WarmupSpyStrategy()  # warmup=4
+    engine = make_engine(strat, SpyBroker())
+
+    series = make_series(2)  # 2 < 4
+    engine.preload_warmup(series)
+    assert strat.on_start_calls == 0  # 아직
+
+    ts = series[-1].ts
+    for i in range(3):  # 2 + 2 = 4 번째에 on_start
+        ts = ts + timedelta(minutes=5)
+        await engine.bar_handler(make_bar(ts, str(200 + i)))
+
+    assert strat.on_start_calls == 1
+
+
+def test_preload_empty_is_noop() -> None:
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+    engine.preload_warmup([])
+    assert strat.on_start_calls == 0
+
+
+def test_preload_after_live_bars_is_rejected() -> None:
+    """프리로드는 라이브 봉 처리 전에 한 번만. 이후 호출은 예외다."""
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+    engine.preload_warmup(make_series(6))
+    with pytest.raises(EngineError):
+        engine.preload_warmup(make_series(2))
+
+
+def test_preload_rejects_unfinal_bar() -> None:
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+    bad = make_bar(NOW, "100")
+    object.__setattr__(bad, "is_final", False)
+    with pytest.raises(EngineError):
+        engine.preload_warmup([bad])
+
+
+def test_preload_rejects_mixed_symbols() -> None:
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+    bars = [
+        make_bar(NOW, "100", symbol="AAPL"),
+        make_bar(NOW + timedelta(minutes=5), "101", symbol="MSFT"),
+    ]
+    with pytest.raises(EngineError):
+        engine.preload_warmup(bars)
+
+
+def test_preload_rejects_out_of_order() -> None:
+    strat = WarmupSpyStrategy()
+    engine = make_engine(strat, SpyBroker())
+    bars = [make_bar(NOW + timedelta(minutes=5), "100"), make_bar(NOW, "101")]
+    with pytest.raises(EngineError):
+        engine.preload_warmup(bars)
+
+
+# ----------------------------------------------------------------------
+# cli 배선 헬퍼 — 조회 구간 계산 + 마지막 need 개 슬라이스
+# ----------------------------------------------------------------------
+class ClosableFakeVendor(FakeVendor):
+    """aclose 가 불렸는지 기록하는 가짜 벤더."""
+
+    def __init__(self, bars: list[Bar]) -> None:
+        super().__init__(bars)
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_warmup_lookback_covers_intraday_and_daily() -> None:
+    # 분봉: 하루 안에 need 개가 다 들어갈 만큼 짧아도 최소 며칠은 잡는다.
+    assert _warmup_lookback(Timeframe.M5, 14) >= timedelta(days=7)
+    # 일봉: need 개가 곧 need 거래일 → 주말·휴장 여유로 need*2 이상.
+    assert _warmup_lookback(Timeframe.D1, 210) >= timedelta(days=210)
+    # 주봉: 단위가 주라 훨씬 길다.
+    assert _warmup_lookback(Timeframe.W1, 52) >= timedelta(days=52 * 7)
+
+
+async def test_preloader_returns_last_need_bars() -> None:
+    now = datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
+    # now 직전 몇 시간에 걸친 50개 M5 봉 (전부 조회 구간 안).
+    series = [make_bar(now - timedelta(minutes=5 * (50 - i)), str(100 + i)) for i in range(50)]
+    vendor = ClosableFakeVendor(series)
+
+    preload = _make_warmup_preloader(
+        vendor, "AAPL", Timeframe.M5, warmup=4, buffer=10, now_fn=lambda: now
+    )
+    bars = await preload()
+
+    assert len(bars) == 14  # warmup(4) + buffer(10)
+    assert bars == series[-14:]
+    assert vendor.closed is True  # 일회용 벤더는 닫는다
+
+
+async def test_preloader_skips_when_no_warmup() -> None:
+    vendor = ClosableFakeVendor(make_series(10))
+    preload = _make_warmup_preloader(
+        vendor, "AAPL", Timeframe.M5, warmup=0, buffer=10, now_fn=lambda: NOW
+    )
+    assert await preload() == []
+    assert vendor.calls == []  # 조회조차 하지 않는다
+
+
+async def test_preloader_queries_expected_window() -> None:
+    now = datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
+    vendor = ClosableFakeVendor([])
+    preload = _make_warmup_preloader(
+        vendor, "MSFT", Timeframe.D1, warmup=200, buffer=10, now_fn=lambda: now
+    )
+    await preload()
+
+    assert len(vendor.calls) == 1
+    symbol, tf, start, end = vendor.calls[0]
+    assert symbol == "MSFT"
+    assert tf is Timeframe.D1
+    assert end == now
+    assert start == now - _warmup_lookback(Timeframe.D1, 210)

@@ -92,6 +92,50 @@ class LiveEngine:
         """`BarSource.on_bar` 에 등록할 핸들러."""
         return self._on_bar
 
+    def preload_warmup(self, bars: list[Bar]) -> None:
+        """세션 시작 시 최근 마감 봉으로 히스토리·지표를 미리 채운다 (Phase 4-1 ①).
+
+        프리로드 봉으로는 **절대 주문을 내지 않는다** — planner/submit 을 타지 않고
+        `_history` 만 채운 뒤, 워밍업이 차면 `strategy.on_start` 를 한 번 호출한다.
+        그러면 첫 라이브 봉부터 차트와 같은 타이밍에 신호가 난다(과거 봉으로 매매하지
+        않는다). `_on_bar` 의 정상 경로와 분리돼 있어 대칭성(backtest.py)에 영향을
+        주지 않는다. 라이브 봉을 받기 **전에**, 한 번만 부른다.
+
+        검증은 `_on_bar` 와 같다: 전부 마감 봉, 같은 심볼, 시간 오름차순. 프리로드
+        마지막 봉과 첫 라이브 봉 사이의 작은 갭은 지표가 감내한다.
+        """
+        if self._history:
+            raise EngineError("프리로드는 라이브 봉 처리 전에 한 번만 가능하다")
+        if not bars:
+            return
+
+        prev: Bar | None = None
+        for bar in bars:
+            if not bar.is_final:
+                raise EngineError(f"프리로드에 미확정 봉이 있다: {bar.ts.isoformat()} (규칙 5)")
+            if prev is not None:
+                if bar.symbol != prev.symbol:
+                    raise EngineError(f"프리로드 봉 심볼이 섞였다: {prev.symbol} vs {bar.symbol}")
+                if bar.ts <= prev.ts:
+                    raise EngineError(f"프리로드 봉이 시간순이 아니다: {prev.ts} 다음에 {bar.ts}")
+            prev = bar
+
+        self._history.extend(bars)
+        warmup = self._strategy.warmup_bars
+        seeded = len(self._history) >= warmup
+        if seeded and not self._started:
+            last = self._history[-1]
+            marks = {last.symbol: last.close}
+            self._strategy.on_start(list(self._history), self._context(last, self._history, marks))
+            self._started = True
+        log.info(
+            "warmup preloaded",
+            symbol=bars[0].symbol,
+            bars=len(bars),
+            warmup=warmup,
+            on_start=seeded,
+        )
+
     async def on_broker_fill(self, fill: Fill) -> None:
         """실브로커(KIS)의 체결통보로 **비동기로** 들어오는 체결을 반영한다 (Phase 4).
 
@@ -159,9 +203,11 @@ class LiveEngine:
                 self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
             self._strategy.on_fill(fill, self._context(bar, history, marks))
 
-        # 3. 워밍업
-        if len(history) == warmup:
+        # 3. 워밍업 — 한 번만. 프리로드가 이미 on_start 를 불렀으면 여기서 건너뛴다.
+        #    (프리로드가 없으면 len==warmup 인 첫 봉에서 정확히 한 번 불린다.)
+        if not self._started and len(history) >= warmup:
             self._strategy.on_start(list(history), self._context(bar, history, marks))
+            self._started = True
 
         # 4. 신호 → 주문
         if len(history) >= warmup:

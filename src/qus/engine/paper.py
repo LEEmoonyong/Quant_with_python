@@ -28,7 +28,7 @@ import structlog
 from qus.adapters.kis import codec
 from qus.adapters.kis.codec import ExecutionEvent
 from qus.core.errors import BrokerError
-from qus.core.models import Timeframe
+from qus.core.models import Bar, Timeframe
 
 log = structlog.get_logger(__name__)
 
@@ -95,18 +95,32 @@ async def run_paper(
     exec_tr_id: str = EXEC_TR_ID["paper"],
     exec_tr_key: str = "",
     reconcile_interval_sec: float = 30.0,
+    preload: Callable[[], Awaitable[list[Bar]]] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """세션 한 판: 복구 → 배선 → 시작 → `stop` 대기 → 우아한 종료.
+    """세션 한 판: 복구 → 프리로드 → 배선 → 시작 → `stop` 대기 → 우아한 종료.
 
     `stop` 은 호출부가 킬스위치 파일·SIGINT 로 set 한다. 종료 시 봉소스·웹소켓을
     닫고 마지막 스냅샷을 저장한다(어느 시점에 죽어도 상태가 남게, SPEC N4).
+
+    `preload` 를 주면 봉 소스를 켜기 **전에** 최근 마감 봉을 받아 엔진을 워밍업
+    시킨다(Phase 4-1 ①). 프리로드는 최적화지 필수가 아니므로, 조회가 실패해도
+    세션을 멈추지 않고 워밍업 없이 계속한다(라이브로 0부터 채운다).
     """
     # 1. 재시작 복구
     engine.restore_snapshot()  # type: ignore[attr-defined]
     recover = getattr(broker, "recover", None)
     if callable(recover):
         recover()
+
+    # 1.5. 워밍업 프리로드 — 봉 소스 시작 전에 히스토리를 채운다(주문 없음).
+    if preload is not None:
+        try:
+            bars = await preload()
+            if bars:
+                engine.preload_warmup(bars)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 — 프리로드 실패가 세션을 막으면 안 된다
+            log.warning("warmup preload failed; continuing without warmup", error=str(exc))
 
     # 2. 배선
     bar_source.on_bar(engine.bar_handler)  # type: ignore[attr-defined]
