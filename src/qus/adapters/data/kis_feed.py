@@ -39,6 +39,13 @@ _TR_ID = "HDFSCNT0"
 _FREE_PREFIX = "D"
 
 
+#: 웹소켓 동시 등록 종목 수 기본 상한 (KIS_NOTES §3-3).
+#: `.env` 의 `KIS_WS_MAX_SUBSCRIPTIONS` 와 같은 값이며, 배선부가 그 설정값을 넘긴다.
+#: 무제한을 기본값으로 두지 않는 이유: KIS 에 실제 상한이 있고, 넘기면 조용히
+#: 일부 종목의 틱이 오지 않는다.
+_DEFAULT_MAX_SUBSCRIPTIONS = 15
+
+
 def _require_exchange_resolver(symbol: str) -> codec.UsExchange:
     """`resolve_exchange` 미주입 시 **거부**. broker 와 같은 이유다 (Phase 4-1 ④-a)."""
     raise ConfigError(
@@ -56,11 +63,13 @@ class KisFeed:
         ws: KisWsClient,
         resolve_exchange: Callable[[str], codec.UsExchange] | None = None,
         delayed: bool = False,
+        max_subscriptions: int = _DEFAULT_MAX_SUBSCRIPTIONS,
     ) -> None:
         self._ws = ws
         # 기본값 나스닥 금지 — broker 와 같은 이유다 (Phase 4-1 ④-a).
         self._exchange = resolve_exchange or _require_exchange_resolver
         self._delayed = delayed
+        self._max_subscriptions = max_subscriptions
         self._handler: Callable[[Tick], Awaitable[None]] | None = None
         self._keys: dict[str, str] = {}  # symbol → tr_key
 
@@ -78,6 +87,25 @@ class KisFeed:
         await self._ws.connect()
 
     async def subscribe(self, symbols: list[str]) -> None:
+        """구독 등록. **동시 구독 상한을 넘으면 하나도 등록하지 않고 거부한다** (④-c).
+
+        KIS 는 웹소켓 동시 등록 종목 수에 상한이 있다 (KIS_NOTES §3-3). 넘겨서
+        구독하면 어느 종목이 조용히 빠졌는지 알 수 없고, 그 종목은 **틱이 오지
+        않아 봉이 만들어지지 않는다** — 전략이 그냥 신호를 안 낼 뿐이라 사고를
+        눈치채기 어렵다. 그래서 넘치면 시끄럽게 실패한다.
+
+        누적 검사다: 여러 번 나눠 불러도 합계가 상한을 넘으면 거부한다. 이미
+        구독 중인 심볼은 다시 세지 않는다.
+        """
+        new = [s for s in symbols if s not in self._keys]
+        total = len(self._keys) + len(new)
+        if total > self._max_subscriptions:
+            raise ConfigError(
+                f"웹소켓 동시구독 상한 초과: {total} > {self._max_subscriptions} "
+                f"(이미 {len(self._keys)}개 구독 중, 추가 요청 {len(new)}개). "
+                "KIS_WS_MAX_SUBSCRIPTIONS 를 확인하거나 유니버스를 좁힐 것 (KIS_NOTES §3-3)"
+            )
+
         for symbol in symbols:
             tr_key = self._tr_key(symbol)
             self._keys[symbol] = tr_key

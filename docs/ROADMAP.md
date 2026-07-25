@@ -109,7 +109,7 @@
 - [x] ① **워밍업 프리로드**: 시작 시 최근 봉을 불러와 즉시 워밍업 완료 → 대기 없이 차트 신호 실시간화. `src/qus/engine/live.py` 의 `LiveEngine.preload_warmup`(주문 없이 히스토리·on_start 시딩, planner/submit 미경유) + `src/qus/engine/paper.py run_paper(preload=...)` 배선 + `src/qus/cli.py` 의 `_make_warmup_preloader`(Alpaca REST, warmup+10봉). 프리로드 실패는 세션을 막지 않는다(워밍업 없이 계속). 테스트 `tests/unit/test_warmup_preload.py`
 - [x] ② **QuantStats**: optional extra `report` 로 추가(D-014, `uv sync --extra report`). `src/qus/research/report.py _try_quantstats` 가 **matplotlib 을 Agg 로 고정** — 기본 Tk 백엔드가 헤드리스에서 TclError 로 죽어 설치하고도 조용히 폴백하던 것을 잡았다. "폴백 아님"을 증명하는 테스트 2개 추가(미설치 시 skip). 실측: `cli backtest` 가 renderer=quantstats 로 993KB·차트 12개 tearsheet 생성
 - [x] ③ **지표/전략 확장**: `IndicatorSet` 에 `bbands`·`stoch`·`adx` 추가 — numpy·talib 양쪽 구현 + 1e-9 교차검증(경계·횡보 포함). 캔들패턴은 **별도 옵셔널 포트 `CandlestickSet`** 으로 분리(D-015), 구현 `src/qus/adapters/indicators/talib_candles.py`(61패턴), `StrategyContext.candles`/`require_candles()` 배선. 새 전략 `bollinger_reversion`·`macd_cross` 등록 + 실제 백테스트 동작 확인. TA-Lib 은 optional extra 유지(D-010)
-- [ ] ④ **다종목·거래소**: 엔진 멀티심볼(종목별 히스토리, 대칭성 유지 — **리팩터 전 계획 승인**) + 심볼→거래소 매핑(`universe.yaml` 거래소 컬럼, NYSE/AMEX 주문). WS 구독 상한 강제
+- [x] ④ **다종목·거래소** (3커밋): **④-a** `config/exchanges.yaml` + `src/qus/exchanges.py` — 심볼→거래소 매핑, `KISBroker`·`KisFeed` 의 **기본값 NASDAQ 제거**(미등록 심볼은 주문 거부). ARCA/BATS 는 KIS 코드 미확인이라 미지원(추측 금지). **④-b** 두 엔진 종목별 히스토리 라우팅(`_histories: dict[str, list[Bar]]`), 심볼별 `on_start`, marks 누적, `BacktestResult.symbols`. 기존 전략 무수정. 리팩터 **전에** 박은 digest 상수 + 2종목 대칭성 테스트로 방어. **④-c** `KisFeed.subscribe` 동시구독 상한 강제(누적 계산)
 
 **DoD**: ① 프리로드 후 주문 0건·on_start 호출·첫 라이브봉 신호 가능. ② renderer=quantstats. ③ 새 지표 교차검증·새 전략 백테스트. ④ 2종목 페이퍼 동작·대칭성 유지·거래소 인코딩 정확. 매 태스크 `check.sh` ALL PASS. `KIS_ENV=paper` 불변.
 

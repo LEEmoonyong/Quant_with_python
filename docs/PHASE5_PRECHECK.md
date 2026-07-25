@@ -58,15 +58,20 @@
 
 Phase 4 는 페이퍼가 목표라 일부를 **인자 주입 + 기본값**으로 열어 뒀다. 실전·다종목 전에 채운다.
 
-- [ ] **심볼 → 거래소 매핑** (KIS_NOTES §11 열린 질문). `KISBroker`·`KisFeed` 는 지금 모든 심볼을
-      **NASDAQ 기본값**으로 본다(`resolve_exchange` 주입 가능). NYSE·AMEX 종목을 거래하면
-      `OVRS_EXCG_CD` 가 틀려 주문이 거부되거나 엉뚱하게 나간다. 후보: (a) `config/universe.yaml`
-      에 거래소 컬럼, (b) present-balance/현재가 응답에서 취득. **NASDAQ 외 종목 거래 전 필수.**
+- [x] **심볼 → 거래소 매핑** — **코드 완료** (Phase 4-1 ④-a, 2026-07-25). KIS_NOTES §11 의
+      열린 질문을 (a) 정적 파일로 닫았다: `config/exchanges.yaml` + `src/qus/exchanges.py`.
+      **기본값 NASDAQ 을 제거**했으므로 매핑에 없는 심볼은 주문 전에 `ConfigError` 다.
+      `cli._build_paper` 가 세션 시작 전에 `--symbols` 를 전부 해석해 본다.
+      ★ 남은 것: **ARCA/BATS 상장 종목(SPY·IWM 등 ETF)의 `OVRS_EXCG_CD` 는 미확인**이라
+      지원하지 않는다. 그 종목을 거래하려면 KIS 에 확인해 KIS_NOTES 에 적고 추가할 것.
 - [ ] **MARKETABLE_LIMIT 지정가 계산** (KIS_NOTES §3-6). 현재 planner 는 `limit_price=bar.close`
       로 제출한다(마감가 지정가). §3-6 의 "반대편 호가 + N틱"은 아직 아니다. 실전에서는
       HDFSCNT0 의 `PBID`/`PASK`(§18-1)로 반대편 호가를 계산하도록 채운다. (페이퍼는 현 방식으로 관측.)
-- [ ] **웹소켓 동시구독 상한 강제** (KIS_NOTES §3-3, `KIS_WS_MAX_SUBSCRIPTIONS`). 유니버스가 커지면
-      LiveEngine 이 구독 수를 상한으로 잘라야 한다. 소수 종목 페이퍼에서는 문제 없으나 실전 전 확인.
+- [x] **웹소켓 동시구독 상한 강제** — **코드 완료** (Phase 4-1 ④-c, 2026-07-25).
+      `KisFeed.subscribe` 가 누적 구독 수를 세어 상한 초과 시 `ConfigError` 로 거부한다
+      (자르지 않고 거부 — 어느 종목이 빠졌는지 모르면 그 종목은 조용히 신호가 안 난다).
+      `cli._build_paper` 는 종목 수가 상한을 넘으면 경고만 한다(페이퍼 시세는 Alpaca 라
+      아직 안 걸린다). **실전에서 시세를 KIS 로 바꾸면 그때 실제로 강제된다 — 실측 필요.**
 - [ ] **시세 지연 상태 연동** (KIS_NOTES §21, ROADMAP Phase 5). `KisFeed.is_delayed` 는 지금
       생성자 인자(기본 False). 실제 시세 신청 상태를 조회해 채우는 로직은 Phase 5 몫.
 

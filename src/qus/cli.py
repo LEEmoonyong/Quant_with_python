@@ -757,6 +757,19 @@ def _build_paper(
     for symbol in args.symbols:
         resolve_exchange(symbol)  # 등록 안 된 심볼이면 여기서 즉시 실패
 
+    # 웹소켓 동시구독 상한 (④-c, KIS_NOTES §3-3). 페이퍼 시세는 Alpaca 라 지금은
+    # 걸리지 않지만, Phase 5 에서 시세를 KIS 로 바꾸면 이 종목 수 그대로 막힌다.
+    # 그래서 지금은 **경고만** 한다 — 유효한 Alpaca 페이퍼 실행을 거부하지 않는다.
+    # 실제 강제는 KisFeed.subscribe 가 한다(진짜 제약이 있는 곳).
+    if len(args.symbols) > secrets.kis_ws_max_subscriptions:
+        log.warning(
+            "symbol count exceeds KIS websocket subscription cap; "
+            "paper uses Alpaca quotes so this does not bind yet, "
+            "but Phase 5 (KIS quotes) will reject it",
+            symbols=len(args.symbols),
+            cap=secrets.kis_ws_max_subscriptions,
+        )
+
     broker = KISBroker(rest=rest, state=state, resolve_exchange=resolve_exchange)
 
     # 정규장 필터 (KIS_NOTES §4). `market.session: regular` 이면 캘린더를 만들어

@@ -50,7 +50,9 @@ def tick_frame(symbol: str = "AAPL", last: str = "245.0100", evol: str = "100") 
     return "0|HDFSCNT0|001|" + "^".join(f)
 
 
-def make_feed(conn: FakeConnection, *, delayed: bool = False) -> KisFeed:
+def make_feed(
+    conn: FakeConnection, *, delayed: bool = False, max_subscriptions: int = 15
+) -> KisFeed:
     async def connector(url: str) -> FakeConnection:
         return conn
 
@@ -66,6 +68,7 @@ def make_feed(conn: FakeConnection, *, delayed: bool = False) -> KisFeed:
         ws=ws,
         delayed=delayed,
         resolve_exchange=lambda _symbol: codec.UsExchange.NASDAQ,
+        max_subscriptions=max_subscriptions,
     )
 
 
@@ -137,6 +140,42 @@ async def test_resolve_exchange_를_안_주면_거부한다():
     feed = KisFeed(ws=ws)  # resolve_exchange 없음
     with pytest.raises(ConfigError, match="resolve_exchange"):
         await feed.subscribe(["AAPL"])
+
+
+async def test_구독_상한을_넘으면_거부한다():
+    """★ KIS 웹소켓 동시등록 상한 강제 (Phase 4-1 ④-c, KIS_NOTES §3-3).
+
+    넘겨서 구독하면 어느 종목이 빠졌는지 모르고, 그 종목은 틱이 안 와서 봉이
+    안 만들어진다 — 전략이 신호를 안 낼 뿐이라 눈치채기 어렵다.
+    """
+    conn = FakeConnection([])
+    feed = make_feed(conn, max_subscriptions=2)
+    await feed.connect()
+    with pytest.raises(ConfigError, match="상한 초과"):
+        await feed.subscribe(["AAPL", "MSFT", "NVDA"])
+    await feed.close()
+
+
+async def test_구독_상한은_누적으로_센다():
+    """나눠 불러도 합계가 상한을 넘으면 거부한다."""
+    conn = FakeConnection([])
+    feed = make_feed(conn, max_subscriptions=2)
+    await feed.connect()
+    await feed.subscribe(["AAPL", "MSFT"])
+    with pytest.raises(ConfigError, match="상한 초과"):
+        await feed.subscribe(["NVDA"])
+    await feed.close()
+
+
+async def test_이미_구독한_심볼은_다시_세지_않는다():
+    """재구독(재연결 복구)이 상한에 걸리면 안 된다."""
+    conn = FakeConnection([])
+    feed = make_feed(conn, max_subscriptions=2)
+    await feed.connect()
+    await feed.subscribe(["AAPL", "MSFT"])
+    # 같은 두 종목을 다시 요청 — 새로 추가되는 것이 없으므로 통과해야 한다.
+    await feed.subscribe(["AAPL", "MSFT"])
+    await feed.close()
 
 
 async def _aw() -> None:
