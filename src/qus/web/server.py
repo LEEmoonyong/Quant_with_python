@@ -30,6 +30,8 @@ GET  /reports/<name>    리포트 HTML 서빙
 
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,17 +102,26 @@ class DashboardServer:
             self._lookup = YFinanceLookup()
         return self._lookup
 
-    def repo(self) -> object:
-        """봉 저장소를 **처음 쓸 때** 연다.
+    @contextmanager
+    def repo(self) -> Iterator[object]:
+        """봉 저장소를 **쓸 때만 열고 끝나면 닫는다.**
 
-        대시보드를 띄우는 것만으로 DuckDB 를 잡으면 실행 중인 페이퍼 세션과 파일
-        락이 충돌한다 (`cli._LazyBarRepository` 와 같은 이유). 스레드가 동시에
-        들어올 수 있으므로 락으로 한 번만 만든다.
+        ★ 열어 둔 채로 두면 안 되는 이유(실측): DuckDB 는 단일 writer 라 대시보드가
+        연결을 잡고 있는 동안 `cli backtest`·`data sync` 가 통째로 막힌다
+        ("duckdb connection failed"). 대시보드는 오래 떠 있는 프로세스이므로,
+        한 번 백테스트를 돌리면 그 뒤로 CLI 를 못 쓰게 된다.
+
+        요청마다 여는 비용은 있지만, 다른 도구를 못 쓰게 만드는 것보다 싸다.
+        동시 요청이 겹치지 않게 락으로 직렬화한다.
         """
         with self._repo_lock:
-            if self._repo is None:
-                self._repo = self._repo_factory()
-            return self._repo
+            repo = self._repo_factory()
+            try:
+                yield repo
+            finally:
+                close = getattr(repo, "close", None)
+                if callable(close):
+                    close()
 
     # ------------------------------------------------------------------
     # 라우트 구현 (HTTP 를 모른다 — dict 를 돌려준다)
@@ -124,14 +135,15 @@ class DashboardServer:
 
     def backtest(self, body: dict[str, Any]) -> dict[str, Any]:
         request = _parse_backtest(body)
-        return service.run_backtest(
-            request,
-            repo=self.repo(),
-            settings=self.settings,
-            registry=self.registry,
-            report_dir=self.report_dir,
-            now=self.now(),
-        )
+        with self.repo() as repo:
+            return service.run_backtest(
+                request,
+                repo=repo,
+                settings=self.settings,
+                registry=self.registry,
+                report_dir=self.report_dir,
+                now=self.now(),
+            )
 
 
 def _parse_backtest(body: dict[str, Any]) -> service.BacktestRequest:

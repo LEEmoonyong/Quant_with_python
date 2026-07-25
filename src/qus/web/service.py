@@ -448,6 +448,9 @@ def run_backtest(
         SimBroker(costs=SimCosts.from_settings(settings)),
         NumpyIndicators(),
         initial_cash=request.cash,
+        # 캔들 전략(D-015)이 대시보드에서도 돌아야 한다. TA-Lib 이 없으면 None 이고
+        # 그 전략만 `require_candles()` 에서 명확히 실패한다.
+        candles=_optional_candles(),  # type: ignore[arg-type]
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -488,6 +491,15 @@ def run_backtest(
         "report": html.name,
         "rejection_rules": _count_rules(result.rejections),
     }
+
+
+def _optional_candles() -> object | None:
+    """`CandlestickSet` 구현. TA-Lib 미설치면 `None` (선택 포트, D-015)."""
+    try:
+        from qus.adapters.indicators.talib_candles import TalibCandlesticks
+    except ImportError:
+        return None
+    return TalibCandlesticks()
 
 
 def _count_rules(rejections: object) -> dict[str, int]:

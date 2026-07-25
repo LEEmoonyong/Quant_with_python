@@ -515,8 +515,28 @@ _STRATEGIES: dict[str, tuple[str, str]] = {
     "sma_cross": ("qus.core.strategy.sma_cross", "SmaCross"),
     "rsi_reversion": ("qus.core.strategy.rsi_reversion", "RsiReversion"),
     "bollinger_reversion": ("qus.core.strategy.bollinger_reversion", "BollingerReversion"),
+    "bbands_breakout": ("qus.core.strategy.bbands_breakout", "BbandsBreakout"),
     "macd_cross": ("qus.core.strategy.macd_cross", "MacdCross"),
+    "stoch_cross": ("qus.core.strategy.stoch_cross", "StochCross"),
+    "adx_trend": ("qus.core.strategy.adx_trend", "AdxTrend"),
+    # 캔들패턴 전략은 TA-Lib 이 있어야 한다 (D-015). 없으면 실행 시
+    # `ctx.require_candles()` 가 시끄럽게 실패한다 — 조용히 신호를 안 내지 않는다.
+    "candle_reversal": ("qus.core.strategy.candle_reversal", "CandleReversal"),
 }
+
+
+def _make_candles() -> object | None:
+    """`CandlestickSet` 구현을 만든다. TA-Lib 이 없으면 `None` (D-015).
+
+    선택 포트라 미설치가 정상 상태다. 캔들을 쓰지 않는 전략은 그대로 돌고,
+    쓰는 전략만 `ctx.require_candles()` 에서 명확한 오류를 본다.
+    """
+    try:
+        from qus.adapters.indicators.talib_candles import TalibCandlesticks
+    except ImportError:
+        log.info("TA-Lib not installed; candlestick strategies unavailable (D-015)")
+        return None
+    return TalibCandlesticks()
 
 
 def _parse_params(raw: Sequence[str]) -> dict[str, object]:
@@ -587,6 +607,7 @@ def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
         SimBroker(costs=SimCosts.from_settings(ctx.settings)),
         NumpyIndicators(),
         initial_cash=args.cash,
+        candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -821,6 +842,7 @@ def _build_paper(
         target_weight_pct=limits.max_position_pct,
         risk=risk,
         state_store=state,
+        candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
     )
 
     execution = settings.get("execution")
@@ -948,6 +970,23 @@ def _acquire_single_instance(lock: Path) -> None:
     lock.write_text(str(os.getpid()))
 
 
+def _make_duckdb_repo() -> BarRepository:
+    """DuckDB 저장소를 **새로** 연다. 호출부가 닫을 책임을 진다.
+
+    `build_context` 의 `make_repo` 와 같은 설정을 쓰되, 대시보드처럼 오래 떠 있는
+    프로세스가 락을 붙잡지 않도록 매번 새로 만든다.
+    """
+    from qus.adapters.store.duckdb_repo import DuckDBBarRepository
+
+    secrets = Secrets()
+    duckdb_path = Path(secrets.duckdb_path)
+    duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    return DuckDBBarRepository(
+        parquet_root=Path(secrets.data_dir) / "parquet",
+        duckdb_path=duckdb_path,
+    )
+
+
 def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
     """로컬 대시보드. **주문 기능이 없다** — 읽기 전용 + 백테스트뿐이다.
 
@@ -966,7 +1005,10 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         registry=_STRATEGIES,
         # 저장소는 대시보드가 **처음 필요할 때** 연다. 띄우는 것만으로 DuckDB 를
         # 잡으면 실행 중인 페이퍼 세션과 파일 락이 충돌한다.
-        repo_factory=lambda: ctx.repo,
+        # **요청마다 새 연결을 만든다.** 공유 lazy repo 를 넘기면 첫 백테스트 이후
+        # 대시보드가 DuckDB 락을 계속 쥐고 있어 `cli backtest`·`data sync` 가
+        # 막힌다(실측). 서버가 쓰고 나서 닫는다.
+        repo_factory=_make_duckdb_repo,
         calendar=PmcCalendar(),
         report_dir=args.report,
         exchanges_path=DEFAULT_EXCHANGES_PATH,

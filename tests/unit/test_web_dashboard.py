@@ -53,13 +53,17 @@ class FakeCalendar:
 
 
 class FakeRepo:
-    """봉을 메모리에서 돌려주는 저장소."""
+    """봉을 메모리에서 돌려주는 저장소. 닫혔는지 기록한다."""
 
     def __init__(self, bars: list[Bar] | None = None) -> None:
         self._bars = bars or []
+        self.closed = False
 
     def load(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]:
         return [b for b in self._bars if b.symbol == symbol and b.tf is tf]
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def make_bars(n: int = 60, symbol: str = "AAPL") -> list[Bar]:
@@ -277,6 +281,42 @@ def test_백테스트가_돌고_리포트를_만든다(dashboard: DashboardServe
     assert (dashboard.report_dir / r["report"]).is_file()
 
 
+def test_백테스트_후_저장소를_닫는다(dashboard: DashboardServer):
+    """★ DuckDB 는 단일 writer 다. 대시보드가 락을 쥐고 있으면 CLI 가 통째로 막힌다.
+
+    실측으로 겪은 문제다 — 대시보드에서 백테스트를 한 번 돌린 뒤
+    `cli backtest` 가 "duckdb connection failed" 로 죽었다.
+    """
+    opened: list[FakeRepo] = []
+
+    def factory() -> FakeRepo:
+        repo = FakeRepo(make_bars())
+        opened.append(repo)
+        return repo
+
+    dashboard._repo_factory = factory
+    dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+
+    assert len(opened) == 1
+    assert opened[0].closed is True, "백테스트 뒤 저장소가 닫히지 않았다"
+
+
+def test_백테스트가_실패해도_저장소를_닫는다(dashboard: DashboardServer):
+    """예외 경로에서 락이 남으면 그 뒤로 아무것도 못 쓴다."""
+    opened: list[FakeRepo] = []
+
+    def factory() -> FakeRepo:
+        repo = FakeRepo([])  # 봉이 없어 ConfigError 가 난다
+        opened.append(repo)
+        return repo
+
+    dashboard._repo_factory = factory
+    with pytest.raises(ConfigError):
+        dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+
+    assert opened[0].closed is True
+
+
 def test_백테스트_결과의_돈은_문자열이다(dashboard: DashboardServer):
     r = dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
     blob = service.to_json(r).decode()
@@ -302,7 +342,7 @@ def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServe
 
 
 def test_저장된_봉이_없으면_안내한다(tmp_path: Path, dashboard: DashboardServer):
-    dashboard._repo = FakeRepo([])  # 빈 저장소
+    dashboard._repo_factory = lambda: FakeRepo([])  # 빈 저장소
     with pytest.raises(ConfigError, match="data sync"):
         dashboard.backtest({"strategy": "sma_cross", "symbol": "ZZZZ", "tf": "1d"})
 
