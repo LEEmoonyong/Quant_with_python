@@ -206,12 +206,45 @@ def test_preload_rejects_unfinal_bar() -> None:
         engine.preload_warmup([bad])
 
 
-def test_preload_rejects_mixed_symbols() -> None:
+def test_preload_groups_multiple_symbols() -> None:
+    """심볼이 섞인 프리로드는 종목별로 나뉜다 (Phase 4-1 ④-b).
+
+    ④-b 전에는 거부했다. 이제 멀티심볼 엔진이므로 종목별 히스토리로 흩어지고,
+    워밍업이 찬 종목마다 on_start 가 한 번씩 불린다.
+    """
+    strat = WarmupSpyStrategy()  # warmup=4
+    engine = make_engine(strat, SpyBroker())
+
+    bars = make_series(6, symbol="AAPL") + make_series(6, symbol="MSFT")
+    engine.preload_warmup(bars)
+
+    assert strat.on_start_calls == 2  # 종목당 1회
+    assert strat.on_start_len == 6
+
+
+async def test_preload_multi_symbol_then_live_bars_route_separately() -> None:
+    """프리로드 후 각 종목의 첫 라이브 봉에서 그 종목 신호가 난다."""
+    strat = WarmupSpyStrategy()
+    broker = SpyBroker()
+    engine = make_engine(strat, broker)
+
+    aapl = make_series(6, symbol="AAPL")
+    msft = make_series(6, symbol="MSFT")
+    engine.preload_warmup(aapl + msft)
+
+    await engine.bar_handler(make_bar(aapl[-1].ts + timedelta(minutes=5), "106", symbol="AAPL"))
+    await engine.bar_handler(make_bar(msft[-1].ts + timedelta(minutes=5), "106", symbol="MSFT"))
+
+    assert [o.symbol for o in broker.submitted] == ["AAPL", "MSFT"]
+
+
+def test_preload_rejects_out_of_order_within_symbol() -> None:
+    """같은 심볼 안에서는 여전히 시간순이어야 한다."""
     strat = WarmupSpyStrategy()
     engine = make_engine(strat, SpyBroker())
     bars = [
-        make_bar(NOW, "100", symbol="AAPL"),
-        make_bar(NOW + timedelta(minutes=5), "101", symbol="MSFT"),
+        make_bar(NOW + timedelta(minutes=5), "100", symbol="AAPL"),
+        make_bar(NOW, "101", symbol="AAPL"),
     ]
     with pytest.raises(EngineError):
         engine.preload_warmup(bars)
@@ -262,6 +295,50 @@ async def test_preloader_returns_last_need_bars() -> None:
     assert len(bars) == 14  # warmup(4) + buffer(10)
     assert bars == series[-14:]
     assert vendor.closed is True  # 일회용 벤더는 닫는다
+
+
+async def test_preloader_fetches_every_symbol() -> None:
+    """다종목이면 종목마다 조회한다 (Phase 4-1 ④-b). 이전에는 symbols[0] 뿐이었다."""
+    now = datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
+    series = [
+        make_bar(now - timedelta(minutes=5 * (30 - i)), str(100 + i), symbol=sym)
+        for sym in ("AAPL", "MSFT")
+        for i in range(30)
+    ]
+    vendor = ClosableFakeVendor(series)
+
+    preload = _make_warmup_preloader(
+        vendor, ["AAPL", "MSFT"], Timeframe.M5, warmup=4, buffer=6, now_fn=lambda: now
+    )
+    bars = await preload()
+
+    assert {b.symbol for b in bars} == {"AAPL", "MSFT"}
+    assert len(bars) == 20  # 종목당 warmup(4)+buffer(6)
+    assert [c[0] for c in vendor.calls] == ["AAPL", "MSFT"]
+    assert vendor.closed is True  # 전 종목 조회 뒤 한 번만 닫는다
+
+
+async def test_preloader_survives_one_symbol_failure() -> None:
+    """한 종목 조회가 실패해도 나머지는 살린다 — 아니면 전부 라이브로 기다리게 된다."""
+    now = datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
+    series = [
+        make_bar(now - timedelta(minutes=5 * (30 - i)), str(100 + i), symbol="MSFT")
+        for i in range(30)
+    ]
+
+    class FlakyVendor(ClosableFakeVendor):
+        async def fetch(self, symbol, tf, start, end):  # noqa: ANN001, ANN202
+            if symbol == "AAPL":
+                raise RuntimeError("vendor hiccup")
+            return await super().fetch(symbol, tf, start, end)
+
+    preload = _make_warmup_preloader(
+        FlakyVendor(series), ["AAPL", "MSFT"], Timeframe.M5, warmup=4, buffer=6, now_fn=lambda: now
+    )
+    bars = await preload()
+
+    assert {b.symbol for b in bars} == {"MSFT"}  # AAPL 은 빠지고 MSFT 는 남는다
+    assert len(bars) == 10
 
 
 async def test_preloader_skips_when_no_warmup() -> None:

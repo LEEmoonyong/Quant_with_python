@@ -82,13 +82,22 @@ class LiveEngine:
         self._candles = candles
 
         self._portfolio = Portfolio(cash_usd=initial_cash)
-        self._history: list[Bar] = []
+        # 심볼별 히스토리 (Phase 4-1 ④-b). 전략이 보는 `ctx.history` 는 **그 심볼의
+        # 봉만** 담는다 — 그래서 기존 단일심볼 전략이 수정 없이 그대로 동작한다.
+        # BacktestEngine 도 같은 구조다(대칭성).
+        self._histories: dict[str, list[Bar]] = {}
+        # 보유 종목 평가용 최근 종가. 봉마다 갱신하며 **누적**한다. 심볼 하나만 담으면
+        # 다른 종목 봉이 올 때 그 종목 평가액이 사라져 equity 가 튄다.
+        self._marks: dict[str, Decimal] = {}
         self._fills: list[Fill] = []
         self._orders: list[Order] = []
         self._curve: list[EquityPoint] = []
         self._rejections: list[Rejection] = []
         self._seq = 0
-        self._started = False
+        #: on_start 를 이미 부른 심볼. 종목마다 워밍업이 차는 시점이 다르다.
+        self._started: set[str] = set()
+        #: 마지막으로 처리한 봉. 체결통보의 전략 컨텍스트 기준이 된다.
+        self._last_bar: Bar | None = None
 
     # ------------------------------------------------------------------
     @property
@@ -100,7 +109,7 @@ class LiveEngine:
         """세션 시작 시 최근 마감 봉으로 히스토리·지표를 미리 채운다 (Phase 4-1 ①).
 
         프리로드 봉으로는 **절대 주문을 내지 않는다** — planner/submit 을 타지 않고
-        `_history` 만 채운 뒤, 워밍업이 차면 `strategy.on_start` 를 한 번 호출한다.
+        `_histories` 만 채운 뒤, 워밍업이 찬 **심볼마다** `strategy.on_start` 를 한 번 호출한다.
         그러면 첫 라이브 봉부터 차트와 같은 타이밍에 신호가 난다(과거 봉으로 매매하지
         않는다). `_on_bar` 의 정상 경로와 분리돼 있어 대칭성(backtest.py)에 영향을
         주지 않는다. 라이브 봉을 받기 **전에**, 한 번만 부른다.
@@ -108,33 +117,40 @@ class LiveEngine:
         검증은 `_on_bar` 와 같다: 전부 마감 봉, 같은 심볼, 시간 오름차순. 프리로드
         마지막 봉과 첫 라이브 봉 사이의 작은 갭은 지표가 감내한다.
         """
-        if self._history:
+        if self._histories:
             raise EngineError("프리로드는 라이브 봉 처리 전에 한 번만 가능하다")
         if not bars:
             return
 
-        prev: Bar | None = None
+        # 심볼별로 나눠 담는다 (Phase 4-1 ④-b). 여러 종목 봉이 섞여 들어와도 되며,
+        # 같은 심볼 안에서만 시간 오름차순이면 된다.
+        grouped: dict[str, list[Bar]] = {}
         for bar in bars:
             if not bar.is_final:
                 raise EngineError(f"프리로드에 미확정 봉이 있다: {bar.ts.isoformat()} (규칙 5)")
-            if prev is not None:
-                if bar.symbol != prev.symbol:
-                    raise EngineError(f"프리로드 봉 심볼이 섞였다: {prev.symbol} vs {bar.symbol}")
-                if bar.ts <= prev.ts:
-                    raise EngineError(f"프리로드 봉이 시간순이 아니다: {prev.ts} 다음에 {bar.ts}")
-            prev = bar
+            same = grouped.setdefault(bar.symbol, [])
+            if same and bar.ts <= same[-1].ts:
+                raise EngineError(
+                    f"{bar.symbol} 프리로드 봉이 시간순이 아니다: {same[-1].ts} 다음에 {bar.ts}"
+                )
+            same.append(bar)
 
-        self._history.extend(bars)
         warmup = self._strategy.warmup_bars
-        seeded = len(self._history) >= warmup
-        if seeded and not self._started:
-            last = self._history[-1]
-            marks = {last.symbol: last.close}
-            self._strategy.on_start(list(self._history), self._context(last, self._history, marks))
-            self._started = True
+        seeded: list[str] = []
+        for symbol in sorted(grouped):
+            history = grouped[symbol]
+            self._histories[symbol] = history
+            last = history[-1]
+            self._marks[symbol] = last.close
+            self._last_bar = last
+            if len(history) >= warmup:
+                self._strategy.on_start(list(history), self._context(last, history, self._marks))
+                self._started.add(symbol)
+                seeded.append(symbol)
+
         log.info(
             "warmup preloaded",
-            symbol=bars[0].symbol,
+            symbols=sorted(grouped),
             bars=len(bars),
             warmup=warmup,
             on_start=seeded,
@@ -158,9 +174,11 @@ class LiveEngine:
             self._state.record_fill(fill)
         if self._risk is not None:
             self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
-        if self._history:
-            bar = self._history[-1]
-            self._strategy.on_fill(fill, self._context(bar, self._history, {bar.symbol: bar.close}))
+        # 전략 컨텍스트는 **체결된 심볼의** 히스토리로 만든다. 마지막으로 처리한 봉이
+        # 다른 종목일 수 있으므로, 그 종목 히스토리를 넘기면 전략이 엉뚱한 계열을 본다.
+        history = self._histories.get(fill.symbol)
+        if history:
+            self._strategy.on_fill(fill, self._context(history[-1], history, self._marks))
         self.save_snapshot()
         log.info(
             "broker fill applied",
@@ -177,17 +195,17 @@ class LiveEngine:
     async def _on_bar(self, bar: Bar) -> None:
         if not bar.is_final:
             raise EngineError(f"미확정 봉이 들어왔다: {bar.ts.isoformat()} (규칙 5)")
-        if self._history:
-            last = self._history[-1]
-            if bar.symbol != last.symbol:
-                raise EngineError(
-                    f"심볼이 섞였다: {last.symbol} vs {bar.symbol} (멀티심볼은 아직 지원 안 함)"
-                )
-            if bar.ts <= last.ts:
-                raise EngineError(f"봉이 시간순이 아니다: {last.ts} 다음에 {bar.ts}")
+        # 멀티심볼 (Phase 4-1 ④-b): 심볼별로 라우팅한다. 순서 규칙은 BacktestEngine
+        # `_validate` 와 같다 — **같은 심볼 안에서만** 엄격히 증가하면 된다. 종목이
+        # 다르면 시각이 같거나 앞뒤가 바뀌어 도착할 수 있다(피드마다 지연이 다르다).
+        history = self._histories.setdefault(bar.symbol, [])
+        if history and bar.ts <= history[-1].ts:
+            raise EngineError(
+                f"{bar.symbol} 봉이 시간순이 아니다: {history[-1].ts} 다음에 {bar.ts}"
+            )
 
-        self._history.append(bar)
-        history = self._history
+        history.append(bar)
+        self._last_bar = bar
         warmup = self._strategy.warmup_bars
 
         # 1. 시뮬 브로커면 봉을 밀어 이전 주문을 체결시킨다. 실브로커는 이
@@ -196,7 +214,8 @@ class LiveEngine:
         fills = await sim_on_bar(bar) if sim_on_bar is not None else []
 
         # 2. 체결 반영 — backtest.py 와 문자 그대로 같은 순서
-        marks = {bar.symbol: bar.close}
+        self._marks[bar.symbol] = bar.close
+        marks = self._marks
         for fill in fills:
             before = self._portfolio.realized_pnl
             self._portfolio.apply(fill)
@@ -207,11 +226,11 @@ class LiveEngine:
                 self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
             self._strategy.on_fill(fill, self._context(bar, history, marks))
 
-        # 3. 워밍업 — 한 번만. 프리로드가 이미 on_start 를 불렀으면 여기서 건너뛴다.
-        #    (프리로드가 없으면 len==warmup 인 첫 봉에서 정확히 한 번 불린다.)
-        if not self._started and len(history) >= warmup:
+        # 3. 워밍업 — **심볼마다** 한 번만. 프리로드가 이미 불렀으면 건너뛴다.
+        #    (프리로드가 없으면 그 심볼의 len==warmup 인 첫 봉에서 정확히 한 번.)
+        if bar.symbol not in self._started and len(history) >= warmup:
             self._strategy.on_start(list(history), self._context(bar, history, marks))
-            self._started = True
+            self._started.add(bar.symbol)
 
         # 4. 신호 → 주문
         if len(history) >= warmup:
@@ -312,17 +331,20 @@ class LiveEngine:
     # ------------------------------------------------------------------
     def result(self) -> BacktestResult:
         """지금까지의 거래 내역. 대칭성 테스트가 digest 를 비교한다."""
-        if not self._history:
+        if not self._histories:
             raise EngineError("처리된 봉이 없다")
-        first, last = self._history[0], self._history[-1]
+        # 구간은 **전 종목을 통틀어** 처음~마지막 봉이다. 종목마다 시작이 다를 수 있다.
+        all_bars = [b for history in self._histories.values() for b in history]
+        first = min(all_bars, key=lambda b: b.ts)
+        last = max(all_bars, key=lambda b: b.ts)
         return BacktestResult(
             strategy=type(self._strategy).__name__,
-            symbol=first.symbol,
+            symbols=tuple(sorted(self._histories)),
             tf=first.tf,
             start=first.ts,
             end=last.ts,
             initial_cash=self._initial_cash,
-            final_equity=self._portfolio.equity({last.symbol: last.close}),
+            final_equity=self._portfolio.equity(self._marks),
             fills=tuple(self._fills),
             orders=tuple(self._orders),
             equity_curve=tuple(self._curve),

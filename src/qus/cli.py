@@ -638,7 +638,7 @@ def _warmup_lookback(tf: Timeframe, need: int) -> timedelta:
 
 def _make_warmup_preloader(
     vendor: BarVendor,
-    symbol: str,
+    symbols: str | Sequence[str],
     tf: Timeframe,
     warmup: int,
     *,
@@ -646,16 +646,21 @@ def _make_warmup_preloader(
     now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
     calendar: MarketCalendar | None = None,
 ) -> Callable[[], Awaitable[list[Bar]]]:
-    """`run_paper(preload=...)` 에 넣을 워밍업 조회 콜백을 만든다 (Phase 4-1 ①).
+    """`run_paper(preload=...)` 에 넣을 워밍업 조회 콜백을 만든다 (Phase 4-1 ①·④-b).
 
-    최근 `warmup + buffer` 개 마감 봉을 벤더에서 받아 돌려준다. 워밍업이 필요 없는
-    전략(`warmup <= 0`)이면 조회 없이 빈 리스트다. 일회용 벤더이므로 조회 뒤 닫는다.
+    **종목마다** 최근 `warmup + buffer` 개 마감 봉을 받아 하나로 합쳐 돌려준다
+    (`LiveEngine.preload_warmup` 이 심볼별로 다시 나눈다). 워밍업이 필요 없는
+    전략(`warmup <= 0`)이면 조회 없이 빈 리스트다. 일회용 벤더이므로 마지막에 닫는다.
 
     `calendar` 를 주면 **장중 타임프레임에 한해** 정규장 밖 봉을 버린다
     (KIS_NOTES §4). 라이브 틱 집계와 같은 술어를 써야 워밍업 구간과 라이브
     구간이 같은 데이터로 지표를 계산한다. D1/W1 은 봉 ts 가 UTC 자정이라
     정의상 세션 안에 있을 수 없으므로 필터를 태우지 않는다.
+
+    한 종목 조회가 실패해도 **나머지 종목은 살린다.** 한 종목 때문에 전체 워밍업을
+    포기하면 나머지가 라이브로 몇 시간을 기다리게 된다.
     """
+    wanted = [symbols] if isinstance(symbols, str) else list(symbols)
     filter_session = calendar is not None and tf.is_intraday()
 
     async def preload() -> list[Bar]:
@@ -664,17 +669,24 @@ def _make_warmup_preloader(
         need = warmup + buffer
         end = now_fn()
         start = end - _warmup_lookback(tf, need)
+        collected: list[Bar] = []
         try:
-            bars = await vendor.fetch(symbol, tf, start, end)
+            for symbol in wanted:
+                try:
+                    bars = await vendor.fetch(symbol, tf, start, end)
+                except Exception as exc:  # noqa: BLE001 — 한 종목 실패가 전체를 막지 않는다
+                    log.warning("warmup preload failed for symbol", symbol=symbol, error=str(exc))
+                    continue
+                if filter_session:
+                    assert calendar is not None  # filter_session 이 이미 보장한다
+                    # 슬라이스 **전에** 거른다. 나중에 거르면 need 개를 못 채운다.
+                    bars = [b for b in bars if in_regular_session(b.ts, calendar)]
+                collected.extend(bars[-need:] if len(bars) > need else bars)
         finally:
             aclose = getattr(vendor, "aclose", None)
             if callable(aclose):
                 await aclose()
-        if filter_session:
-            assert calendar is not None  # filter_session 이 이미 보장한다
-            # 슬라이스 **전에** 거른다. 나중에 거르면 need 개를 못 채운다.
-            bars = [b for b in bars if in_regular_session(b.ts, calendar)]
-        return bars[-need:] if len(bars) > need else bars
+        return collected
 
     return preload
 
@@ -790,7 +802,7 @@ def _build_paper(
     )
     preload = _make_warmup_preloader(
         warmup_vendor,
-        args.symbols[0],
+        args.symbols,  # 전 종목 (④-b 이전에는 symbols[0] 뿐이었다)
         args.tf,
         strategy.warmup_bars,
         calendar=session_calendar,

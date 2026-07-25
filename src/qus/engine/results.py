@@ -54,7 +54,13 @@ class BacktestResult:
     """한 번의 백테스트가 남긴 전부."""
 
     strategy: str
-    symbol: str
+    symbols: tuple[str, ...]
+    """이 실행이 다룬 심볼들 (정렬됨). 단일심볼이면 원소 하나다 (Phase 4-1 ④-b).
+
+    `str` 하나가 아닌 이유: 엔진이 여러 종목을 동시에 처리하면 결과도 여러 종목의
+    것이다. 표시용 한 줄이 필요하면 `symbol` 프로퍼티를 쓴다.
+    """
+
     tf: Timeframe
     start: datetime
     end: datetime
@@ -86,6 +92,14 @@ class BacktestResult:
         if self.initial_cash == 0:
             return Decimal(0)
         return (self.final_equity - self.initial_cash) / self.initial_cash * Decimal(100)
+
+    @property
+    def symbol(self) -> str:
+        """표시·파일명용 한 줄 표현. 단일심볼이면 그 심볼, 여러 개면 `+` 로 잇는다.
+
+        리포트 제목과 파일명이 이걸 쓴다. 계산에 쓰지 말 것 — 계산은 `symbols` 로.
+        """
+        return "+".join(self.symbols) if self.symbols else ""
 
     @property
     def fill_count(self) -> int:

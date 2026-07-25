@@ -15,6 +15,8 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from qus.adapters.broker.sim_broker import SimBroker, SimCosts
 from qus.adapters.data.replay_feed import ReplayFeed
 from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
@@ -32,23 +34,32 @@ CASH = D("100000")
 WEIGHT = D("20")
 
 
-def make_bars(count: int = 80, *, step_size: str = "2") -> list[Bar]:
+def make_bars(
+    count: int = 80,
+    *,
+    step_size: str = "2",
+    symbol: str = "AAPL",
+    phase: int = 0,
+) -> list[Bar]:
     """교차가 여러 번 나는 결정적 톱니 시계열.
 
     난수를 쓰지 않는다 — 대칭성 테스트가 '가끔 통과' 하면 없는 것보다 나쁘다.
     가격이 20봉 주기로 오르내려 SMA(4/8) 교차가 여러 번 발생한다.
+
+    `phase` 를 주면 톱니의 위상이 밀린다. 멀티심볼 테스트에서 두 종목이 **서로 다른
+    시점에** 교차하게 만들어, 종목별 라우팅이 실제로 갈라지는지 보기 위한 것이다.
     """
     bars = []
     price = D("100")
     for i in range(count):
-        step = D(step_size) if (i // 10) % 2 == 0 else -D(step_size)
+        step = D(step_size) if ((i + phase) // 10) % 2 == 0 else -D(step_size)
         open_ = price
         close = price + step
         high = max(open_, close) + D("0.5")
         low = min(open_, close) - D("0.5")
         bars.append(
             Bar(
-                symbol="AAPL",
+                symbol=symbol,
                 ts=START + timedelta(minutes=5 * i),
                 tf=TF,
                 open=open_,
@@ -60,6 +71,16 @@ def make_bars(count: int = 80, *, step_size: str = "2") -> list[Bar]:
         )
         price = close
     return bars
+
+
+def make_multi_bars(count: int = 80) -> list[Bar]:
+    """두 종목 봉을 **시각 순으로 인터리브**한다 (Phase 4-1 ④-b).
+
+    실제 피드가 주는 모양이다: 같은 시각에 여러 종목 봉이 오고, 엔진은 심볼별로
+    갈라 담아야 한다. 정렬을 `(ts, symbol)` 로 고정해 재생이 결정적이게 한다.
+    """
+    bars = make_bars(count, symbol="AAPL") + make_bars(count, symbol="MSFT", phase=5)
+    return sorted(bars, key=lambda b: (b.ts, b.symbol))
 
 
 def costs() -> SimCosts:
@@ -129,8 +150,34 @@ async def run_live_replay(bars: list[Bar], *, with_risk: bool) -> "BacktestResul
         drop_first_partial=False,
         timer_interval_sec=0,  # 벽시계 타이머 대신 flush 로 마감
     )
-    last_close = bars[-1].ts + timedelta(seconds=TF.seconds())
-    return await run_replay_session(engine, source, ["AAPL"], TF, feed.run, flush_at=last_close)
+    symbols = sorted({b.symbol for b in bars})
+    last_close = max(b.ts for b in bars) + timedelta(seconds=TF.seconds())
+    return await run_replay_session(engine, source, symbols, TF, feed.run, flush_at=last_close)
+
+
+# ----------------------------------------------------------------------
+# 회귀 가드 — 멀티심볼 리팩터 전에 고정한 값 (Phase 4-1 ④-b)
+# ----------------------------------------------------------------------
+#: 멀티심볼 리팩터(④-b) **직전**에 실측한 단일심볼 digest.
+#: 대칭성 테스트는 두 엔진을 서로 비교하므로 **둘이 나란히 변하면 못 잡는다.**
+#: 이 상수는 바깥에 박힌 말뚝이라 그 경우를 잡는다.
+#: 값이 바뀌면 거래가 실제로 달라진 것이다 — 상수를 고치기 전에 이유를 밝힐 것.
+_SINGLE_SYMBOL_BASELINE_DIGEST = "14ed558287801a5c"
+_SINGLE_SYMBOL_BASELINE_FILLS = 6
+_SINGLE_SYMBOL_BASELINE_EQUITY = D("101800.96")
+
+
+@pytest.mark.parametrize("with_risk", [False, True])
+async def test_단일심볼_결과가_리팩터_전과_같다(with_risk):
+    """★ 멀티심볼 리팩터가 기존 단일심볼 거래를 바꾸지 않았는지 (Phase 4-1 ④-b).
+
+    심볼별 히스토리 라우팅과 marks 변경은 단일심볼에서 **완전히 같은 결과**여야
+    한다. 하나라도 달라지면 지금까지의 백테스트가 전부 무효가 된다.
+    """
+    result = await run_backtest(make_bars(), with_risk=with_risk)
+    assert result.digest() == _SINGLE_SYMBOL_BASELINE_DIGEST
+    assert result.fill_count == _SINGLE_SYMBOL_BASELINE_FILLS
+    assert result.final_equity == _SINGLE_SYMBOL_BASELINE_EQUITY
 
 
 # ----------------------------------------------------------------------
@@ -157,6 +204,46 @@ async def test_대칭성_거래내역이_완전히_일치한다():
         (p.ts, p.equity, p.cash) for p in lv.equity_curve
     ]
     assert [(r.ts, r.rule) for r in bt.rejections] == [(r.ts, r.rule) for r in lv.rejections]
+
+
+@pytest.mark.parametrize("with_risk", [False, True])
+async def test_대칭성_2종목(with_risk):
+    """★ 멀티심볼에서도 두 엔진이 일치하는가 (Phase 4-1 ④-b).
+
+    단일심볼 대칭성만 지키면 "다종목에서 두 엔진이 갈리는" 경우를 못 잡는다.
+    종목별 히스토리 라우팅·marks 누적·심볼별 on_start 가 양쪽에서 같은 순서로
+    일어나야 이 테스트가 통과한다.
+    """
+    bars = make_multi_bars()
+    bt = await run_backtest(bars, with_risk=with_risk)
+    lv = await run_live_replay(bars, with_risk=with_risk)
+
+    assert bt.symbols == ("AAPL", "MSFT")
+    assert lv.symbols == ("AAPL", "MSFT")
+    # 두 종목 모두에서 체결이 나야 이 테스트가 의미를 갖는다
+    traded = {f.symbol for f in bt.fills}
+    assert traded == {"AAPL", "MSFT"}, f"두 종목 모두 거래돼야 한다: {traded}"
+
+    assert bt.digest() == lv.digest(), (
+        f"멀티심볼 거래 내역 불일치\n"
+        f"  backtest: fills={bt.fill_count} digest={bt.digest()}\n"
+        f"  live    : fills={lv.fill_count} digest={lv.digest()}"
+    )
+    assert bt.final_equity == lv.final_equity
+    assert bt.realized_pnl == lv.realized_pnl
+    assert [(r.ts, r.symbol, r.rule) for r in bt.rejections] == [
+        (r.ts, r.symbol, r.rule) for r in lv.rejections
+    ]
+
+
+async def test_멀티심볼은_종목별로_포지션이_분리된다():
+    """한 종목의 신호가 다른 종목 포지션을 건드리지 않는다."""
+    result = await run_backtest(make_multi_bars(), with_risk=False)
+    by_symbol: dict[str, int] = {}
+    for f in result.fills:
+        by_symbol[f.symbol] = by_symbol.get(f.symbol, 0) + 1
+    assert set(by_symbol) == {"AAPL", "MSFT"}
+    assert all(n > 0 for n in by_symbol.values())
 
 
 async def test_대칭성_리스크_포함():

@@ -172,7 +172,12 @@ def test_시간순이_아니면_거부된다():
         make_engine(BuyOnce()).run([bars[0], bars[2], bars[1]])
 
 
-def test_심볼이_섞이면_거부된다():
+def test_심볼이_섞여도_받는다():
+    """멀티심볼 지원 이후 심볼 혼합은 정상 입력이다 (Phase 4-1 ④-b).
+
+    ④-b 전에는 거부했다. 이제 종목별 히스토리로 라우팅되며, 결과의 `symbols` 에
+    두 종목이 모두 들어간다.
+    """
     bars = series(["100", "101"])
     other = Bar(
         symbol="MSFT",
@@ -184,8 +189,43 @@ def test_심볼이_섞이면_거부된다():
         close=D("100"),
         volume=D("1000"),
     )
-    with pytest.raises(EngineError, match="심볼"):
-        make_engine(BuyOnce()).run([*bars, other])
+    result = make_engine(BuyOnce()).run([*bars, other])
+    assert result.symbols == ("AAPL", "MSFT")
+    assert result.symbol == "AAPL+MSFT"  # 표시용 한 줄
+
+
+def test_같은_심볼의_같은_시각_봉은_거부된다():
+    """심볼 혼합은 허용해도, 한 심볼 안의 중복·역행은 여전히 막는다."""
+    bars = series(["100", "101"])
+    duplicate = Bar(
+        symbol=bars[-1].symbol,
+        ts=bars[-1].ts,  # 같은 심볼, 같은 시각
+        tf=Timeframe.D1,
+        open=D("100"),
+        high=D("100"),
+        low=D("100"),
+        close=D("100"),
+        volume=D("1000"),
+    )
+    with pytest.raises(EngineError, match="시간순"):
+        make_engine(BuyOnce()).run([*bars, duplicate])
+
+
+def test_전체_시간이_거꾸로_가면_거부된다():
+    """종목이 달라도 전역 시각이 뒤로 가면 과거 봉으로 신호를 내게 된다."""
+    bars = series(["100", "101"])
+    past = Bar(
+        symbol="MSFT",
+        ts=START - timedelta(days=5),  # 앞선 봉보다 과거
+        tf=Timeframe.D1,
+        open=D("100"),
+        high=D("100"),
+        low=D("100"),
+        close=D("100"),
+        volume=D("1000"),
+    )
+    with pytest.raises(EngineError, match="시간순"):
+        make_engine(BuyOnce()).run([*bars, past])
 
 
 def test_초기자산은_Decimal_이어야_한다():

@@ -62,7 +62,7 @@ def make_result(
 ) -> BacktestResult:
     return BacktestResult(
         strategy="sma_cross",
-        symbol="AAPL",
+        symbols=("AAPL",),
         tf=tf,
         start=START,
         end=end or ts(365),

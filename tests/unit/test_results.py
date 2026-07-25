@@ -25,7 +25,7 @@ def fill(day: int, qty: str, price: str, side: Side = Side.BUY) -> Fill:
 def result(fills: list[Fill], final: str = "11000") -> BacktestResult:
     return BacktestResult(
         strategy="sma_cross",
-        symbol="AAPL",
+        symbols=("AAPL",),
         tf=Timeframe.D1,
         start=TS,
         end=datetime(2026, 8, 1, tzinfo=UTC),
@@ -87,7 +87,7 @@ def test_손실도_정확히_계산된다():
 def test_초기자산이_0이면_0을_돌려준다():
     r = BacktestResult(
         strategy="s",
-        symbol="AAPL",
+        symbols=("AAPL",),
         tf=Timeframe.D1,
         start=TS,
         end=TS,
@@ -104,7 +104,7 @@ def test_거부_사유가_기록된다():
     """거부를 조용히 버리면 왜 주문이 안 나갔는지 사후에 못 밝힌다 (D-006)."""
     r = BacktestResult(
         strategy="s",
-        symbol="AAPL",
+        symbols=("AAPL",),
         tf=Timeframe.D1,
         start=TS,
         end=TS,

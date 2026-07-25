@@ -37,7 +37,7 @@
 
 import asyncio
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import structlog
@@ -120,19 +120,28 @@ class BacktestEngine:
         rejections: list[Rejection] = []
         seq = 0
 
-        symbol = bars[0].symbol
         tf = bars[0].tf
         warmup = self._strategy.warmup_bars
 
-        for index, bar in enumerate(bars):
-            history = bars[: index + 1]  # 현재 봉까지만. 미래 봉은 담기지 않는다
+        # 심볼별 히스토리 (Phase 4-1 ④-b). 전략이 보는 `ctx.history` 는 **그 심볼의
+        # 봉만** 담는다 — 그래서 기존 단일심볼 전략이 수정 없이 그대로 동작한다.
+        histories: dict[str, list[Bar]] = {}
+        # 보유 종목 평가용 최근 종가. 봉이 올 때마다 갱신하며 **누적**한다.
+        # 심볼 하나만 담으면 다른 종목 봉이 올 때 그 종목 평가액이 사라져 equity 가 튄다.
+        # 단일심볼에서는 항상 {그 심볼: 종가} 라 종전과 완전히 같다.
+        marks: dict[str, Decimal] = {}
+        started: set[str] = set()
+
+        for bar in bars:
+            history = histories.setdefault(bar.symbol, [])
+            history.append(bar)  # 현재 봉까지만. 미래 봉은 담기지 않는다
 
             # 1. 이전 봉에서 낸 주문이 이 봉 시가에 체결된다
             fills = await self._broker.on_bar(bar)
 
             # 2~3. 체결 반영 후 리스크·전략에 통보.
             # 이 순서와 호출은 LiveEngine 과 문자 그대로 같아야 한다 (대칭성).
-            marks = {bar.symbol: bar.close}
+            marks[bar.symbol] = bar.close
             for fill in fills:
                 before = portfolio.realized_pnl
                 portfolio.apply(fill)
@@ -142,13 +151,15 @@ class BacktestEngine:
                     self._risk.on_fill(fill, realized_delta=portfolio.realized_pnl - before)
                 self._strategy.on_fill(fill, self._context(bar, history, portfolio, marks))
 
-            # 4. 워밍업 구간에서는 신호를 받지 않는다
-            if index + 1 == warmup:
+            # 4. 워밍업 구간에서는 신호를 받지 않는다.
+            #    심볼마다 한 번씩 on_start 한다 — 종목별로 워밍업이 차는 시점이 다르다.
+            if bar.symbol not in started and len(history) >= warmup:
                 self._strategy.on_start(
                     list(history), self._context(bar, history, portfolio, marks)
                 )
+                started.add(bar.symbol)
 
-            if index + 1 >= warmup:
+            if len(history) >= warmup:
                 ctx = self._context(bar, history, portfolio, marks)
                 # 5. 마감된 봉에서만 신호를 낸다 (Strategy ABC 가 is_final 을 강제한다)
                 signals = self._strategy.on_bar(bar, ctx)
@@ -181,15 +192,15 @@ class BacktestEngine:
                 )
             )
 
-        final_marks = {bars[-1].symbol: bars[-1].close}
+        # 마지막 marks 를 그대로 쓴다 — 종목마다 마지막 봉이 다르므로 누적된 값이 맞다.
         result = BacktestResult(
             strategy=type(self._strategy).__name__,
-            symbol=symbol,
+            symbols=tuple(sorted(histories)),
             tf=tf,
             start=bars[0].ts,
             end=bars[-1].ts,
             initial_cash=self._initial_cash,
-            final_equity=portfolio.equity(final_marks),
+            final_equity=portfolio.equity(marks),
             fills=tuple(fills_all),
             orders=tuple(orders_all),
             equity_curve=tuple(curve),
@@ -199,7 +210,7 @@ class BacktestEngine:
         log.info(
             "backtest done",
             strategy=result.strategy,
-            symbol=symbol,
+            symbol=result.symbol,
             tf=tf.value,
             bars=len(bars),
             fills=result.fill_count,
@@ -218,12 +229,8 @@ class BacktestEngine:
         """
         first = bars[0]
         prev_ts = None
+        last_by_symbol: dict[str, datetime] = {}
         for bar in bars:
-            if bar.symbol != first.symbol:
-                raise EngineError(
-                    f"봉 리스트에 심볼이 섞였다: {first.symbol} vs {bar.symbol} "
-                    "(멀티심볼 백테스트는 아직 지원하지 않는다)"
-                )
             if bar.tf is not first.tf:
                 raise EngineError(f"봉 리스트에 타임프레임이 섞였다: {first.tf} vs {bar.tf}")
             if not bar.is_final:
@@ -232,10 +239,25 @@ class BacktestEngine:
                     "(진행 중인 봉으로 지표를 계산하면 리페인팅이다)"
                 )
             ts = ensure_utc(bar.ts)
-            if prev_ts is not None and ts <= prev_ts:
+
+            # 멀티심볼 (Phase 4-1 ④-b): 심볼이 섞이는 것은 허용하지만 순서 규칙이 둘이다.
+            #
+            # 1) 전체는 시간 **비감소**여야 한다. 같은 시각에 여러 종목 봉이 오는 것은
+            #    정상이므로 `<` 만 막는다(단일심볼일 때의 `<=` 보다 느슨하다).
+            #    거꾸로 가면 엔진이 과거 봉으로 신호를 내게 된다.
+            if prev_ts is not None and ts < prev_ts:
                 raise EngineError(
                     f"봉이 시간순이 아니다: {prev_ts.isoformat()} 다음에 {ts.isoformat()}"
                 )
+            # 2) **같은 심볼 안**에서는 엄격히 증가해야 한다. 같은 심볼의 같은 시각 봉이
+            #    두 번 오면 중복이고, 지표가 그 봉을 두 번 세게 된다.
+            prev_symbol_ts = last_by_symbol.get(bar.symbol)
+            if prev_symbol_ts is not None and ts <= prev_symbol_ts:
+                raise EngineError(
+                    f"{bar.symbol} 봉이 시간순이 아니다: "
+                    f"{prev_symbol_ts.isoformat()} 다음에 {ts.isoformat()}"
+                )
+            last_by_symbol[bar.symbol] = ts
             prev_ts = ts
 
     def _context(
