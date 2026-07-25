@@ -192,6 +192,76 @@ class IndicatorSet(Protocol):
         self, values: Sequence[Decimal], fast: int, slow: int, signal: int
     ) -> tuple[list[float], list[float], list[float]]: ...
 
+    def bbands(
+        self, values: Sequence[Decimal], period: int, nbdev_up: float, nbdev_dn: float
+    ) -> tuple[list[float], list[float], list[float]]:
+        """볼린저 밴드 — `(upper, middle, lower)`.
+
+        `middle` 은 SMA, 편차는 **모집단 표준편차**(ddof=0)다. TA-Lib 의
+        `TA_BBANDS(matype=0)` 과 같다. 이동평균 종류(matype)는 노출하지 않는다 —
+        SMA 외를 쓰려면 numpy 쪽에 그 MA 를 전부 구현해야 교차검증이 성립한다.
+        """
+        ...
+
+    def stoch(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        fastk_period: int,
+        slowk_period: int,
+        slowd_period: int,
+    ) -> tuple[list[float], list[float]]:
+        """스토캐스틱 — `(slow_k, slow_d)`. 평활은 둘 다 SMA.
+
+        **두 출력의 첫 유효 인덱스가 같다**(`slow_d` 기준). `slow_k` 자체는 더 일찍
+        계산되지만 TA-Lib 이 그 구간을 내보내지 않으므로 맞춰 잘라낸다 (MACD 와 같은 규약).
+        """
+        ...
+
+    def adx(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        period: int,
+    ) -> list[float]:
+        """평균방향성지수. 와일더 스무딩이며 첫 유효 인덱스는 `2*period - 1` 이다."""
+        ...
+
+
+@runtime_checkable
+class CandlestickSet(Protocol):
+    """캔들패턴 인식 — **선택 포트** (Phase 4-1 ③, D-015).
+
+    `IndicatorSet` 과 분리한 이유: TA-Lib 의 `CDL*` 61종은 numpy 로 재구현하는 것이
+    비현실적이다. `IndicatorSet` 에 넣으면 "기본 구현(numpy)만으로 전체가 동작한다"는
+    D-010 의 약속이 이 부분에서만 깨진다. 별도 포트로 두면 그 약속은 그대로 두고,
+    **캔들 전략만** TA-Lib 설치를 요구하게 된다.
+
+    구현이 없을 수 있는 포트이므로 소비자는 `None` 을 다룰 각오를 해야 한다.
+    `StrategyContext.candles` 는 `CandlestickSet | None` 이다.
+
+    출력 규약은 TA-Lib 과 같다: 봉마다 정수 점수이며 `+100`(강세)/`-100`(약세)/`0`(없음).
+    일부 패턴은 `+200`/`-200` 도 낸다. 입력과 길이가 같고, 워밍업 구간은 `0` 이다
+    (`IndicatorSet` 의 NaN 규약과 다르다 — TA-Lib 이 그렇게 낸다).
+    """
+
+    def names(self) -> list[str]:
+        """인식 가능한 패턴 이름 목록 (예: `["CDLDOJI", "CDLENGULFING", ...]`)."""
+        ...
+
+    def pattern(
+        self,
+        name: str,
+        open_: Sequence[Decimal],
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+    ) -> list[int]:
+        """패턴 하나를 인식해 봉별 점수를 돌려준다. 모르는 이름이면 예외."""
+        ...
+
 
 @runtime_checkable
 class MarketCalendar(Protocol):

@@ -22,10 +22,18 @@ class ScriptedIndicators:
         sma: dict[int, Sequence[float]] | None = None,
         rsi: dict[int, Sequence[float]] | None = None,
         atr: dict[int, Sequence[float]] | None = None,
+        macd: dict[tuple[int, int, int], tuple[Sequence[float], ...]] | None = None,
+        bbands: dict[int, tuple[Sequence[float], ...]] | None = None,
+        stoch: dict[tuple[int, int, int], tuple[Sequence[float], ...]] | None = None,
+        adx: dict[int, Sequence[float]] | None = None,
     ) -> None:
         self._sma = sma or {}
         self._rsi = rsi or {}
         self._atr = atr or {}
+        self._macd = macd or {}
+        self._bbands = bbands or {}
+        self._stoch = stoch or {}
+        self._adx = adx or {}
         self.calls: list[tuple[str, int, int]] = []  # (지표, period, 입력 길이)
 
     # -- IndicatorSet -------------------------------------------------
@@ -42,7 +50,17 @@ class ScriptedIndicators:
         return self._take("atr", self._atr, period, len(close))
 
     def macd(self, values, fast, slow, signal):  # noqa: ANN001, ANN201
-        raise NotImplementedError
+        return self._take_many("macd", self._macd, (fast, slow, signal), len(values))
+
+    def bbands(self, values, period, nbdev_up, nbdev_dn):  # noqa: ANN001, ANN201
+        return self._take_many("bbands", self._bbands, period, len(values))
+
+    def stoch(self, high, low, close, fastk_period, slowk_period, slowd_period):  # noqa: ANN001, ANN201
+        key = (fastk_period, slowk_period, slowd_period)
+        return self._take_many("stoch", self._stoch, key, len(close))
+
+    def adx(self, high, low, close, period):  # noqa: ANN001, ANN201
+        return self._take("adx", self._adx, period, len(close))
 
     # -- 내부 ----------------------------------------------------------
     def _take(
@@ -58,6 +76,22 @@ class ScriptedIndicators:
         series = table[period]
         assert n <= len(series), f"{kind}({period}) 시계열이 {n}개 봉을 감당하지 못한다"
         return list(series[:n])
+
+    def _take_many(
+        self,
+        kind: str,
+        table: dict,  # noqa: ANN401 - 키 타입이 지표마다 다르다(int 또는 튜플)
+        key: object,
+        n: int,
+    ) -> tuple[list[float], ...]:
+        """`macd`/`bbands`/`stoch` 처럼 여러 계열을 함께 돌려주는 지표용."""
+        self.calls.append((kind, key if isinstance(key, int) else -1, n))  # type: ignore[arg-type]
+        if key not in table:
+            raise AssertionError(f"{kind}({key}) 시계열이 준비되어 있지 않다")
+        lines = table[key]
+        for line in lines:
+            assert n <= len(line), f"{kind}({key}) 시계열이 {n}개 봉을 감당하지 못한다"
+        return tuple(list(line[:n]) for line in lines)
 
 
 def sma_pair(prev: float, cur: float, n: int) -> list[float]:

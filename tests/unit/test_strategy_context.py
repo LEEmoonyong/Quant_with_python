@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from qus.core.errors import LookAheadError
+from qus.core.errors import LookAheadError, StrategyError
 from qus.core.models import Bar, Position, Timeframe
 from qus.core.strategy.context import StrategyContext
 
@@ -107,3 +107,46 @@ def test_컨텍스트는_불변이다():
     c = ctx([1])
     with pytest.raises(AttributeError):
         c.equity_usd = D("0")  # type: ignore[misc]
+
+
+# ----------------------------------------------------------------------
+# OHLC 접근자 + 캔들패턴 (Phase 4-1 ③, D-015)
+# ----------------------------------------------------------------------
+def test_OHLC_접근자가_전부_Decimal():
+    c = ctx([1, 2, 3])
+    for series in (c.opens(), c.highs(), c.lows(), c.closes()):
+        assert len(series) == 3
+        assert all(isinstance(x, Decimal) for x in series)
+
+
+def test_candles_는_기본이_None():
+    """TA-Lib 이 없을 수 있으므로 선택 포트다."""
+    assert ctx([1]).candles is None
+
+
+def test_require_candles_는_없으면_시끄럽게_실패한다():
+    """None 을 그냥 흘리면 '패턴이 한 번도 안 잡히는 전략'이 되어 원인을 못 찾는다."""
+    with pytest.raises(StrategyError, match="캔들패턴"):
+        ctx([1]).require_candles()
+
+
+def test_require_candles_는_있으면_그대로_돌려준다():
+    class FakeCandles:
+        def names(self):  # noqa: ANN202
+            return ["CDLDOJI"]
+
+        def pattern(self, name, open_, high, low, close):  # noqa: ANN001, ANN202
+            return [0] * len(close)
+
+    fake = FakeCandles()
+    c = StrategyContext(
+        now=datetime(2026, 7, 5, tzinfo=UTC),
+        history=[],
+        positions={},
+        equity_usd=D("10000"),
+        cash_usd=D("10000"),
+        indicators=FakeIndicators(),  # type: ignore[arg-type]
+        params={},
+        candles=fake,  # type: ignore[arg-type]
+    )
+    assert c.require_candles() is fake

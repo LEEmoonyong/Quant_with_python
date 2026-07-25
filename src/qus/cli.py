@@ -491,6 +491,8 @@ def _cmd_data_sync(args: argparse.Namespace, ctx: CliContext) -> int:
 _STRATEGIES: dict[str, tuple[str, str]] = {
     "sma_cross": ("qus.core.strategy.sma_cross", "SmaCross"),
     "rsi_reversion": ("qus.core.strategy.rsi_reversion", "RsiReversion"),
+    "bollinger_reversion": ("qus.core.strategy.bollinger_reversion", "BollingerReversion"),
+    "macd_cross": ("qus.core.strategy.macd_cross", "MacdCross"),
 }
 
 

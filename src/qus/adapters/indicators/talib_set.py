@@ -19,6 +19,10 @@ from decimal import Decimal
 # 타입 스텁이 없는 것은 pyproject 의 mypy override 에서 일괄 처리한다.
 import talib
 
+# 이동평균 종류 상수. `talib/__init__.py` 가 `_ta_lib` 에서 끌어오지만 스텁이
+# 재수출로 선언하지 않아 mypy 가 attr-defined 로 잡는다. 런타임은 정상이다.
+from talib import MA_Type  # type: ignore[attr-defined]
+
 from qus.adapters.indicators._shared import (
     check_period,
     check_same_length,
@@ -109,3 +113,72 @@ class TalibIndicators:
             x, fastperiod=fast, slowperiod=slow, signalperiod=signal
         )
         return to_out_list(macd_line), to_out_list(signal_line), to_out_list(hist)
+
+    def bbands(
+        self, values: Sequence[Decimal], period: int, nbdev_up: float, nbdev_dn: float
+    ) -> tuple[list[float], list[float], list[float]]:
+        """볼린저 밴드 (`TA_BBANDS`, matype=0=SMA) — `(upper, middle, lower)`.
+
+        편차는 모집단 표준편차다. matype 은 노출하지 않는다 (포트 docstring 참고).
+        """
+        check_period(period, "bbands")
+        x = to_float_array(values, "bbands")
+        if x.size < period:
+            return nan_list(x.size), nan_list(x.size), nan_list(x.size)
+        upper, middle, lower = talib.BBANDS(
+            x, timeperiod=period, nbdevup=nbdev_up, nbdevdn=nbdev_dn, matype=MA_Type.SMA
+        )
+        return to_out_list(upper), to_out_list(middle), to_out_list(lower)
+
+    def stoch(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        fastk_period: int,
+        slowk_period: int,
+        slowd_period: int,
+    ) -> tuple[list[float], list[float]]:
+        """스토캐스틱 (`TA_STOCH`, 평활 둘 다 SMA) — `(slow_k, slow_d)`."""
+        check_period(fastk_period, "stoch.fastk_period")
+        check_period(slowk_period, "stoch.slowk_period", minimum=1)
+        check_period(slowd_period, "stoch.slowd_period", minimum=1)
+        check_same_length("stoch", high=high, low=low, close=close)
+
+        h = to_float_array(high, "stoch.high")
+        low_arr = to_float_array(low, "stoch.low")
+        c = to_float_array(close, "stoch.close")
+        lookback = (fastk_period - 1) + (slowk_period - 1) + (slowd_period - 1)
+        if h.size == 0:
+            return [], []
+        if h.size <= lookback:
+            return nan_list(h.size), nan_list(h.size)
+
+        slow_k, slow_d = talib.STOCH(
+            h,
+            low_arr,
+            c,
+            fastk_period=fastk_period,
+            slowk_period=slowk_period,
+            slowk_matype=MA_Type.SMA,
+            slowd_period=slowd_period,
+            slowd_matype=MA_Type.SMA,
+        )
+        return to_out_list(slow_k), to_out_list(slow_d)
+
+    def adx(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        period: int,
+    ) -> list[float]:
+        """평균방향성지수 (`TA_ADX`). 와일더 스무딩, 첫 유효 인덱스 `2*period-1`."""
+        check_period(period, "adx")
+        check_same_length("adx", high=high, low=low, close=close)
+        h = to_float_array(high, "adx.high")
+        low_arr = to_float_array(low, "adx.low")
+        c = to_float_array(close, "adx.close")
+        if h.size <= 2 * period - 1:
+            return nan_list(h.size)
+        return to_out_list(talib.ADX(h, low_arr, c, timeperiod=period))

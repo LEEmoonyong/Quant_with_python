@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
-from qus.core.errors import LookAheadError
+from qus.core.errors import LookAheadError, StrategyError
 from qus.core.models import Bar, Position
-from qus.core.ports import IndicatorSet
+from qus.core.ports import CandlestickSet, IndicatorSet
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,9 +54,30 @@ class StrategyContext:
     코드에 숫자 상수를 박지 않기 위한 통로다 (ARCHITECTURE §11).
     """
 
+    candles: CandlestickSet | None = None
+    """캔들패턴 인식기. **`None` 일 수 있다** (D-015).
+
+    `IndicatorSet` 과 달리 numpy 짝이 없어 TA-Lib 이 설치돼 있을 때만 주입된다.
+    캔들패턴을 쓰는 전략은 `require_candles()` 로 꺼내 쓴다 — 그래야 미설치일 때
+    "패턴이 한 번도 안 잡히는 전략"이 아니라 명확한 실패가 된다.
+    """
+
     def position_of(self, symbol: str) -> Position | None:
         """보유 중이 아니면 None."""
         return self.positions.get(symbol)
+
+    def require_candles(self) -> CandlestickSet:
+        """캔들패턴 인식기를 꺼낸다. 없으면 **시끄럽게 실패한다.**
+
+        `None` 을 그대로 흘려보내면 전략이 조용히 신호를 내지 않는 상태가 되고,
+        전략이 틀린 건지 라이브러리가 없는 건지 구분할 수 없다 (D-015).
+        """
+        if self.candles is None:
+            raise StrategyError(
+                "이 전략은 캔들패턴이 필요하다. TA-Lib 이 없어 CandlestickSet 이 "
+                "주입되지 않았다 — `uv sync --extra talib` 로 설치할 것 (D-015)"
+            )
+        return self.candles
 
     def closes(self) -> list[Decimal]:
         """종가 배열. `indicators` 에 그대로 넘기는 용도.
@@ -65,6 +86,18 @@ class StrategyContext:
         않는다. 변환은 지표 구현체 안에서만 일어난다 (D-007).
         """
         return [bar.close for bar in self.history]
+
+    def opens(self) -> list[Decimal]:
+        """시가 배열. 캔들패턴 입력용."""
+        return [bar.open for bar in self.history]
+
+    def highs(self) -> list[Decimal]:
+        """고가 배열. `atr`/`stoch`/`adx` 입력용."""
+        return [bar.high for bar in self.history]
+
+    def lows(self) -> list[Decimal]:
+        """저가 배열. `atr`/`stoch`/`adx` 입력용."""
+        return [bar.low for bar in self.history]
 
     def bars_since(self, ts: datetime) -> list[Bar]:
         """`ts` 이후(포함) 봉들.

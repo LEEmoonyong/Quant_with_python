@@ -375,3 +375,47 @@ quantstats unavailable, falling back  error='invalid command name "tcl_findLibra
 
 교훈: **폴백이 있는 코드는 "폴백으로 떨어졌다"를 감지하는 테스트가 없으면,
 폴백이 정상 경로가 되어도 아무도 모른다.**
+
+---
+
+## D-015. 캔들패턴은 `IndicatorSet` 이 아니라 별도 옵셔널 포트 `CandlestickSet`
+
+PHASE4-1_HANDOFF §1③ 의 열린 결정("(a) TalibIndicators 전용 메서드 vs
+(b) 별도 옵셔널 포트")을 **(b)** 로 닫는다.
+
+**이유: `IndicatorSet` 의 보증이 무엇인지가 갈린다.**
+
+`IndicatorSet` 은 지금 두 구현(`NumpyIndicators`/`TalibIndicators`)이 **1e-9 로
+일치**하고, 그래서 `config/settings.yaml` 의 `indicators.impl` 을 바꿔도 백테스트
+결과가 갈리지 않는다 (D-010). 이건 단순한 편의가 아니라 **"어느 구현으로 돌렸는지
+몰라도 결과를 믿을 수 있다"** 는 보증이다.
+
+TA-Lib 의 `CDL*` 61종은 numpy 로 재구현하는 것이 비현실적이다(패턴마다 몸통·꼬리
+비율 규칙이 다르고, 옮겨 적는 과정에서 틀릴 뿐이다). (a) 처럼 `IndicatorSet` 에
+넣고 numpy 쪽을 `NotImplementedError` 로 두면, **그 보증이 이 부분에서만 조용히
+깨진다** — 포트를 보는 사람은 "numpy 로도 된다"고 읽는데 실제로는 아니다.
+
+**결정:**
+- `src/qus/core/ports.py` 에 `CandlestickSet(Protocol)` 신설. 구현은
+  `src/qus/adapters/indicators/talib_candles.py` 의 `TalibCandlesticks` 하나뿐이다.
+- **TA-Lib 은 optional extra 로 유지한다**(D-010 그대로, 정식 의존성 승격 안 함).
+  기본 지표는 numpy 로 전부 동작하고, **캔들패턴을 쓰는 전략만** `--extra talib` 을 요구한다.
+- `StrategyContext.candles` 는 `CandlestickSet | None` 이며 기본 `None`.
+  전략은 `ctx.require_candles()` 로 꺼낸다 — 없으면 **시끄럽게 실패**한다.
+  `None` 을 그대로 흘리면 "패턴이 한 번도 안 잡히는 전략"이 되어, 전략이 틀린 건지
+  라이브러리가 없는 건지 구분할 수 없다.
+- 출력 규약은 TA-Lib 그대로: 봉별 정수 `±100`(일부 `±200`)/`0`, **워밍업은 NaN 이
+  아니라 `0`**. `IndicatorSet` 의 NaN 규약과 다르다는 점을 포트 docstring 에 명시.
+
+### 같이 추가한 지표와 그 함정 (실측 2026-07-25)
+
+`bbands`·`stoch`·`adx` 를 `IndicatorSet` 에 추가하고 양쪽 구현 + 1e-9 교차검증을 붙였다.
+naive 하게 구현하면 갈리는 지점을 기록해 둔다(전부 실측으로 잡았다):
+
+| 지표 | 함정 |
+|---|---|
+| `bbands` | 편차가 **모집단**(ddof=0)이다. 표본(ddof=1)로 하면 period=5 에서 밴드 폭이 2.2076 vs 2.4682 로 12% 어긋난다 |
+| `stoch` | `slow_k` 의 첫 유효 인덱스가 **`slow_d` 와 같다.** (5,3,3) 이면 6 이 아니라 **8**. TA-Lib 이 그 구간을 안 내보낸다 (MACD 와 같은 규약) |
+| `adx` | 와일더 누적을 **`period-1` 개**로 시드한다(`period` 개가 아니다). 그리고 DX 가 정의되지 않는 봉(`TR==0`)에서는 **ADX 를 갱신하지 않고 직전 값을 낸다** — 0 으로 갱신하는 것과 다르다 |
+
+교훈은 D-010 과 같다: **TA-Lib 이 기준이고, 값이 갈리면 허용오차가 아니라 공식을 고친다.**

@@ -48,7 +48,7 @@ from qus.core.errors import EngineError
 from qus.core.models import Bar, Fill, Order, Timeframe
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
-from qus.core.ports import IndicatorSet
+from qus.core.ports import CandlestickSet, IndicatorSet
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
 from qus.engine.results import BacktestResult, EquityPoint, Rejection
@@ -77,6 +77,7 @@ class BacktestEngine:
         initial_cash: Decimal,
         target_weight_pct: Decimal = DEFAULT_TARGET_WEIGHT_PCT,
         risk: RiskChecker | None = None,
+        candles: CandlestickSet | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -91,6 +92,9 @@ class BacktestEngine:
         # 두면 대칭성 테스트가 같은 것의 두 구현을 비교하게 된다 (ARCHITECTURE §8).
         self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
         self._risk = risk
+        # 캔들패턴은 numpy 짝이 없는 선택 포트다. 없으면 None 이고, 필요한 전략이
+        # `ctx.require_candles()` 로 꺼낼 때 시끄럽게 실패한다 (D-015).
+        self._candles = candles
 
     def run(self, bars: Sequence[Bar]) -> BacktestResult:
         """동기 진입점. 내부 브로커가 async 라 이벤트 루프를 하나 띄운다."""
@@ -251,6 +255,7 @@ class BacktestEngine:
             cash_usd=portfolio.cash_usd,
             indicators=self._indicators,
             params=self._strategy.params,
+            candles=self._candles,
         )
 
 

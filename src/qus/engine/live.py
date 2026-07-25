@@ -38,7 +38,7 @@ from qus.core.errors import EngineError
 from qus.core.models import Bar, Fill, Order, Position
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
-from qus.core.ports import BrokerPort, IndicatorSet, StateStore
+from qus.core.ports import BrokerPort, CandlestickSet, IndicatorSet, StateStore
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
 from qus.engine.results import BacktestResult, EquityPoint, Rejection
@@ -64,6 +64,7 @@ class LiveEngine:
         target_weight_pct: Decimal,
         risk: RiskChecker | None = None,
         state_store: StateStore | None = None,
+        candles: CandlestickSet | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -76,6 +77,9 @@ class LiveEngine:
         self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
         self._risk = risk
         self._state = state_store
+        # 캔들패턴은 numpy 짝이 없는 선택 포트다. BacktestEngine 과 같은 자리에
+        # 같은 방식으로 둔다 — 여기가 갈리면 대칭성이 깨진다 (D-015).
+        self._candles = candles
 
         self._portfolio = Portfolio(cash_usd=initial_cash)
         self._history: list[Bar] = []
@@ -336,6 +340,7 @@ class LiveEngine:
             cash_usd=self._portfolio.cash_usd,
             indicators=self._indicators,
             params=self._strategy.params,
+            candles=self._candles,
         )
 
 

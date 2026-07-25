@@ -49,6 +49,10 @@ from qus.core.errors import ValidationError
 # 0.0 이 나온다.
 _RSI_ZERO_EPS = 1e-14
 
+# TA-Lib 의 `TA_IS_ZERO` 임계값(`|v| < 1e-8`). ADX 가 DX 를 정의할 수 있는지
+# 판정할 때 쓴다. 파이썬의 `== 0.0` 보다 관대하며, 그 차이가 값에 반영된다.
+_TA_ZERO_EPS = 1e-8
+
 
 class NumpyIndicators:
     """numpy 만 쓰는 `IndicatorSet` 구현. 항상 동작하는 기본값이다."""
@@ -224,10 +228,224 @@ class NumpyIndicators:
         hist = macd_line - signal_line
         return to_out_list(macd_line), to_out_list(signal_line), to_out_list(hist)
 
+    def bbands(
+        self, values: Sequence[Decimal], period: int, nbdev_up: float, nbdev_dn: float
+    ) -> tuple[list[float], list[float], list[float]]:
+        """볼린저 밴드 — `(upper, middle, lower)`.
+
+        - `middle = SMA(x, period)`
+        - `dev = 모집단 표준편차(ddof=0)` — TA-Lib `TA_STDDEV` 가 모집단이다.
+          **표본 표준편차(ddof=1)를 쓰면 밴드 폭이 달라진다.** period=5 에서 실측
+          2.2076 vs 2.4682 로 12% 벌어진다. 넘파이 기본이 ddof=0 이라 그냥 두면
+          맞지만, 의도임을 남긴다.
+        - `upper = middle + nbdev_up*dev`, `lower = middle - nbdev_dn*dev`
+        - 첫 유효 인덱스는 `period - 1` (SMA 와 같다).
+
+        TA-Lib 은 표준편차를 `sqrt(mean(x²) - mean(x)²)` 로 계산해 부동소수 오차가
+        우리와 미세하게(1e-12 수준) 다르다. 교차검증 허용오차 1e-9 안이다.
+        """
+        check_period(period, "bbands")
+        x = to_float_array(values, "bbands")
+        n = x.size
+        if n < period:
+            return nan_list(n), nan_list(n), nan_list(n)
+
+        window = np.lib.stride_tricks.sliding_window_view(x, period)
+        mean = window.mean(axis=1)
+        dev = window.std(axis=1)  # ddof=0 (모집단) — docstring 참고
+
+        middle = np.full(n, NAN, dtype=np.float64)
+        upper = np.full(n, NAN, dtype=np.float64)
+        lower = np.full(n, NAN, dtype=np.float64)
+        middle[period - 1 :] = mean
+        upper[period - 1 :] = mean + nbdev_up * dev
+        lower[period - 1 :] = mean - nbdev_dn * dev
+        return to_out_list(upper), to_out_list(middle), to_out_list(lower)
+
+    def stoch(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        fastk_period: int,
+        slowk_period: int,
+        slowd_period: int,
+    ) -> tuple[list[float], list[float]]:
+        """스토캐스틱 — `(slow_k, slow_d)`. 평활은 둘 다 SMA (`TA_STOCH` matype=0).
+
+        - `fast_k[i] = 100 * (close[i] - LL[i]) / (HH[i] - LL[i])`
+          (`HH`/`LL` 은 `fastk_period` 창의 최고가/최저가)
+        - `slow_k = SMA(fast_k, slowk_period)`
+        - `slow_d = SMA(slow_k, slowd_period)`
+
+        **함정 1 — 두 출력의 시작 인덱스가 같다.**
+        `slow_k` 는 `(fastk-1)+(slowk-1)` 부터 계산되지만 TA-Lib 은 `slow_d` 가
+        유효해지는 `(fastk-1)+(slowk-1)+(slowd-1)` 까지 **둘 다 내보내지 않는다.**
+        실측(5,3,3): `slow_k` 첫 유효 인덱스가 6 이 아니라 **8** 이다. 여기서도
+        맞춰 잘라낸다. 안 그러면 워밍업 길이가 갈려 첫 신호 시점이 달라진다.
+        (MACD 가 세 출력을 `(slow-1)+(signal-1)` 로 맞추는 것과 같은 규약이다.)
+
+        **함정 2 — `HH == LL` (완전 횡보 창).**
+        0 으로 나누게 되는데 TA-Lib 은 이때 `fast_k = 0` 으로 둔다. NaN 이나 50 이
+        아니다.
+        """
+        check_period(fastk_period, "stoch.fastk_period")
+        check_period(slowk_period, "stoch.slowk_period", minimum=1)
+        check_period(slowd_period, "stoch.slowd_period", minimum=1)
+        check_same_length("stoch", high=high, low=low, close=close)
+
+        h = to_float_array(high, "stoch.high")
+        low_arr = to_float_array(low, "stoch.low")
+        c = to_float_array(close, "stoch.close")
+        n = h.size
+        lookback = (fastk_period - 1) + (slowk_period - 1) + (slowd_period - 1)
+        if n == 0:
+            return [], []
+        if n <= lookback:
+            return nan_list(n), nan_list(n)
+
+        # fast_k — 창별 최고/최저
+        hh = np.lib.stride_tricks.sliding_window_view(h, fastk_period).max(axis=1)
+        ll = np.lib.stride_tricks.sliding_window_view(low_arr, fastk_period).min(axis=1)
+        diff = hh - ll
+        tail = c[fastk_period - 1 :]
+        # diff == 0 이면 0.0 (TA-Lib 규약, docstring 함정 2)
+        raw = np.where(
+            diff != 0.0, 100.0 * np.divide(tail - ll, np.where(diff != 0.0, diff, 1.0)), 0.0
+        )
+
+        fast_k = np.full(n, NAN, dtype=np.float64)
+        fast_k[fastk_period - 1 :] = raw
+
+        slow_k = _sma_core(fast_k, slowk_period, start=fastk_period - 1)
+        slow_d = _sma_core(slow_k, slowd_period, start=(fastk_period - 1) + (slowk_period - 1))
+
+        # 두 출력의 시작을 맞춘다 (docstring 함정 1)
+        slow_k[:lookback] = NAN
+        return to_out_list(slow_k), to_out_list(slow_d)
+
+    def adx(
+        self,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        period: int,
+    ) -> list[float]:
+        """평균방향성지수 (`TA_ADX`). 전 구간 **와일더** 스무딩이다.
+
+        1. 방향성 이동(`i >= 1`):
+           `up = high[i]-high[i-1]`, `dn = low[i-1]-low[i]`
+           `+DM = up  if up > dn and up > 0 else 0`
+           `-DM = dn  if dn > up and dn > 0 else 0`
+           (둘이 같거나 둘 다 음수면 **둘 다 0** 이다. 한쪽을 고르지 않는다.)
+        2. `TR` 은 `atr` 과 같은 정의.
+        3. 와일더 누적 — **평균이 아니라 합(sum)으로, 그것도 `period-1` 개로 시드한다.**
+           `TA_ADX` 는 앞 **`period-1`** 개를 감쇠 없이 더한 뒤, 그 다음 봉부터
+           `s = s - s/period + today` 를 적용한다. **`period` 개로 시드하면 값이
+           갈린다** — 실측으로 첫 출력부터 87.46 vs 86.48 로 어긋났다.
+        4. `+DI = 100*(+DM누적)/TR누적`, `-DI` 도 같은 식.
+           `DX = 100*|+DI - -DI| / (+DI + -DI)`
+        5. `ADX`: 인덱스 `2*period-1` 에서 앞 `period` 개 `DX` 의 **평균**으로 시드하고,
+           이후 `ADX = (ADX*(period-1) + DX)/period`.
+
+        **함정 — DX 가 정의되지 않는 봉(`TR누적 == 0` 또는 `+DI + -DI == 0`).**
+        시드 구간에서는 0 으로 치고 더하지만, 시드 이후에는 **ADX 를 갱신하지 않고
+        직전 값을 그대로 내보낸다.** 0 으로 갱신하는 것과 다르다. `TA_ADX` 가
+        DX 계산 전체를 `if(prevTR != 0)` 안에 두기 때문이다. 0 판정은 TA-Lib 의
+        `TA_IS_ZERO`(`|v| < 1e-8`)를 그대로 쓴다.
+
+        첫 유효 인덱스가 `2*period - 1` 인 것은 DX 자체가 `period` 개 모여야
+        ADX 시드가 되기 때문이다. 실측(period=5)으로 9 를 확인했다.
+        """
+        check_period(period, "adx")
+        check_same_length("adx", high=high, low=low, close=close)
+        h = to_float_array(high, "adx.high")
+        low_arr = to_float_array(low, "adx.low")
+        c = to_float_array(close, "adx.close")
+        n = h.size
+        first = 2 * period - 1
+        if n <= first:
+            return nan_list(n)
+
+        # 1. +DM / -DM / TR  (인덱스 1..n-1)
+        up = h[1:] - h[:-1]
+        dn = low_arr[:-1] - low_arr[1:]
+        plus_dm = np.where((up > dn) & (up > 0.0), up, 0.0)
+        minus_dm = np.where((dn > up) & (dn > 0.0), dn, 0.0)
+        prev_close = c[:-1]
+        tr = np.maximum(
+            h[1:] - low_arr[1:],
+            np.maximum(np.abs(h[1:] - prev_close), np.abs(low_arr[1:] - prev_close)),
+        )
+
+        # 3. 와일더 누적 — 앞 period-1 개만 감쇠 없이 더한다 (docstring 3)
+        sum_tr = float(np.sum(tr[: period - 1]))
+        sum_plus = float(np.sum(plus_dm[: period - 1]))
+        sum_minus = float(np.sum(minus_dm[: period - 1]))
+
+        # 4. 그 다음 봉부터 감쇠→가산 순으로 DX 를 모은다.
+        #    dx_values[0] 은 원본 인덱스 `period` 의 봉에 해당한다.
+        dx_values: list[float | None] = []
+        for k in range(period - 1, tr.size):
+            sum_tr = sum_tr - sum_tr / period + float(tr[k])
+            sum_plus = sum_plus - sum_plus / period + float(plus_dm[k])
+            sum_minus = sum_minus - sum_minus / period + float(minus_dm[k])
+            dx_values.append(_dx(sum_plus, sum_minus, sum_tr))
+
+        # 5. ADX — 앞 period 개 DX 의 평균으로 시드(미정의는 0 취급), 이후 와일더.
+        out = np.full(n, NAN, dtype=np.float64)
+        value = sum(d for d in dx_values[:period] if d is not None) / period
+        out[first] = value
+        for j in range(period, len(dx_values)):
+            dx_j = dx_values[j]
+            # 미정의면 갱신하지 않고 직전 ADX 를 그대로 낸다 (docstring 함정)
+            if dx_j is not None:
+                value = (value * (period - 1) + dx_j) / period
+            out[first + j - period + 1] = value
+        return to_out_list(out)
+
 
 # ----------------------------------------------------------------------
 # 내부 헬퍼
 # ----------------------------------------------------------------------
+def _dx(plus: float, minus: float, tr: float) -> float | None:
+    """`100*|+DI - -DI|/(+DI + -DI)`. **정의되지 않으면 `None`** (0.0 이 아니다).
+
+    `None` 과 `0.0` 을 구분하는 이유는 호출부가 둘을 다르게 다뤄야 하기 때문이다:
+    ADX 시드 구간에서는 0 으로 치고 더하지만, 시드 이후에는 갱신 자체를 건너뛴다
+    (`adx` docstring 의 함정 참고). 0.0 하나로 뭉뚱그리면 TA-Lib 과 갈린다.
+
+    0 판정은 TA-Lib 의 `TA_IS_ZERO`(`|v| < 1e-8`)와 같은 임계값을 쓴다.
+    """
+    if abs(tr) < _TA_ZERO_EPS:
+        return None
+    plus_di = 100.0 * plus / tr
+    minus_di = 100.0 * minus / tr
+    total = plus_di + minus_di
+    if abs(total) < _TA_ZERO_EPS:
+        return None
+    return 100.0 * abs(plus_di - minus_di) / total
+
+
+def _sma_core(x: np.ndarray, period: int, *, start: int) -> np.ndarray:
+    """`x[start:]` 에 SMA 를 걸어 원본 길이 배열로. 첫 값은 `start + period - 1`.
+
+    앞부분이 NaN 인 계열(fast_k, slow_k)에 이어서 평활을 걸 때 쓴다. `sliding_window_view`
+    를 NaN 구간까지 태우면 결과가 전부 NaN 이 되므로 유효 구간만 잘라 넘긴다.
+    """
+    n = x.size
+    out = np.full(n, NAN, dtype=np.float64)
+    first = start + period - 1
+    if n <= first:
+        return out
+    if period == 1:
+        out[start:] = x[start:]
+        return out
+    window = np.lib.stride_tricks.sliding_window_view(x[start:], period)
+    out[first:] = window.mean(axis=1)
+    return out
+
+
 def _ema_core(x: np.ndarray, period: int, *, start: int) -> np.ndarray:
     """`x[start:]` 에 대해 EMA 를 계산해 원본 길이의 배열로 돌려준다.
 
