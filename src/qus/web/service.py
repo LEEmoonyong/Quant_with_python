@@ -174,6 +174,51 @@ def exchanges(path: str | Path) -> dict[str, Any]:
     }
 
 
+def search_symbols(lookup: object, query: str) -> list[dict[str, Any]]:
+    """심볼 검색 (yfinance). 주문 가능 여부를 함께 돌려준다.
+
+    `supported=False` 인 항목도 **숨기지 않고** 이유와 함께 보여준다. 검색해도
+    안 나오면 사용자는 "왜 없지"에서 멈추지만, 이유가 보이면 "Arca 라서 안 되는구나"
+    까지 안다.
+    """
+    rows = lookup.search(query)  # type: ignore[attr-defined]
+    return [
+        {
+            "symbol": r.symbol,
+            "name": r.name,
+            "yf_exchange": r.yf_exchange,
+            "kis_exchange": r.kis_exchange.value if r.kis_exchange else None,
+            "quote_type": r.quote_type,
+            "currency": r.currency,
+            "supported": r.supported,
+            "reason": r.reason(),
+        }
+        for r in rows
+    ]
+
+
+def add_symbol(lookup: object, symbol: str, path: str | Path) -> dict[str, Any]:
+    """검색된 심볼을 매핑 파일에 등록한다 (거래소는 yfinance 로 확인).
+
+    **거래소를 클라이언트가 정하게 두지 않는다.** 화면이 보낸 값을 그대로 믿으면
+    조작된 요청 하나로 잘못된 거래소가 커밋된다. 여기서 다시 조회해 확정한다.
+    """
+    from qus.exchanges import add_symbol as write_symbol
+
+    info = lookup.lookup(symbol)  # type: ignore[attr-defined]
+    if info.kis_exchange is None:
+        raise ConfigError(f"{info.symbol} 는 주문할 수 없다: {info.reason()}")
+
+    added = write_symbol(info.symbol, info.kis_exchange, path)
+    return {
+        "symbol": info.symbol,
+        "name": info.name,
+        "exchange": info.kis_exchange.value,
+        "added": added,
+        "already_present": not added,
+    }
+
+
 def universe(path: str | Path) -> dict[str, Any]:
     """유니버스 그룹별 심볼 수 (스캔 대상. 주문 가능 목록과 다르다)."""
     from qus.universe import load_universe

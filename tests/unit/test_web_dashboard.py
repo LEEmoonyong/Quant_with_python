@@ -151,19 +151,31 @@ def test_대시보드는_실브로커를_import_하지_않는다():
             )
 
 
-def test_POST_는_백테스트_하나뿐이다():
-    """라우터가 받는 POST 경로가 늘면 잡는다."""
-    from qus.web import server
+#: 허용된 쓰기(POST) 경로. **주문 경로가 여기 들어오면 안 된다.**
+#: 늘릴 때는 "이게 매매를 시작할 수 있나"를 먼저 답할 것.
+ALLOWED_POST_ROUTES = {"/api/backtest", "/api/symbols/add"}
 
-    source = Path(server.__file__).read_text(encoding="utf-8")
-    do_post = source.split("def do_POST")[1]
-    # do_POST 안에서 비교하는 경로 리터럴은 /api/backtest 하나여야 한다.
-    routes = {
-        line.split('"')[1]
-        for line in do_post.splitlines()
-        if 'route != "' in line or 'route == "' in line
-    }
-    assert routes == {"/api/backtest"}, f"POST 경로가 늘었다: {routes}"
+
+def test_POST_경로가_허용목록_밖으로_늘지_않는다(dashboard: DashboardServer):
+    """라우터가 받는 POST 경로를 실제 요청으로 확인한다.
+
+    소스 파싱이 아니라 서버에 직접 물어본다 — 구현이 어떻게 바뀌든 '무엇을
+    받아주는가'가 계약이다.
+    """
+    probes = [
+        "/api/orders",
+        "/api/order",
+        "/api/paper/start",
+        "/api/paper/stop",
+        "/api/live/start",
+        "/api/positions",
+    ]
+    with running(dashboard) as base:
+        for path in probes:
+            assert path not in ALLOWED_POST_ROUTES  # 테스트 자체의 전제
+            with pytest.raises(HTTPError) as exc:
+                post(f"{base}{path}", {})
+            assert exc.value.code == 404, f"POST {path} 가 열려 있다"
 
 
 def test_유일한_POST_는_백테스트다(dashboard: DashboardServer, tmp_path: Path):

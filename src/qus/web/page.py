@@ -104,6 +104,16 @@ PAGE_HTML = """<!DOCTYPE html>
 
 <section id="catalog">
   <h2>등록된 전략</h2><div id="strategies"></div>
+  <h2>심볼 검색 · 등록</h2>
+  <div class="sub">Yahoo Finance 로 찾아 <b>거래소를 자동 확인</b>해 등록한다.
+    NYSE Arca(SPY·IWM 등)는 KIS 코드 미확인이라 등록할 수 없다.</div>
+  <form id="sym-form">
+    <label>검색 <input id="sym-q" placeholder="tesla 또는 TSLA" size="24"></label>
+    <button type="submit">검색</button>
+    <span id="sym-status"></span>
+  </form>
+  <div id="sym-results"></div>
+
   <h2>심볼 → 거래소</h2>
   <div class="sub">여기 없는 심볼은 <b>주문이 거부된다</b>(기본값 없음).</div>
   <div id="exchanges"></div>
@@ -283,6 +293,61 @@ async function loadCatalog() {
     {label: "파라미터", get: r => r.error ? "ERROR: " + r.error
        : (r.params || []).map(p => `${p.name}:${p.type}=${p.default}`).join(", ")}]);
 
+  await loadCatalogExchanges();
+
+  const u = await api("/api/universe");
+  $("universe").innerHTML = u.error
+    ? `<div class="err">${esc(u.error)}</div>`
+    : table(Object.entries(u.groups).map(([k, v]) => ({g: k, n: v})),
+        [{label: "그룹", key: "g"}, {label: "심볼 수", key: "n", num: true}]);
+}
+
+// -- 심볼 검색 · 등록 ------------------------------------------------
+$("sym-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $("sym-q").value.trim();
+  if (!q) return;
+  $("sym-status").textContent = " 검색 중…";
+  $("sym-results").innerHTML = "";
+  try {
+    const rows = await api("/api/symbols/search?q=" + encodeURIComponent(q));
+    $("sym-status").textContent = ` ${rows.length}건`;
+    $("sym-results").innerHTML = rows.length ? `<table><thead><tr>
+      <th>심볼</th><th>이름</th><th>거래소</th><th>Yahoo</th><th>등록</th></tr></thead><tbody>` +
+      rows.map(r => `<tr>
+        <td><b>${esc(r.symbol)}</b></td>
+        <td>${esc(r.name)}</td>
+        <td>${r.supported ? `<span class="ok">${esc(r.kis_exchange)}</span>`
+                          : `<span class="warn">불가</span>`}</td>
+        <td>${esc(r.yf_exchange)} / ${esc(r.quote_type)}</td>
+        <td>${r.supported
+              ? `<button data-add="${esc(r.symbol)}">추가</button>`
+              : `<span class="sub">${esc(r.reason)}</span>`}</td>
+      </tr>`).join("") + "</tbody></table>"
+      : '<div class="sub">결과 없음</div>';
+    document.querySelectorAll("#sym-results button[data-add]").forEach(b => {
+      b.onclick = async () => {
+        b.disabled = true; b.textContent = "…";
+        try {
+          const res = await api("/api/symbols/add", {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({symbol: b.dataset.add}),
+          });
+          b.textContent = res.already_present ? "이미 있음" : `${res.exchange} 등록됨`;
+          loadCatalogExchanges();
+        } catch (err) {
+          b.textContent = "실패";
+          b.parentElement.innerHTML += `<div class="err">${esc(err.message)}</div>`;
+        }
+      };
+    });
+  } catch (err) {
+    $("sym-status").textContent = "";
+    $("sym-results").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+  }
+};
+
+async function loadCatalogExchanges() {
   const e = await api("/api/exchanges");
   $("exchanges").innerHTML = e.error
     ? `<div class="err">${esc(e.error)}</div>`
@@ -291,12 +356,6 @@ async function loadCatalog() {
           ([k, v]) => ({ex: k, n: v.length, syms: v.join(" ")})),
         [{label: "거래소", key: "ex"}, {label: "수", key: "n", num: true},
          {label: "심볼", key: "syms"}]);
-
-  const u = await api("/api/universe");
-  $("universe").innerHTML = u.error
-    ? `<div class="err">${esc(u.error)}</div>`
-    : table(Object.entries(u.groups).map(([k, v]) => ({g: k, n: v})),
-        [{label: "그룹", key: "g"}, {label: "심볼 수", key: "n", num: true}]);
 }
 
 async function loadReports() {

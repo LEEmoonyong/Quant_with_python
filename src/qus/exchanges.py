@@ -136,3 +136,85 @@ def load_exchange_resolver(
 ) -> Callable[[str], UsExchange]:
     """로드 + resolver 생성을 한 번에. 배선부(`cli.py`)가 쓰는 진입점이다."""
     return make_exchange_resolver(load_exchange_map(path))
+
+
+#: 섹션 헤더를 찾기 위한 접두. 파일 형식은 `NASDAQ:` / `NYSE:` / `AMEX:` 세 개뿐이다.
+_EXCHANGE_TO_SECTION: dict[UsExchange, str] = {v: k for k, v in _SECTION_TO_EXCHANGE.items()}
+
+
+def add_symbol(
+    symbol: str,
+    exchange: UsExchange,
+    path: str | Path = DEFAULT_EXCHANGES_PATH,
+) -> bool:
+    """심볼을 매핑 파일에 추가한다. 이미 있으면 `False`(변경 없음).
+
+    **주석을 살려 둔 채 텍스트로 덧붙인다.** `yaml.safe_dump` 로 다시 쓰면 파일
+    상단의 설명(왜 기본값이 없는지, ARCA 를 왜 안 넣는지)이 전부 날아간다. 그
+    설명이 이 파일의 절반이다.
+
+    이미 다른 거래소에 등록된 심볼이면 `ConfigError` 다 — 조용히 옮기면 주문이
+    틀린 거래소로 나간다.
+    """
+    ticker = symbol.strip().upper()
+    if not ticker:
+        raise ConfigError("빈 심볼은 추가할 수 없다")
+
+    p = Path(path)
+    existing = load_exchange_map(p)
+    current = existing.get(ticker)
+    if current is exchange:
+        return False
+    if current is not None:
+        raise ConfigError(
+            f"{ticker} 는 이미 {current.value} 로 등록돼 있다 "
+            f"({exchange.value} 로 바꾸려면 파일을 직접 고칠 것)"
+        )
+
+    section = _EXCHANGE_TO_SECTION[exchange]
+    lines = p.read_text(encoding="utf-8").split("\n")
+
+    # `SECTION:` 헤더를 찾고, 그 아래 목록의 끝(다음 비주석 헤더 직전)에 끼워 넣는다.
+    header = next(
+        (i for i, line in enumerate(lines) if line.strip() == f"{section}:"),
+        None,
+    )
+    if header is None:
+        # `AMEX: []` 처럼 인라인 빈 목록인 경우 — 헤더로 펴 준다.
+        inline = next(
+            (
+                i
+                for i, line in enumerate(lines)
+                if line.strip() in (f"{section}: []", f"{section}:")
+            ),
+            None,
+        )
+        if inline is None:
+            raise ConfigError(f"{p}: {section} 섹션을 찾을 수 없다")
+        lines[inline] = f"{section}:"
+        header = inline
+
+    end = header + 1
+    while end < len(lines) and (
+        lines[end].lstrip().startswith(("-", "#")) or not lines[end].strip()
+    ):
+        # 목록 항목·주석·빈 줄을 지나간다. 다음 섹션 헤더에서 멈춘다.
+        if lines[end].strip() and not lines[end].startswith((" ", "\t", "-")):
+            break
+        end += 1
+
+    # 마지막 항목 뒤의 빈 줄들은 넘기지 않고 그 앞에 넣는다.
+    insert_at = end
+    while insert_at > header + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+
+    lines.insert(insert_at, f'  - "{ticker}"')
+    p.write_text("\n".join(lines), encoding="utf-8")
+
+    # 쓴 결과가 실제로 읽히는지 즉시 확인한다. 형식을 깨뜨렸다면 여기서 드러난다.
+    verify = load_exchange_map(p)
+    if verify.get(ticker) is not exchange:
+        raise ConfigError(f"{p}: {ticker} 추가 후 재검증 실패 — 파일 형식을 확인할 것")
+
+    logger.info("exchange mapping added", symbol=ticker, exchange=exchange.value, path=str(p))
+    return True

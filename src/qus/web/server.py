@@ -18,11 +18,14 @@ GET  /api/portfolio     엔진 스냅샷(포지션·현금)
 GET  /api/orders        미체결·UNKNOWN 주문
 GET  /api/fills         체결 기록
 GET  /api/reports       리포트 목록
-POST /api/backtest      백테스트 실행 (유일한 쓰기 동작)
+GET  /api/symbols/search?q=  Yahoo 심볼 검색 + 거래소 자동 확인
+POST /api/symbols/add   확인된 심볼을 config/exchanges.yaml 에 등록
+POST /api/backtest      백테스트 실행
 GET  /reports/<name>    리포트 HTML 서빙
 ```
 
 **주문 엔드포인트는 없다.** 페이퍼/실전 세션 시작·중지도 없다 (패키지 docstring).
+쓰기는 위 POST 둘뿐이며, 어느 쪽도 매매를 시작하지 않는다.
 """
 
 import json
@@ -69,6 +72,7 @@ class DashboardServer:
         report_dir: Path,
         exchanges_path: Path,
         universe_path: Path,
+        lookup: object | None = None,
         now: Any = None,  # noqa: ANN401 - Callable[[], datetime]. 테스트가 시간을 고정한다
     ) -> None:
         self.secrets = secrets
@@ -81,7 +85,20 @@ class DashboardServer:
         self._repo_factory = repo_factory
         self._repo: object | None = None
         self._repo_lock = threading.Lock()
+        self._lookup = lookup
         self.now = now or (lambda: datetime.now(UTC))
+
+    def lookup(self) -> object:
+        """심볼 조회기. 주입이 없으면 기본 yfinance 구현을 늦게 만든다.
+
+        지연 생성인 이유: 대시보드를 띄우는 것만으로 yfinance 를 import 할 이유가
+        없다(무겁고, 검색을 안 쓰는 세션도 많다).
+        """
+        if self._lookup is None:
+            from qus.adapters.data.yf_lookup import YFinanceLookup
+
+            self._lookup = YFinanceLookup()
+        return self._lookup
 
     def repo(self) -> object:
         """봉 저장소를 **처음 쓸 때** 연다.
@@ -230,6 +247,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(service.exchanges(dash.exchanges_path))
         elif route == "/api/universe":
             self._json(service.universe(dash.universe_path))
+        elif route == "/api/symbols/search":
+            term = (query.get("q") or [""])[0]
+            self._json(service.search_symbols(dash.lookup(), term))
         elif route == "/api/data":
             self._json(service.stored_data(dash.secrets.data_dir))
         elif route == "/api/portfolio":
@@ -268,12 +288,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 규약
         route = urlparse(self.path).path.rstrip("/") or "/"
-        if route != "/api/backtest":
-            # 주문 관련 POST 가 실수로 추가되는 것을 막는 의미도 있다.
+        # 쓰기 경로는 이 둘뿐이다. **주문은 없다** (패키지 docstring).
+        #   /api/backtest       저장된 봉으로 계산 + 리포트 HTML 생성
+        #   /api/symbols/add    config/exchanges.yaml 에 심볼 등록
+        if route not in ("/api/backtest", "/api/symbols/add"):
             self._error(404, f"없는 경로다: {route}")
             return
         try:
             body = self._read_json()
+            if route == "/api/symbols/add":
+                symbol = str(body.get("symbol", "")).strip()
+                self._json(service.add_symbol(self.dash.lookup(), symbol, self.dash.exchanges_path))
+                return
             self._json(self.dash.backtest(body))
         except QusError as exc:
             self._error(400, f"{type(exc).__name__}: {exc}")
