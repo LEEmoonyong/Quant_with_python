@@ -307,6 +307,13 @@ def _try_quantstats(result: BacktestResult, metrics: PerformanceMetrics, out_pat
         # 표본이 이 정도면 QuantStats 내부 통계가 NaN 투성이가 된다. 폴백이 낫다.
         return False
     try:
+        # matplotlib 기본 백엔드는 대화형(Tk)이라 디스플레이가 없으면 TclError 로
+        # 죽는다 — 그러면 quantstats 가 설치돼 있어도 조용히 폴백한다(실측 2026-07-25).
+        # 리포트 생성은 본래 헤드리스(서버·CI·백테스트 배치)이므로 Agg 로 고정한다.
+        # quantstats 가 pyplot 을 import 한 뒤여도 force=True 면 교체된다.
+        mpl = importlib.import_module("matplotlib")
+        mpl.use("Agg", force=True)
+
         qs = importlib.import_module("quantstats")
         pd = importlib.import_module("pandas")
 

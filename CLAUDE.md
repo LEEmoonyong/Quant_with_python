@@ -69,7 +69,7 @@ uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
   둘 다 `src/qus/adapters/indicators/` 의 `IndicatorSet` 뒤에 있다. 선택은 `config/settings.yaml` 의 `indicators.impl`.
 - 리서치 스윕: **자체 `BacktestEngine` 으로 격자 실행** (vectorbt 쓰지 않음). (D-012)
   체결 모델이 갈리면 스윕이 가리키는 최적값이 실전으로 옮겨지지 않는다.
-- 성과 리포트: **QuantStats**
+- 성과 리포트: **QuantStats**, optional extra (`uv sync --extra report`). 미설치 시 자체 HTML 폴백. (D-014)
 - 실행 엔진: **자체 이벤트 루프** (Phase 3에서 구현). nautilus_trader는 Phase 6 이후 선택지로만 검토.
 - 주문/체결/잔고: **KIS Open API** (REST + WebSocket)
 - 시세: `MarketDataFeed` 포트 뒤에 Alpaca(무료, 개발용) / KIS(실전) 어댑터

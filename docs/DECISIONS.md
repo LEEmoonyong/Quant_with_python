@@ -334,3 +334,44 @@ Aggregator/Strategy/RiskManager 를 쓰는 이유가, 경로가 갈리면 결과
 `split()` 에 `embargo: timedelta = timedelta(0)` 를 추가하고, 스윕에서는
 **전략의 `warmup_bars` 만큼**을 embargo 로 넣는다. 기본값을 0으로 두는 이유는
 walk_forward 모듈이 전략을 모르기 때문이고, 채우는 책임은 호출부(`sweep.py`)에 있다.
+
+---
+
+## D-014. QuantStats 는 optional extra `report`. matplotlib 백엔드는 Agg 로 고정.
+
+PHASE4-1_HANDOFF §1② 이 남긴 열린 결정("핵심 의존성 승격 vs optional extra")을 닫는다.
+
+**결정: optional extra `report`.** 설치는 `uv sync --extra report`.
+
+이유는 코드가 이미 그렇게 쓰여 있기 때문이다. `src/qus/research/report.py` 의
+`render_html` 은 QuantStats 가 없으면 자체 HTML 로 폴백하고, 그 폴백 경로에는
+테스트가 붙어 있다. 핵심 의존성으로 올리면 **그 폴백은 영원히 안 도는 죽은 코드**가
+된다. 게다가 QuantStats 는 matplotlib·scipy·seaborn 을 끌고 오는데, **페이퍼·실전
+실행 프로세스는 리포트를 그리지 않는다.** 주문을 내는 프로세스에 플로팅 스택을
+얹을 이유가 없다. D-010(TA-Lib)이 세운 원칙 — 무겁거나 네이티브인 것은 extra 로
+두고 **없어도 전체가 동작해야 한다** — 과 같은 판단이다.
+
+### ★ matplotlib 기본 백엔드가 조용한 폴백을 만든다 (실측 2026-07-25) ★
+
+`quantstats` 를 설치하고도 tearsheet 이 안 나왔다. 원인은 matplotlib 이 대화형
+백엔드(Tk)를 기본으로 잡아 디스플레이가 없는 환경에서 터지는 것이다:
+
+```
+quantstats unavailable, falling back  error='invalid command name "tcl_findLibrary"'  type=TclError
+```
+
+`_try_quantstats` 의 `except Exception` 이 이걸 삼키고 폴백으로 넘겨서, **설치했는데도
+계속 폴백 HTML 이 나오는 상태**가 조용히 유지됐다. 리포트는 나오니까 아무도 눈치채지
+못한다 — 기존 리포트 테스트 26개가 전부 통과하고 있었는데, 그 테스트들이 검사하는
+문자열은 폴백에도 들어 있어서 구분을 못 했다.
+
+→ `_try_quantstats` 가 **`matplotlib.use("Agg", force=True)` 를 먼저** 부른다.
+리포트 생성은 본래 헤드리스(서버·CI·백테스트 배치)다.
+
+→ 그리고 **"폴백이 아님"을 증명하는 테스트를 따로 둔다.** 폴백에도 있는 문자열로는
+증명이 안 되므로, 폴백에는 절대 없는 것(임베드된 차트 `<svg` / base64 PNG)을 본다.
+`tests/unit/test_report.py::test_QuantStats가_설치돼_있으면_실제_tearsheet_이_나온다`.
+미설치 환경에서는 `pytest.importorskip` 으로 건너뛴다(폴백 경로 테스트는 그대로 유지).
+
+교훈: **폴백이 있는 코드는 "폴백으로 떨어졌다"를 감지하는 테스트가 없으면,
+폴백이 정상 경로가 되어도 아무도 모른다.**

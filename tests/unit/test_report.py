@@ -325,6 +325,40 @@ def test_QuantStats가_있으면_그_문서에_우리_섹션이_붙는다(tmp_pa
     assert captured["rows"] == 3  # 자산 곡선 4점 → 수익률 3개
 
 
+def test_QuantStats가_설치돼_있으면_실제_tearsheet_이_나온다(tmp_path):
+    """DoD: 설치 상태에서 renderer=quantstats — 폴백이 아니다 (Phase 4-1 ②).
+
+    위 테스트들은 가짜 quantstats 를 끼워 배선만 봤다. 이건 **실제로 설치된**
+    라이브러리를 그대로 태워 tearsheet 이 나오는지 본다. 구분 기준은 임베드된
+    차트다 — 폴백 HTML(`_fallback_html`)에는 차트가 아예 없으므로, 이 마커가
+    있으면 폴백이 아님이 증명된다. (0.0.81 은 SVG 로 그리지만 예전 버전은 base64
+    PNG 를 썼다. 버전이 올라가도 안 깨지게 둘 다 받는다.)
+
+    `--extra report` 없이 돌리는 환경에서는 건너뛴다(폴백 경로는 위에서 검증됨).
+    """
+    pytest.importorskip("quantstats", reason="uv sync --extra report 로 설치")
+
+    result = sample_result()
+    out = render_html(result, build_metrics(result), tmp_path / "real_qs.html")
+    doc = out.read_text(encoding="utf-8")
+
+    # tearsheet 마커: 폴백에는 없는 차트
+    assert "<svg" in doc or "data:image/png;base64," in doc
+    # 그리고 우리 섹션이 그 문서 끝에 붙어 있다 (거부 사유는 D-006)
+    assert "Trades" in doc
+    assert "max_order_notional_usd" in doc
+
+
+def test_QuantStats_경로가_폴백보다_먼저다(tmp_path):
+    """설치돼 있으면 `_try_quantstats` 가 True 여서 폴백을 타지 않는다."""
+    pytest.importorskip("quantstats", reason="uv sync --extra report 로 설치")
+
+    from qus.research.report import _try_quantstats
+
+    result = sample_result()
+    assert _try_quantstats(result, build_metrics(result), tmp_path / "probe.html") is True
+
+
 def test_벤치마크_없이도_리포트가_생성된다(tmp_path):
     result = sample_result()
     out = render_html(result, build_metrics(result), tmp_path / "nobench.html")

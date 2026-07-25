@@ -27,6 +27,11 @@ dependencies = [
 # TA-Lib 은 C 라이브러리 컴파일이 필요해 선택 설치다 (D-010).
 # 기본 지표 구현은 NumpyIndicators 이며 TA-Lib 없이도 전체가 동작해야 한다.
 talib = ["TA-Lib>=0.4.28"]
+# QuantStats tearsheet 리포트. matplotlib/scipy/seaborn 을 끌어오므로 선택 설치다.
+# 페이퍼·실전 실행 프로세스는 리포트를 그리지 않으므로 이 무게를 질 이유가 없고,
+# `render_html` 은 미설치 시 자체 HTML 로 폴백한다(그 폴백도 테스트로 지킨다).
+# 설치: uv sync --extra report
+report = ["quantstats>=0.0.62"]
 
 [dependency-groups]
 dev = [
