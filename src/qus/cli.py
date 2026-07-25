@@ -43,6 +43,7 @@ from qus.core.errors import ConfigError, QusError
 from qus.core.models import Bar, Timeframe
 from qus.core.ports import BarRepository, BarVendor, MarketCalendar
 from qus.core.strategy.base import Strategy
+from qus.exchanges import load_exchange_resolver
 
 log = structlog.get_logger(__name__)
 
@@ -737,7 +738,14 @@ def _build_paper(
         token=token,
         rate_limiter=bucket,
     )
-    broker = KISBroker(rest=rest, state=state)
+    # 심볼→거래소 매핑 (Phase 4-1 ④-a). 기본값 나스닥이 사라졌으므로 반드시 주입한다.
+    # 매핑에 없는 심볼은 주문 전에 ConfigError 로 막힌다 — 아래에서 미리 확인해
+    # 세션을 띄우고 몇 시간 뒤 첫 주문에서 죽는 일이 없게 한다.
+    resolve_exchange = load_exchange_resolver()
+    for symbol in args.symbols:
+        resolve_exchange(symbol)  # 등록 안 된 심볼이면 여기서 즉시 실패
+
+    broker = KISBroker(rest=rest, state=state, resolve_exchange=resolve_exchange)
 
     # 정규장 필터 (KIS_NOTES §4). `market.session: regular` 이면 캘린더를 만들어
     # **틱 집계와 워밍업 프리로드 양쪽에 같은 것을 넘긴다.** 두 경로가 갈리면

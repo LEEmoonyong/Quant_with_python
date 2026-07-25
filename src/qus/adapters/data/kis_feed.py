@@ -13,7 +13,8 @@ KIS 든 모르고 쓰게 한다(같은 포트).
 ## tr_key
 
 구독키는 `D`+시장구분(`NAS/NYS/AMS`)+종목코드다(§18-1). 심볼→거래소 매핑은
-`resolve_exchange` 로 주입받는다(broker 와 같은 열린 질문, KIS_NOTES §11).
+`resolve_exchange` 로 주입받으며 출처는 `config/exchanges.yaml` 이다
+(Phase 4-1 ④-a). **기본값은 없다** — 주입하지 않으면 구독 시 `ConfigError` 다.
 
 ## is_delayed
 
@@ -28,7 +29,7 @@ import structlog
 
 from qus.adapters.kis import codec
 from qus.adapters.kis.ws import KisWsClient
-from qus.core.errors import BrokerError, ValidationError
+from qus.core.errors import BrokerError, ConfigError, ValidationError
 from qus.core.models import Tick
 
 log = structlog.get_logger(__name__)
@@ -36,6 +37,14 @@ log = structlog.get_logger(__name__)
 _TR_ID = "HDFSCNT0"
 #: 무료(지연) 시세 프리픽스. 미국은 0분지연이라 사실상 실시간 (§18-1). 유료는 "R".
 _FREE_PREFIX = "D"
+
+
+def _require_exchange_resolver(symbol: str) -> codec.UsExchange:
+    """`resolve_exchange` 미주입 시 **거부**. broker 와 같은 이유다 (Phase 4-1 ④-a)."""
+    raise ConfigError(
+        f"resolve_exchange 가 주입되지 않았다 (symbol={symbol!r}). "
+        "qus.exchanges.load_exchange_resolver() 로 만들어 넘길 것"
+    )
 
 
 class KisFeed:
@@ -49,7 +58,8 @@ class KisFeed:
         delayed: bool = False,
     ) -> None:
         self._ws = ws
-        self._exchange = resolve_exchange or (lambda _symbol: codec.UsExchange.NASDAQ)
+        # 기본값 나스닥 금지 — broker 와 같은 이유다 (Phase 4-1 ④-a).
+        self._exchange = resolve_exchange or _require_exchange_resolver
         self._delayed = delayed
         self._handler: Callable[[Tick], Awaitable[None]] | None = None
         self._keys: dict[str, str] = {}  # symbol → tr_key

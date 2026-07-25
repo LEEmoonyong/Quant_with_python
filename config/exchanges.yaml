@@ -1,0 +1,89 @@
+# 심볼 → 미국 거래소 매핑 (KIS 주문의 OVRS_EXCG_CD 결정용)
+#
+# 갱신: 2026-07-25
+#
+# ## 왜 이 파일이 있나
+#
+# KIS 해외주식 주문은 `OVRS_EXCG_CD`(NASD/NYSE/AMEX)가 **필수**다 (KIS_NOTES §12).
+# 이전에는 KISBroker·KisFeed 가 모든 심볼을 NASDAQ 으로 가정했다. NYSE 종목을
+# 거래하면 **조용히 틀린 거래소로 주문이 나간다.** 거부되면 그나마 낫고, 엉뚱하게
+# 체결되면 더 나쁘다.
+#
+# 그래서 매핑을 명시적으로 커밋해 두고, **여기 없는 심볼은 주문을 거부한다.**
+# 기본값으로 때우지 않는다 — 조용히 틀리는 것보다 시끄럽게 멈추는 편이 싸다.
+#
+# ## 이 목록은 "거래할 종목"이지 "아는 종목 전부"가 아니다
+#
+# universe.yaml(S&P500·나스닥100 약 500개)과 다르다. 저건 스캔 대상이고 이건
+# **주문을 낼 종목**이다. 한 줄 한 줄이 실제 주문의 거래소를 정하므로, 확인한
+# 것만 넣는다. 목록을 길게 만드는 것보다 틀린 줄이 없는 것이 중요하다.
+#
+# ## 추가하는 방법
+#
+# 1. 해당 종목의 상장 거래소를 확인한다 (거래소 공식 페이지 또는 브로커 화면).
+# 2. 아래 알맞은 섹션에 티커를 추가한다. 표기는 universe.yaml 과 같은 **점 표기**
+#    (BRK.B). 알파벳 순으로 정렬한다.
+# 3. `uv run pytest tests/unit/test_exchanges.py` 로 형식을 검증한다.
+#
+# ## ★ 지원하지 않는 거래소 ★
+#
+# NYSE Arca(SPY·IWM·대부분의 ETF)와 BATS/CBOE 상장 종목은 **넣지 않는다.**
+# 이들의 KIS `OVRS_EXCG_CD` 가 무엇인지 KIS_NOTES 에 없고, 추측해서 주문 코드를
+# 만드는 것은 이 프로젝트에서 가장 비싼 실수다 (CLAUDE.md §3). 필요해지면 KIS 에
+# 확인한 뒤 스펙을 KIS_NOTES 에 적고 그때 추가한다.
+# 그때까지 그 종목들은 매핑에 없으므로 주문이 거부된다 — 의도된 동작이다.
+
+# 나스닥 (KIS OVRS_EXCG_CD = NASD)
+NASDAQ:
+  - "AAPL"
+  - "ADBE"
+  - "AMD"
+  - "AMZN"
+  - "AVGO"
+  - "CMCSA"
+  - "COST"
+  - "CSCO"
+  - "GOOG"
+  - "GOOGL"
+  - "INTC"
+  - "META"
+  - "MSFT"
+  - "MU"
+  - "NFLX"
+  - "NVDA"
+  - "PEP"
+  - "QCOM"
+  - "SBUX"
+  - "TSLA"
+  - "TXN"
+
+# 뉴욕증권거래소 (KIS OVRS_EXCG_CD = NYSE)
+NYSE:
+  - "ABBV"
+  - "BAC"
+  - "CAT"
+  - "CRM"
+  - "CVX"
+  - "DIS"
+  - "GS"
+  - "HD"
+  - "IBM"
+  - "JNJ"
+  - "JPM"
+  - "KO"
+  - "LLY"
+  - "MA"
+  - "MCD"
+  - "MRK"
+  - "NKE"
+  - "ORCL"
+  - "PFE"
+  - "PG"
+  - "UNH"
+  - "V"
+  - "WMT"
+  - "XOM"
+
+# NYSE American (구 AMEX, KIS OVRS_EXCG_CD = AMEX)
+# 주로 소형주가 상장된다. 거래할 종목이 생기면 확인 후 추가한다.
+AMEX: []

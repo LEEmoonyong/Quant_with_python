@@ -8,8 +8,12 @@ import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
+
 from qus.adapters.data.kis_feed import KisFeed
+from qus.adapters.kis import codec
 from qus.adapters.kis.ws import KisWsClient
+from qus.core.errors import ConfigError
 from qus.core.models import Tick
 
 NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
@@ -57,7 +61,12 @@ def make_feed(conn: FakeConnection, *, delayed: bool = False) -> KisFeed:
         sleep=lambda s: asyncio.sleep(0),
         now=lambda: NOW,
     )
-    return KisFeed(ws=ws, delayed=delayed)
+    # 기본값 나스닥이 없어졌으므로 명시 주입한다 (Phase 4-1 ④-a).
+    return KisFeed(
+        ws=ws,
+        delayed=delayed,
+        resolve_exchange=lambda _symbol: codec.UsExchange.NASDAQ,
+    )
 
 
 async def wait_until(cond, timeout: float = 1.0) -> None:  # noqa: ANN001
@@ -116,6 +125,18 @@ async def test_malformed_tick_dropped_not_fatal() -> None:
     await wait_until(lambda: len(ticks) >= 1)
     assert ticks[0].symbol == "MSFT"
     await feed.close()
+
+
+async def test_resolve_exchange_를_안_주면_거부한다():
+    """★ 기본값 나스닥으로 되돌아가지 않게 막는 가드 (Phase 4-1 ④-a).
+
+    예전에는 미주입 시 모든 심볼을 NASDAQ 으로 봤다. NYSE 종목 구독이 조용히
+    틀린 거래소코드로 나가므로 지금은 거부한다.
+    """
+    ws = KisWsClient(url="ws://x", approval_key="k")
+    feed = KisFeed(ws=ws)  # resolve_exchange 없음
+    with pytest.raises(ConfigError, match="resolve_exchange"):
+        await feed.subscribe(["AAPL"])
 
 
 async def _aw() -> None:

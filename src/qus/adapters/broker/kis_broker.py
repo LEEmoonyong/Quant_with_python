@@ -20,8 +20,12 @@ PENDING_NEW ──접수──▶ NEW ──▶ PARTIALLY_FILLED ──▶ FILLE
 
 ## 심볼→거래소
 
-주문은 `OVRS_EXCG_CD` 가 필수인데 매핑 출처가 미정이다 (KIS_NOTES §11 열린 질문).
-`resolve_exchange` 콜백으로 주입받고, 기본값은 나스닥이다(모의는 `NASD`=미국전체).
+주문은 `OVRS_EXCG_CD` 가 필수다 (KIS_NOTES §12). 매핑은 `config/exchanges.yaml` 에
+있고 `qus.exchanges.load_exchange_resolver()` 가 `resolve_exchange` 콜백을 만든다
+(Phase 4-1 ④-a 로 KIS_NOTES §11 의 열린 질문을 닫았다).
+
+**기본값은 없다.** 주입하지 않으면 거래소를 해석하는 순간 `ConfigError` 다. 예전에는
+기본값이 나스닥이라, NYSE 종목을 거래하면 거래소가 틀린 주문이 조용히 나갔다.
 """
 
 import asyncio
@@ -36,7 +40,7 @@ import structlog
 from qus.adapters.kis import codec
 from qus.adapters.kis.codec import ExecutionEvent, ExecutionKind
 from qus.adapters.kis.rest import KisRestClient
-from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
+from qus.core.errors import BrokerError, ConfigError, OrderRejected, OrderStateUnknown
 from qus.core.models import Fill, Order, OrderStatus, Position
 
 log = structlog.get_logger(__name__)
@@ -60,6 +64,21 @@ class OrderStateStore(Protocol):
 
 
 _KST = ZoneInfo("Asia/Seoul")
+
+
+def _require_exchange_resolver(symbol: str) -> codec.UsExchange:
+    """`resolve_exchange` 를 주지 않았을 때의 기본 동작 — **거부**한다 (Phase 4-1 ④-a).
+
+    예전 기본값은 나스닥이었다. 페이퍼에서 나스닥 종목만 다루면 드러나지 않지만,
+    NYSE 종목을 거래하는 순간 `OVRS_EXCG_CD` 가 틀린 주문이 나간다 (KIS_NOTES §12).
+    배선부(`cli.py`)가 `qus.exchanges.load_exchange_resolver()` 로 주입해야 한다.
+    """
+    raise ConfigError(
+        f"resolve_exchange 가 주입되지 않았다 (symbol={symbol!r}). "
+        "qus.exchanges.load_exchange_resolver() 로 만들어 넘길 것 — "
+        "거래소를 기본값으로 추측하지 않는다"
+    )
+
 
 #: reconcile 에서 체결내역에 안 나타난 UNKNOWN 을 미접수(REJECTED)로 확정하기까지의
 #: 연속 미발견 횟수. 너무 작으면 지연 체결을 미접수로 오판한다.
@@ -85,7 +104,9 @@ class KISBroker:
     ) -> None:
         self._rest = rest
         self._state = state
-        self._exchange = resolve_exchange or (lambda _symbol: codec.UsExchange.NASDAQ)
+        # 기본값을 나스닥으로 두지 않는다 (Phase 4-1 ④-a). 그러면 NYSE 종목 주문이
+        # 조용히 틀린 거래소로 나간다. 주지 않으면 해석 시점에 시끄럽게 실패한다.
+        self._exchange = resolve_exchange or _require_exchange_resolver
         self._now = now or (lambda: datetime.now(UTC))
         self._unknown_miss_limit = unknown_miss_limit
         self._drift_limit = drift_limit

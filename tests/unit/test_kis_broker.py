@@ -17,7 +17,7 @@ import pytest
 from qus.adapters.broker.kis_broker import ExecutionEvent, ExecutionKind, KISBroker
 from qus.adapters.kis import codec
 from qus.adapters.store.sqlite_state import SqliteStateStore
-from qus.core.errors import BrokerError, OrderRejected, OrderStateUnknown
+from qus.core.errors import BrokerError, ConfigError, OrderRejected, OrderStateUnknown
 from qus.core.models import Order, OrderStatus, OrderType, Position, Side
 
 NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
@@ -62,6 +62,9 @@ def state(tmp_path: Path) -> SqliteStateStore:
 def make_broker(
     state: SqliteStateStore, rest: FakeRest, **kw: object
 ) -> tuple[KISBroker, FakeRest]:
+    # resolve_exchange 를 명시적으로 준다 (Phase 4-1 ④-a). 기본값 나스닥이 없어졌고,
+    # 주지 않으면 ConfigError 다 — 테스트도 실제 배선과 같은 규약을 따른다.
+    kw.setdefault("resolve_exchange", lambda _symbol: codec.UsExchange.NASDAQ)
     broker = KISBroker(
         rest=rest,  # type: ignore[arg-type]
         state=state,
@@ -371,3 +374,18 @@ async def test_cancel_unknown_order_raises(state: SqliteStateStore) -> None:
     broker, _ = make_broker(state, FakeRest())
     with pytest.raises(BrokerError):
         await broker.cancel("nope")
+
+
+async def test_resolve_exchange_를_안_주면_주문을_거부한다(state: SqliteStateStore) -> None:
+    """★ 기본값 나스닥으로 되돌아가지 않게 막는 가드 (Phase 4-1 ④-a).
+
+    예전에는 미주입 시 모든 심볼이 NASDAQ 으로 나갔다. NYSE 종목이면
+    `OVRS_EXCG_CD` 가 틀린 주문이 되므로 지금은 제출 전에 막는다.
+    """
+    broker = KISBroker(
+        rest=FakeRest(),  # type: ignore[arg-type]
+        state=state,
+        now=lambda: NOW,
+    )  # resolve_exchange 없음
+    with pytest.raises(ConfigError, match="resolve_exchange"):
+        await broker.submit(make_order())
