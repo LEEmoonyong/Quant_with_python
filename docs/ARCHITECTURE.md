@@ -587,6 +587,7 @@ graph LR
 | W1 | D1 리샘플 (주 마지막 거래일 마감 후) | 주간 마지막 거래일 D1 확정 후 |
 
 - `LiveEngine` 은 `BarSource` 포트만 알며 어느 구현인지 모른다(§4).
+- **M1~H1 은 정규장 틱만 집계한다** (D-015). `TickAggregatedBarSource(feed, calendar=...)` 에 `MarketCalendar` 를 주면 `[개장, 폐장)` 밖 틱을 버린다. 스위치는 `config/settings.yaml` 의 `market.session: regular|extended`. 워밍업 프리로드(`src/qus/cli.py` 의 `_make_warmup_preloader`)도 **같은 캘린더**를 받아 같은 술어(`src/qus/adapters/data/session.py` 의 `in_regular_session`)로 거른다.
 - **지연시간을 두는 이유**: 폐장 직후 벤더 일봉은 미확정이거나 수정 전 값일 수 있다. `config/settings.yaml` 의 `data.daily_bar_delay_min: 30`.
 - **D1 전략의 실행 타이밍**: 폐장 후 신호 발생 → 주문은 **다음 거래일 시가 부근** 제출. SimBroker의 "봉 t 신호 → 봉 t+1 시가 체결"(§9)과 정확히 일치한다.
 - D1 봉은 수정주가 기준. 분할·배당일에는 과거 봉 전체가 재조정되므로 `BarRepository.resync_adjusted(symbol)` 를 주 1회 실행한다.

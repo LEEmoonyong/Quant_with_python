@@ -375,3 +375,54 @@ quantstats unavailable, falling back  error='invalid command name "tcl_findLibra
 
 교훈: **폴백이 있는 코드는 "폴백으로 떨어졌다"를 감지하는 테스트가 없으면,
 폴백이 정상 경로가 되어도 아무도 모른다.**
+
+---
+
+## D-015. 장중 봉은 정규장 틱만 집계한다 — KIS_NOTES §4 를 실제로 구현
+
+`KIS_NOTES §4` 는 처음부터 "프리마켓/애프터마켓은 봉 집계에서 제외한다"고 적어
+두었지만 **코드에 없었다**(2026-07-25 확인). `src/qus/adapters/data/tick_bar_source.py`
+도 `src/qus/adapters/data/alpaca_feed.py` 도 세션을 보지 않았고, `MarketCalendar` 는
+`src/qus/adapters/data/scheduled_bar_source.py`(D1/W1 경로)에서만 쓰였다.
+
+**실측 증거**: AAPL 5m 워밍업 프리로드가 `2026-07-24T20:55Z`(=16:55 ET) 봉까지
+돌려줬다. 20:00Z(16:00 ET) 정규장 폐장 뒤의 애프터마켓 봉이다.
+
+**결정: 문서가 맞고 코드가 틀렸다. 필터를 구현한다.**
+
+시간외 체결은 얇고 갭이 많다. 그 위에서 계산된 장중 지표는 정규장 데이터로 돌린
+백테스트와 다른 값을 내고, 그러면 백테스트가 가리킨 파라미터가 실전으로 옮겨지지
+않는다 — **D-008 이 D1 에서 막은 것과 정확히 같은 발산이 M1~H1 에서 일어난다.**
+
+### 구현 규약
+
+| 항목 | 결정 |
+|---|---|
+| 술어 | `src/qus/adapters/data/session.py` 의 `in_regular_session(ts, calendar)` |
+| 경계 | **반열림 `[개장, 폐장)`** |
+| 스위치 | `config/settings.yaml` 의 `market.session: regular \| extended`, 기본 `regular` |
+| 켜는 방법 | `MarketCalendar` 를 **주입하면 필터 on**, 주지 않으면 off |
+| 소비처 | `TickAggregatedBarSource(calendar=...)` + `_make_warmup_preloader(calendar=...)` |
+
+- **왜 반열림인가**: 폐장 정각을 포함시키면 폐장 동시호가 체결 하나만 담긴 새 봉
+  (M5 라면 20:00~20:05)이 열리고, 그 얇은 봉이 신호를 낸다. 봉 버킷이 어디서나
+  `[ts, ts+tf)` 인 것과도 맞는다. 마지막 정규장 봉(19:55~20:00)은 타이머의
+  `force_close` 가 정상 마감한다.
+- **왜 캘린더 주입이 곧 스위치인가**: `include_extended_hours` 같은 별도 불리언을
+  두면 "캘린더는 줬는데 플래그가 꺼짐" 같은 조합이 생기고, 어느 쪽이 이겼는지
+  사고 후에 알게 된다 (D-005 의 취지). 노브는 하나다.
+- **왜 D1/W1 은 필터를 안 타는가**: 일봉의 `ts` 는 UTC 자정이라 정의상 세션 안에
+  있을 수 없다. 태우면 전멸한다. `_make_warmup_preloader` 는 `tf.is_intraday()`
+  일 때만 거른다.
+- **왜 프리로드도 같이 거르는가**: 워밍업 프리로드(Phase 4-1 ①)와 라이브 틱 집계가
+  갈리면, 지표의 워밍업 구간과 라이브 구간이 서로 다른 데이터로 계산된다.
+  `src/qus/cli.py` 의 `_build_paper` 가 **같은 캘린더 객체**를 둘 다에 넘긴다.
+- **리플레이는 필터를 끈다**: `tests/integration/test_symmetry.py` 는 캘린더를 주지
+  않는다. 대칭성 테스트의 봉은 이미 정규장 데이터이고, 여기에 캘린더를 끼우면
+  검증 대상이 아닌 것이 검증에 섞인다.
+- **조용히 버리지 않는다**: `TickAggregatedBarSource.extended_ticks_dropped` 로 세고,
+  장 안↔밖 전이에서만 로그를 한 줄 남긴다(틱마다 남기면 개장 전 몇 시간 동안
+  로그가 폭발한다).
+
+교훈: **문서에만 있고 코드에 없는 규칙은 규칙이 아니다.** §4 는 Phase 0 부터 있었고
+아무도 어기지 않는다고 믿었지만, 실제로는 한 번도 지켜진 적이 없었다.
