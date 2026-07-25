@@ -1,0 +1,409 @@
+"""로컬 대시보드 테스트 — 네트워크 벤더 없음, 실제 HTTP 왕복은 루프백으로.
+
+가장 중요한 검증은 기능이 아니라 **없어야 할 것이 없는지**다:
+주문 엔드포인트가 존재하지 않고, 비밀이 응답에 실리지 않으며, 리포트 서빙이
+디렉터리를 벗어나지 못한다.
+"""
+
+import json
+import threading
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from qus.config import Secrets
+from qus.core.errors import ConfigError
+from qus.core.models import Bar, Timeframe
+from qus.web import service
+from qus.web.server import DashboardServer, serve
+
+D = Decimal
+NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
+
+
+# ----------------------------------------------------------------------
+# 가짜들
+# ----------------------------------------------------------------------
+class FakeCalendar:
+    """고정 세션을 돌려주는 캘린더. `tests/fakes/fixed_calendar.py` 와 같은 취지."""
+
+    def is_trading_day(self, day) -> bool:  # noqa: ANN001
+        return day.weekday() < 5
+
+    def session_bounds(self, day):  # noqa: ANN001, ANN201
+        if day.weekday() >= 5:
+            return None
+        return (
+            datetime(day.year, day.month, day.day, 13, 30, tzinfo=UTC),
+            datetime(day.year, day.month, day.day, 20, 0, tzinfo=UTC),
+        )
+
+    def next_session_open(self, after: datetime) -> datetime:
+        return datetime(2026, 7, 27, 13, 30, tzinfo=UTC)
+
+    def previous_close(self, before: datetime) -> datetime:
+        return datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
+
+    def sessions_between(self, start, end):  # noqa: ANN001, ANN201
+        return []
+
+
+class FakeRepo:
+    """봉을 메모리에서 돌려주는 저장소."""
+
+    def __init__(self, bars: list[Bar] | None = None) -> None:
+        self._bars = bars or []
+
+    def load(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]:
+        return [b for b in self._bars if b.symbol == symbol and b.tf is tf]
+
+
+def make_bars(n: int = 60, symbol: str = "AAPL") -> list[Bar]:
+    """SMA 교차가 나는 톱니. 백테스트가 실제로 체결을 내야 검증이 의미를 갖는다."""
+    bars: list[Bar] = []
+    price = D("100")
+    for i in range(n):
+        step = D("2") if (i // 10) % 2 == 0 else D("-2")
+        open_, close = price, price + step
+        bars.append(
+            Bar(
+                symbol=symbol,
+                ts=datetime(2026, 1, 1, tzinfo=UTC).replace(day=1) + _days(i),
+                tf=Timeframe.D1,
+                open=open_,
+                high=max(open_, close) + D("0.5"),
+                low=min(open_, close) - D("0.5"),
+                close=close,
+                volume=D("1000"),
+            )
+        )
+        price = close
+    return bars
+
+
+def _days(n: int):  # noqa: ANN202
+    from datetime import timedelta
+
+    return timedelta(days=n)
+
+
+REGISTRY = {
+    "sma_cross": ("qus.core.strategy.sma_cross", "SmaCross"),
+    "macd_cross": ("qus.core.strategy.macd_cross", "MacdCross"),
+}
+
+#: `SimCosts.from_settings` 가 요구하는 최소 설정. 실제 값은 config/settings.yaml 에 있고,
+#: 여기서는 백테스트가 도는지만 보므로 형태만 맞춘다.
+SETTINGS = {
+    "costs": {
+        "commission_bps": 25.0,
+        "min_commission_usd": 0.0,
+        "sec_fee_bps": 0.206,
+        "taf_per_share_usd": 0.000166,
+        "slippage_bps_daily": 5.0,
+        "slippage_bps_intraday": 10.0,
+    }
+}
+
+
+@pytest.fixture
+def dashboard(tmp_path: Path) -> DashboardServer:
+    secrets = Secrets(
+        kis_env="paper",
+        live_trading_enabled=False,
+        data_dir=str(tmp_path / "data"),
+        state_db_path=str(tmp_path / "state.sqlite"),
+        kill_switch_file=str(tmp_path / "KILL"),
+    )
+    return DashboardServer(
+        secrets=secrets,
+        settings=SETTINGS,
+        registry=REGISTRY,
+        repo_factory=lambda: FakeRepo(make_bars()),
+        calendar=FakeCalendar(),
+        report_dir=tmp_path / "reports",
+        exchanges_path=Path("config/exchanges.yaml"),
+        universe_path=Path("config/universe.yaml"),
+        now=lambda: NOW,
+    )
+
+
+# ----------------------------------------------------------------------
+# ★ 안전 — 없어야 할 것이 없는지 ★
+# ----------------------------------------------------------------------
+def test_대시보드는_실브로커를_import_하지_않는다():
+    """★ 매매를 시작할 수 없어야 한다 (멈춤 지점 #2 우회 방지).
+
+    실브로커가 웹 계층에 들어오면 주문 경로가 한 줄이면 열린다. 그 전에 막는다.
+    (백테스트용 `SimBroker` 는 시뮬이라 무관하며 service 계층에만 있다.)
+    """
+    from qus.web import page, server, service
+
+    for module in (server, service, page):
+        source = Path(module.__file__).read_text(encoding="utf-8")
+        for forbidden in ("KISBroker", "kis_broker", "run_paper", "/api/paper/"):
+            assert forbidden not in source, (
+                f"{Path(module.__file__).name} 에 주문/세션 제어 흔적이 생겼다: {forbidden}"
+            )
+
+
+def test_POST_는_백테스트_하나뿐이다():
+    """라우터가 받는 POST 경로가 늘면 잡는다."""
+    from qus.web import server
+
+    source = Path(server.__file__).read_text(encoding="utf-8")
+    do_post = source.split("def do_POST")[1]
+    # do_POST 안에서 비교하는 경로 리터럴은 /api/backtest 하나여야 한다.
+    routes = {
+        line.split('"')[1]
+        for line in do_post.splitlines()
+        if 'route != "' in line or 'route == "' in line
+    }
+    assert routes == {"/api/backtest"}, f"POST 경로가 늘었다: {routes}"
+
+
+def test_유일한_POST_는_백테스트다(dashboard: DashboardServer, tmp_path: Path):
+    with running(dashboard) as base:
+        with pytest.raises(HTTPError) as exc:
+            post(f"{base}/api/orders", {})
+        assert exc.value.code == 404
+
+
+def test_설정_응답에_비밀_원문이_없다(dashboard: DashboardServer):
+    """마스킹된 값만 나가야 한다 (D-005, 규칙 8)."""
+    payload = dashboard.overview()
+    blob = json.dumps(payload, default=str)
+    # 실제 시크릿 문자열은 넣지 않고, 마스킹 표식이 있는지로 확인한다.
+    assert "***" in blob
+    for key in ("app_secret", "api_secret"):
+        for name, value in payload["config"].items():
+            if key in name and value:
+                assert value.startswith("***"), f"{name} 이 마스킹되지 않았다"
+
+
+# ----------------------------------------------------------------------
+# service 계층
+# ----------------------------------------------------------------------
+def test_게이트가_모드를_알려준다(dashboard: DashboardServer):
+    g = service.gates(dashboard.secrets)
+    assert g["kis_env"] == "paper"
+    assert g["live_trading_enabled"] is False
+    assert g["is_live"] is False  # 둘 다여야 실전이다
+    assert g["kill_switch_present"] is False
+
+
+def test_킬스위치_파일을_감지한다(dashboard: DashboardServer):
+    Path(dashboard.secrets.kill_switch_file).write_text("")
+    assert service.gates(dashboard.secrets)["kill_switch_present"] is True
+
+
+def test_시장_상태를_계산한다(dashboard: DashboardServer):
+    m = service.market(FakeCalendar(), NOW)  # 2026-07-24 18:00 UTC = 금요일 장중
+    assert m["is_trading_day"] is True
+    assert m["is_open_now"] is True
+
+    weekend = service.market(FakeCalendar(), datetime(2026, 7, 25, 18, 0, tzinfo=UTC))
+    assert weekend["is_trading_day"] is False
+    assert weekend["is_open_now"] is False
+
+
+def test_전략_목록에_파라미터_선언이_들어있다():
+    rows = service.strategies(REGISTRY)
+    names = [r["name"] for r in rows]
+    assert names == sorted(names)
+    sma = next(r for r in rows if r["name"] == "sma_cross")
+    assert {p["name"] for p in sma["params"]} >= {"fast", "slow", "stop_pct"}
+
+
+def test_전략_import_실패는_그_항목만_error(tmp_path: Path):
+    rows = service.strategies({"broken": ("qus.nope.missing", "Nope")})
+    assert "error" in rows[0]  # 목록 자체는 나온다
+
+
+def test_저장된_봉_목록(tmp_path: Path):
+    p = tmp_path / "parquet" / "AAPL" / "1d"
+    p.mkdir(parents=True)
+    (p / "2025.parquet").write_bytes(b"x" * 10)
+    (p / "2026.parquet").write_bytes(b"y" * 20)
+    rows = service.stored_data(tmp_path)
+    assert rows == [
+        {"symbol": "AAPL", "timeframe": "1d", "years": ["2025", "2026"], "files": 2, "bytes": 30}
+    ]
+
+
+def test_저장소가_없으면_빈_목록(tmp_path: Path):
+    assert service.stored_data(tmp_path / "nope") == []
+
+
+def test_스냅샷이_없으면_그렇게_보고한다(dashboard: DashboardServer):
+    pf = service.portfolio(dashboard.secrets.state_db_path)
+    assert pf["exists"] is False
+    assert pf["positions"] == []
+
+
+def test_Decimal_은_문자열로_직렬화된다():
+    """float 로 바꾸면 화면에 찍히는 돈에 부동소수 오차가 들어간다 (D-007)."""
+    blob = service.to_json({"cash": D("100000.05")}).decode()
+    assert '"100000.05"' in blob
+
+
+# ----------------------------------------------------------------------
+# 백테스트 (유일한 쓰기 동작)
+# ----------------------------------------------------------------------
+def test_백테스트가_돌고_리포트를_만든다(dashboard: DashboardServer):
+    r = dashboard.backtest(
+        {"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": {"fast": 3, "slow": 6}}
+    )
+    assert r["bars"] == 60
+    assert r["symbols"] == ["AAPL"]
+    assert r["fills"] > 0, "체결 0건이면 이 테스트가 아무것도 증명하지 않는다"
+    assert len(r["digest"]) == 16
+    assert (dashboard.report_dir / r["report"]).is_file()
+
+
+def test_백테스트_결과의_돈은_문자열이다(dashboard: DashboardServer):
+    r = dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+    blob = service.to_json(r).decode()
+    assert '"initial_cash": "100000"' in blob
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"symbol": "AAPL", "tf": "1d"}, "필수"),
+        ({"strategy": "sma_cross", "tf": "1d"}, "필수"),
+        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "99x"}, "타임프레임"),
+        ({"strategy": "nope", "symbol": "AAPL", "tf": "1d"}, "알 수 없는 전략"),
+        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "0"}, "cash"),
+        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "abc"}, "cash"),
+        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "from": "07/24"}, "날짜"),
+        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": []}, "params"),
+    ],
+)
+def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServer, body, message):
+    with pytest.raises(ConfigError, match=message):
+        dashboard.backtest(body)
+
+
+def test_저장된_봉이_없으면_안내한다(tmp_path: Path, dashboard: DashboardServer):
+    dashboard._repo = FakeRepo([])  # 빈 저장소
+    with pytest.raises(ConfigError, match="data sync"):
+        dashboard.backtest({"strategy": "sma_cross", "symbol": "ZZZZ", "tf": "1d"})
+
+
+# ----------------------------------------------------------------------
+# HTTP 왕복
+# ----------------------------------------------------------------------
+class running:
+    """포트 0 으로 띄우고 실제 주소를 돌려주는 컨텍스트 매니저."""
+
+    def __init__(self, dashboard: DashboardServer) -> None:
+        self._dash = dashboard
+
+    def __enter__(self) -> str:
+        self._httpd = serve(self._dash, host="127.0.0.1", port=0)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        host, port = self._httpd.server_address[0], self._httpd.server_address[1]
+        return f"http://{host}:{port}"
+
+    def __exit__(self, *exc: object) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+def get(url: str) -> object:
+    with urlopen(url, timeout=10) as res:  # noqa: S310 - 우리가 띄운 루프백 서버다
+        return json.loads(res.read().decode("utf-8"))
+
+
+def post(url: str, body: dict) -> object:
+    req = Request(  # noqa: S310 - 루프백
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=30) as res:  # noqa: S310
+        return json.loads(res.read().decode("utf-8"))
+
+
+def test_HTML_페이지가_뜬다(dashboard: DashboardServer):
+    with running(dashboard) as base, urlopen(f"{base}/", timeout=10) as res:  # noqa: S310
+        html = res.read().decode("utf-8")
+    assert "qus dashboard" in html
+    assert "주문 기능 없음" in html  # 화면에도 명시된다
+
+
+def test_읽기_API_들이_전부_응답한다(dashboard: DashboardServer):
+    with running(dashboard) as base:
+        for path in (
+            "/api/overview",
+            "/api/strategies",
+            "/api/exchanges",
+            "/api/universe",
+            "/api/data",
+            "/api/portfolio",
+            "/api/orders",
+            "/api/fills",
+            "/api/reports",
+        ):
+            payload = get(f"{base}{path}")
+            assert payload is not None, path
+
+
+def test_백테스트_HTTP_왕복(dashboard: DashboardServer):
+    with running(dashboard) as base:
+        r = post(
+            f"{base}/api/backtest",
+            {
+                "strategy": "sma_cross",
+                "symbol": "AAPL",
+                "tf": "1d",
+                "params": {"fast": 3, "slow": 6},
+            },
+        )
+        assert r["fills"] > 0
+        # 만들어진 리포트를 그대로 받아올 수 있어야 한다
+        with urlopen(f"{base}/reports/{r['report']}", timeout=10) as res:  # noqa: S310
+            assert b"<html" in res.read()[:400].lower()
+
+
+def test_잘못된_요청은_400(dashboard: DashboardServer):
+    with running(dashboard) as base:
+        with pytest.raises(HTTPError) as exc:
+            post(f"{base}/api/backtest", {"symbol": "AAPL"})
+        assert exc.value.code == 400
+
+
+def test_없는_경로는_404(dashboard: DashboardServer):
+    with running(dashboard) as base:
+        with pytest.raises(HTTPError) as exc:
+            get(f"{base}/api/nope")
+        assert exc.value.code == 404
+
+
+def test_리포트_경로_탈출을_막는다(dashboard: DashboardServer, tmp_path: Path):
+    """`..` 로 리포트 디렉터리 밖 파일을 읽을 수 없어야 한다."""
+    secret = tmp_path / "secret.html"
+    secret.write_text("<html>should not be served</html>", encoding="utf-8")
+    dashboard.report_dir.mkdir(parents=True, exist_ok=True)
+
+    with running(dashboard) as base:
+        with pytest.raises(HTTPError) as exc:
+            urlopen(f"{base}/reports/..%2Fsecret.html", timeout=10)  # noqa: S310
+        assert exc.value.code in (403, 404)
+
+
+def test_html_이_아닌_파일은_서빙하지_않는다(dashboard: DashboardServer):
+    dashboard.report_dir.mkdir(parents=True, exist_ok=True)
+    (dashboard.report_dir / "notes.txt").write_text("x", encoding="utf-8")
+    with running(dashboard) as base:
+        with pytest.raises(HTTPError) as exc:
+            urlopen(f"{base}/reports/notes.txt", timeout=10)  # noqa: S310
+        assert exc.value.code == 404

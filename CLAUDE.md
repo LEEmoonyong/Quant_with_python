@@ -59,6 +59,7 @@ uv run python -m qus.cli backtest --strategy sma_cross --symbol AAPL --tf 1d
 uv run python -m qus.cli paper    --strategy sma_cross --symbols AAPL,MSFT --tf 5m
 uv run python -m qus.cli live     --strategy sma_cross --symbols AAPL --tf 1d   # 확인 프롬프트 있음
 uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
+uv run python -m qus.cli web                                   # 로컬 대시보드 (읽기 전용 + 백테스트)
 ```
 
 ## 5. 기술 스택 (확정)

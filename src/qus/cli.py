@@ -57,6 +57,10 @@ DEFAULT_START = datetime(2015, 1, 1, tzinfo=UTC)
 #: 타임프레임 → 그 타임프레임을 담당하는 벤더 설정 키 (D-009).
 VendorFactory = Callable[[Timeframe], BarVendor]
 
+#: 대시보드 기본 바인딩. **localhost 고정이 기본값이다** — 계좌 상태가 보이는 화면이다.
+WEB_DEFAULT_HOST = "127.0.0.1"
+WEB_DEFAULT_PORT = 8765
+
 
 @dataclass(frozen=True)
 class CliContext:
@@ -169,6 +173,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     paper.add_argument(
         "--param", action="append", default=[], metavar="KEY=VALUE", help="전략 파라미터"
+    )
+
+    web = commands.add_parser(
+        "web",
+        help="로컬 대시보드를 띄운다 (읽기 전용 + 백테스트. 주문 기능 없음)",
+    )
+    web.add_argument(
+        "--host", default=WEB_DEFAULT_HOST, help=f"바인딩 주소 (기본 {WEB_DEFAULT_HOST})"
+    )
+    web.add_argument(
+        "--port", type=int, default=WEB_DEFAULT_PORT, help=f"포트 (기본 {WEB_DEFAULT_PORT})"
+    )
+    web.add_argument(
+        "--report",
+        type=Path,
+        default=Path("./reports"),
+        help="리포트 디렉터리 (기본: ./reports)",
     )
 
     data = commands.add_parser("data", help="시세 데이터 수집·점검")
@@ -927,6 +948,64 @@ def _acquire_single_instance(lock: Path) -> None:
     lock.write_text(str(os.getpid()))
 
 
+def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
+    """로컬 대시보드. **주문 기능이 없다** — 읽기 전용 + 백테스트뿐이다.
+
+    페이퍼/실전 세션 시작은 일부러 넣지 않았다. 버튼 하나로 매매가 시작되는 경로를
+    만들면 멈춤 지점 #2(첫 실주문 승인)가 우회된다 (`qus.web` 패키지 docstring).
+    """
+    from qus.adapters.calendar.pmc_calendar import PmcCalendar
+    from qus.exchanges import DEFAULT_EXCHANGES_PATH
+    from qus.universe import DEFAULT_UNIVERSE_PATH
+    from qus.web.server import DashboardServer, serve
+
+    secrets = Secrets()
+    dashboard = DashboardServer(
+        secrets=secrets,
+        settings=dict(ctx.settings),
+        registry=_STRATEGIES,
+        # 저장소는 대시보드가 **처음 필요할 때** 연다. 띄우는 것만으로 DuckDB 를
+        # 잡으면 실행 중인 페이퍼 세션과 파일 락이 충돌한다.
+        repo_factory=lambda: ctx.repo,
+        calendar=PmcCalendar(),
+        report_dir=args.report,
+        exchanges_path=DEFAULT_EXCHANGES_PATH,
+        universe_path=DEFAULT_UNIVERSE_PATH,
+        now=ctx.now,
+    )
+    httpd = serve(dashboard, host=args.host, port=args.port)
+    # server_address 는 IPv4/IPv6 에 따라 타입이 갈린다. 표시용으로 문자열 고정.
+    host, port = str(httpd.server_address[0]), httpd.server_address[1]
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        # 계좌 상태·설정이 보이는 화면이다. 굳이 열었다면 알고 있어야 한다.
+        log.warning("dashboard bound to a non-local address", host=args.host)
+
+    ctx.out.write(
+        "\n".join(
+            [
+                f"dashboard  http://{host}:{port}",
+                "  읽기 전용 + 백테스트. 주문 기능 없음 (세션 시작은 `cli paper`).",
+                f"  리포트 디렉터리: {args.report}",
+                "  멈추려면 Ctrl+C.",
+                "",
+            ]
+        )
+    )
+    ctx.out.flush()
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        log.info("dashboard interrupted by user")
+        ctx.out.write("\n대시보드를 종료했습니다 (Ctrl+C).\n")
+        ctx.out.flush()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    return 0
+
+
 def _cmd_paper(args: argparse.Namespace, ctx: CliContext) -> int:
     secrets = Secrets()
     lock = Path(secrets.data_dir) / "paper.lock"
@@ -983,6 +1062,8 @@ def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None)
             return _cmd_backtest(args, ctx)
         if args.command == "paper":
             return _cmd_paper(args, ctx)
+        if args.command == "web":
+            return _cmd_web(args, ctx)
         if args.command == "data" and args.data_command == "sync":
             return _cmd_data_sync(args, ctx)
     except QusError as exc:

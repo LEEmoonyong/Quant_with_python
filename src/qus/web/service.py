@@ -1,0 +1,453 @@
+"""대시보드가 보여줄 데이터를 모으는 계층.
+
+**HTTP 를 모른다.** 전부 평범한 함수이고 dict 를 돌려주므로, 서버를 띄우지 않고
+단위 테스트로 검증할 수 있다. `server.py` 는 이 함수들을 JSON 으로 감싸기만 한다.
+
+읽기 전용이 원칙이다. 예외는 `run_backtest` 하나이며, 그것도 저장된 봉을 읽어
+리포트 HTML 을 쓰는 것이 전부다 (주문 경로는 어디에도 없다 — 패키지 docstring).
+"""
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import structlog
+
+from qus.config import Secrets, describe
+from qus.core.errors import ConfigError, QusError
+from qus.core.models import Timeframe
+
+log = structlog.get_logger(__name__)
+
+#: 리포트 목록·상세에서 한 번에 보여줄 최대 개수. 화면이 끝없이 길어지지 않게.
+_MAX_ROWS = 200
+
+
+# ----------------------------------------------------------------------
+# JSON 직렬화
+# ----------------------------------------------------------------------
+def _default(obj: object) -> object:
+    """`Decimal`·`datetime` 을 JSON 이 아는 형태로.
+
+    **`Decimal` 은 문자열로 보낸다.** float 로 바꾸면 화면에 찍히는 돈에 이진
+    부동소수 오차가 들어간다 (D-007). 브라우저는 표시만 하므로 문자열로 충분하다.
+    """
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, set | frozenset):
+        return sorted(str(x) for x in obj)
+    raise TypeError(f"JSON 으로 바꿀 수 없는 타입: {type(obj).__name__}")
+
+
+def to_json(payload: object) -> bytes:
+    """UTF-8 JSON 바이트. 한글을 이스케이프하지 않는다."""
+    return json.dumps(payload, default=_default, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+# ----------------------------------------------------------------------
+# 상태 — 안전 게이트 / 시장 / 설정
+# ----------------------------------------------------------------------
+def gates(secrets: Secrets) -> dict[str, Any]:
+    """안전 게이트 현황. **대시보드에서 가장 먼저 보여야 할 것.**
+
+    "지금 어떤 모드로 돌고 있는가"를 모르는 상태를 만들지 않는다 (D-005).
+    """
+    kill = Path(secrets.kill_switch_file)
+    lock = Path(secrets.data_dir) / "paper.lock"
+    lock_pid: int | None = None
+    if lock.exists():
+        try:
+            lock_pid = int(lock.read_text().strip())
+        except (ValueError, OSError):
+            lock_pid = -1
+
+    return {
+        "kis_env": secrets.kis_env,
+        "live_trading_enabled": secrets.live_trading_enabled,
+        # 실계좌 진입 여부를 한 줄로. 둘 다여야 실전이다 (규칙 6).
+        "is_live": secrets.kis_env == "live" and secrets.live_trading_enabled,
+        "kill_switch_file": str(kill),
+        "kill_switch_present": kill.exists(),
+        "paper_lock_present": lock.exists(),
+        "paper_lock_pid": lock_pid,
+        "rate_limit_per_sec": secrets.kis_rate_limit_per_sec,
+        "ws_max_subscriptions": secrets.kis_ws_max_subscriptions,
+        "alpaca_data_feed": secrets.alpaca_data_feed,
+    }
+
+
+def effective_config(secrets: Secrets) -> dict[str, str]:
+    """마스킹된 유효 설정 전체 (D-005). 비밀 원문은 절대 나가지 않는다."""
+    return describe(secrets)
+
+
+def market(calendar: object, now: datetime | None = None) -> dict[str, Any]:
+    """정규장 개폐 상태. 왜 신호가 안 나는지를 화면에서 바로 알 수 있게 한다.
+
+    `calendar` 를 느슨하게 받는 이유: `MarketCalendar` 포트를 만족하면 무엇이든
+    되고, 테스트는 가짜 캘린더를 넣는다.
+    """
+    moment = now or datetime.now(UTC)
+    today = moment.date()
+    is_trading = bool(calendar.is_trading_day(today))  # type: ignore[attr-defined]
+    bounds = calendar.session_bounds(today) if is_trading else None  # type: ignore[attr-defined]
+
+    open_now = False
+    if bounds is not None:
+        open_now = bounds[0] <= moment < bounds[1]
+
+    payload: dict[str, Any] = {
+        "now": moment,
+        "is_trading_day": is_trading,
+        "session_open": bounds[0] if bounds else None,
+        "session_close": bounds[1] if bounds else None,
+        "is_open_now": open_now,
+    }
+    try:
+        payload["next_open"] = calendar.next_session_open(moment)  # type: ignore[attr-defined]
+    except QusError as exc:  # 캘린더 범위를 벗어난 경우 등
+        payload["next_open"] = None
+        payload["next_open_error"] = str(exc)
+    return payload
+
+
+# ----------------------------------------------------------------------
+# 전략 / 거래소 / 유니버스
+# ----------------------------------------------------------------------
+def strategies(registry: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+    """등록된 전략과 파라미터 선언.
+
+    `param_specs` 를 그대로 보여주므로 "이 전략에 어떤 값을 줄 수 있나"를
+    코드를 열지 않고 알 수 있다. import 실패는 그 전략만 error 로 표시하고 넘어간다
+    — 하나가 깨져도 화면 전체가 죽지 않게.
+    """
+    import importlib
+
+    out: list[dict[str, Any]] = []
+    for name in sorted(registry):
+        module_path, cls_name = registry[name]
+        entry: dict[str, Any] = {"name": name, "module": module_path, "class": cls_name}
+        try:
+            cls = getattr(importlib.import_module(module_path), cls_name)
+            entry["params"] = [
+                {
+                    "name": spec.name,
+                    "type": spec.kind.__name__,
+                    "default": spec.default,
+                    "required": spec.required,
+                }
+                for spec in cls.param_specs
+            ]
+        except Exception as exc:  # noqa: BLE001 — 한 전략이 깨져도 목록은 나와야 한다
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+        out.append(entry)
+    return out
+
+
+def exchanges(path: str | Path) -> dict[str, Any]:
+    """심볼→거래소 매핑 요약 (④-a).
+
+    매핑에 없는 심볼은 주문이 거부되므로, "무엇이 거래 가능한가"가 곧 이 목록이다.
+    """
+    from qus.exchanges import load_exchange_map
+
+    try:
+        mapping = load_exchange_map(path)
+    except ConfigError as exc:
+        return {"error": str(exc), "total": 0, "by_exchange": {}}
+
+    by_exchange: dict[str, list[str]] = {}
+    for symbol, exchange in mapping.items():
+        by_exchange.setdefault(exchange.value, []).append(symbol)
+    return {
+        "total": len(mapping),
+        "by_exchange": {k: sorted(v) for k, v in sorted(by_exchange.items())},
+    }
+
+
+def universe(path: str | Path) -> dict[str, Any]:
+    """유니버스 그룹별 심볼 수 (스캔 대상. 주문 가능 목록과 다르다)."""
+    from qus.universe import load_universe
+
+    try:
+        uni = load_universe(path)
+    except ConfigError as exc:
+        return {"error": str(exc), "groups": {}}
+    return {"groups": {g: len(uni.symbols(g)) for g in uni.groups()}}
+
+
+# ----------------------------------------------------------------------
+# 저장된 봉 / 리포트
+# ----------------------------------------------------------------------
+def stored_data(data_dir: str | Path) -> list[dict[str, Any]]:
+    """로컬에 저장된 봉 현황. `data/parquet/{symbol}/{tf}/{yyyy}.parquet` 를 훑는다.
+
+    DuckDB 를 열지 않는다 — 대시보드 새로고침 때마다 DB 파일을 잡으면 실행 중인
+    세션과 락이 충돌한다(`cli.py` 의 지연 로딩과 같은 이유).
+    """
+    root = Path(data_dir) / "parquet"
+    if not root.is_dir():
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for symbol_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        for tf_dir in sorted(p for p in symbol_dir.iterdir() if p.is_dir()):
+            files = sorted(tf_dir.glob("*.parquet"))
+            if not files:
+                continue
+            years = sorted(f.stem for f in files)
+            rows.append(
+                {
+                    "symbol": symbol_dir.name,
+                    "timeframe": tf_dir.name,
+                    "years": years,
+                    "files": len(files),
+                    "bytes": sum(f.stat().st_size for f in files),
+                }
+            )
+    return rows
+
+
+def reports(report_dir: str | Path) -> list[dict[str, Any]]:
+    """생성된 리포트 HTML 목록 (최신순)."""
+    root = Path(report_dir)
+    if not root.is_dir():
+        return []
+    rows: list[dict[str, Any]] = [
+        {
+            "name": f.name,
+            "bytes": f.stat().st_size,
+            "modified": datetime.fromtimestamp(f.stat().st_mtime, tz=UTC),
+        }
+        for f in root.glob("*.html")
+    ]
+    rows.sort(key=lambda r: r["modified"], reverse=True)
+    return rows[:_MAX_ROWS]
+
+
+# ----------------------------------------------------------------------
+# 계좌 상태 (엔진 스냅샷 · 주문 · 체결)
+# ----------------------------------------------------------------------
+def portfolio(state_path: str | Path) -> dict[str, Any]:
+    """엔진이 마지막으로 저장한 스냅샷 (SPEC N4).
+
+    **브로커에 조회하지 않는다.** 여기 보이는 것은 "우리 엔진이 아는 상태"이며,
+    KIS 잔고와의 대조는 세션의 reconcile 이 한다. 둘을 섞으면 화면의 숫자가
+    어느 쪽 것인지 알 수 없게 된다.
+    """
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+
+    path = Path(state_path)
+    if not path.exists():
+        return {"exists": False, "positions": []}
+
+    store = SqliteStateStore(path)
+    try:
+        snap = store.load_snapshot("live_engine")
+        if snap is None:
+            return {"exists": True, "snapshot": False, "positions": []}
+        raw = snap.get("positions")
+        stored: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        positions = [
+            {
+                "symbol": symbol,
+                "qty": data.get("qty"),
+                "avg_price": data.get("avg_price"),
+                "opened_at": data.get("opened_at"),
+            }
+            for symbol, data in sorted(stored.items())
+            if isinstance(data, dict)
+        ]
+        return {
+            "exists": True,
+            "snapshot": True,
+            "cash_usd": snap.get("cash_usd"),
+            "realized_pnl": snap.get("realized_pnl"),
+            "positions": positions,
+        }
+    finally:
+        store.close()
+
+
+def orders(state_path: str | Path) -> dict[str, Any]:
+    """미체결·UNKNOWN 주문. **UNKNOWN 이 있으면 그 심볼은 신규 주문이 막혀 있다**
+    (ARCHITECTURE §7) — 화면에서 바로 보여야 하는 정보다."""
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+
+    path = Path(state_path)
+    if not path.exists():
+        return {"exists": False, "open": [], "unknown": []}
+
+    store = SqliteStateStore(path)
+    try:
+        return {
+            "exists": True,
+            "open": [_order_row(o) for o in store.open_orders()[:_MAX_ROWS]],
+            "unknown": [_order_row(o) for o in store.unknown_orders()[:_MAX_ROWS]],
+        }
+    finally:
+        store.close()
+
+
+def fills(state_path: str | Path, symbol: str | None = None) -> list[dict[str, Any]]:
+    """기록된 체결 (최근 것부터)."""
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+
+    path = Path(state_path)
+    if not path.exists():
+        return []
+
+    store = SqliteStateStore(path)
+    try:
+        rows = [
+            {
+                "ts": f.ts,
+                "symbol": f.symbol,
+                "side": f.side.value,
+                "qty": f.qty,
+                "price": f.price,
+                "fee": f.fee,
+                "client_order_id": f.client_order_id,
+            }
+            for f in store.fills(symbol)
+        ]
+    finally:
+        store.close()
+    rows.sort(key=lambda r: r["ts"], reverse=True)
+    return rows[:_MAX_ROWS]
+
+
+def _order_row(order: object) -> dict[str, Any]:
+    return {
+        "client_order_id": order.client_order_id,  # type: ignore[attr-defined]
+        "symbol": order.symbol,  # type: ignore[attr-defined]
+        "side": order.side.value,  # type: ignore[attr-defined]
+        "qty": order.qty,  # type: ignore[attr-defined]
+        "type": order.type.value,  # type: ignore[attr-defined]
+        "status": order.status.value,  # type: ignore[attr-defined]
+        "limit_price": order.limit_price,  # type: ignore[attr-defined]
+        "created_at": order.created_at,  # type: ignore[attr-defined]
+        "broker_order_id": order.broker_order_id,  # type: ignore[attr-defined]
+    }
+
+
+# ----------------------------------------------------------------------
+# 백테스트 (유일하게 무언가를 만드는 동작)
+# ----------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class BacktestRequest:
+    """대시보드가 받은 백테스트 요청. 문자열 파싱은 서버 계층이 끝낸 뒤 여기 온다."""
+
+    strategy: str
+    symbol: str
+    tf: Timeframe
+    cash: Decimal
+    params: dict[str, object]
+    start: datetime | None = None
+    end: datetime | None = None
+
+
+def run_backtest(
+    request: BacktestRequest,
+    *,
+    repo: object,
+    settings: dict[str, Any],
+    registry: dict[str, tuple[str, str]],
+    report_dir: str | Path,
+    now: datetime,
+) -> dict[str, Any]:
+    """저장된 봉으로 백테스트를 돌리고 지표 + 리포트 경로를 돌려준다.
+
+    **`cli._cmd_backtest` 와 같은 엔진·같은 체결 모델을 쓴다** (D-012 의 취지).
+    화면용으로 따로 계산하지 않는다 — 그러면 CLI 와 대시보드의 숫자가 갈린다.
+    """
+    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+    from qus.adapters.indicators.numpy_set import NumpyIndicators
+    from qus.core.clock import ensure_utc, floor_to_timeframe
+    from qus.engine.backtest import BacktestEngine
+    from qus.research.report import build_metrics, render_html
+
+    if request.strategy not in registry:
+        raise ConfigError(
+            f"알 수 없는 전략이다: {request.strategy!r} ({' | '.join(sorted(registry))})"
+        )
+
+    start = request.start or datetime(1970, 1, 1, tzinfo=UTC)
+    # 진행 중인 봉은 넣지 않는다 (규칙 5). CLI 와 같은 규약.
+    end = request.end or floor_to_timeframe(ensure_utc(now), request.tf)
+
+    bars = repo.load(request.symbol, request.tf, start, end)  # type: ignore[attr-defined]
+    if not bars:
+        raise ConfigError(
+            f"저장된 봉이 없다: {request.symbol} {request.tf.value} "
+            f"{start.date()}~{end.date()} (먼저 `data sync` 로 수집할 것)"
+        )
+
+    import importlib
+
+    module_path, cls_name = registry[request.strategy]
+    strategy_cls = getattr(importlib.import_module(module_path), cls_name)
+    strategy = strategy_cls(params=request.params, timeframe=request.tf)
+
+    result = BacktestEngine(
+        strategy,
+        SimBroker(costs=SimCosts.from_settings(settings)),
+        NumpyIndicators(),
+        initial_cash=request.cash,
+    ).run(bars)
+
+    metrics = build_metrics(result)
+    out_dir = Path(report_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{request.symbol}_{request.strategy}_{request.tf.value}.html"
+    html = render_html(result, metrics, out_dir / filename)
+
+    log.info(
+        "dashboard backtest",
+        strategy=request.strategy,
+        symbol=request.symbol,
+        tf=request.tf.value,
+        bars=len(bars),
+        fills=result.fill_count,
+        digest=result.digest(),
+    )
+    return {
+        "strategy": result.strategy,
+        "symbols": list(result.symbols),
+        "timeframe": request.tf.value,
+        "bars": len(bars),
+        "start": bars[0].ts,
+        "end": bars[-1].ts,
+        "initial_cash": result.initial_cash,
+        "final_equity": result.final_equity,
+        "total_return_pct": result.total_return_pct,
+        "realized_pnl": result.realized_pnl,
+        "fills": result.fill_count,
+        "rejections": len(result.rejections),
+        "digest": result.digest(),
+        # 통계는 float 다 (D-007). 표시용이라 그대로 보낸다.
+        "cagr": metrics.cagr,
+        "sharpe": metrics.sharpe,
+        "max_drawdown": metrics.max_drawdown,
+        "win_rate": metrics.win_rate,
+        "trade_count": metrics.trade_count,
+        "report": html.name,
+        "rejection_rules": _count_rules(result.rejections),
+    }
+
+
+def _count_rules(rejections: object) -> dict[str, int]:
+    """거부 사유별 개수. 조용히 버리지 않는다 (D-006)."""
+    counts: dict[str, int] = {}
+    for r in rejections:  # type: ignore[attr-defined]
+        counts[r.rule] = counts.get(r.rule, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
