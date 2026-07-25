@@ -273,6 +273,79 @@ async def test_preloader_skips_when_no_warmup() -> None:
     assert vendor.calls == []  # 조회조차 하지 않는다
 
 
+async def test_preloader_drops_extended_hours_bars() -> None:
+    """프리로드도 라이브와 같은 편에 서야 한다 (KIS_NOTES §4).
+
+    라이브 틱 집계는 정규장만 담는데 프리로드가 시간외 봉을 섞으면, 워밍업
+    구간과 라이브 구간이 서로 다른 데이터로 지표를 계산한다.
+    """
+    from tests.fakes.fixed_calendar import FixedCalendar
+
+    now = datetime(2026, 7, 24, 21, 0, tzinfo=UTC)  # 금요일 애프터마켓
+    # 12:00~20:55 UTC 를 5분 간격으로 채운다 — 프리마켓·정규장·애프터마켓이 섞인다.
+    start = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
+    series = [make_bar(start + timedelta(minutes=5 * i), str(100 + i)) for i in range(108)]
+    vendor = ClosableFakeVendor(series)
+
+    preload = _make_warmup_preloader(
+        vendor,
+        "AAPL",
+        Timeframe.M5,
+        warmup=4,
+        buffer=10,
+        now_fn=lambda: now,
+        calendar=FixedCalendar(),
+    )
+    bars = await preload()
+
+    assert len(bars) == 14
+    # 정규장 [13:30, 20:00) 안의 마지막 14봉 = 18:50 ~ 19:55
+    assert bars[0].ts == datetime(2026, 7, 24, 18, 50, tzinfo=UTC)
+    assert bars[-1].ts == datetime(2026, 7, 24, 19, 55, tzinfo=UTC)
+
+
+async def test_preloader_does_not_filter_daily_bars() -> None:
+    """D1 봉의 ts 는 UTC 자정이라 세션 안에 있을 수 없다. 필터를 태우면 전멸한다."""
+    from tests.fakes.fixed_calendar import FixedCalendar
+
+    now = datetime(2026, 7, 24, 21, 0, tzinfo=UTC)
+    series = [
+        make_bar(
+            datetime(2026, 7, 24, tzinfo=UTC) - timedelta(days=30 - i),
+            str(100 + i),
+            tf=Timeframe.D1,
+        )
+        for i in range(30)
+    ]
+    vendor = ClosableFakeVendor(series)
+
+    preload = _make_warmup_preloader(
+        vendor,
+        "AAPL",
+        Timeframe.D1,
+        warmup=4,
+        buffer=10,
+        now_fn=lambda: now,
+        calendar=FixedCalendar(),
+    )
+
+    assert len(await preload()) == 14
+
+
+async def test_preloader_without_calendar_keeps_every_bar() -> None:
+    now = datetime(2026, 7, 24, 21, 0, tzinfo=UTC)
+    start = datetime(2026, 7, 24, 12, 0, tzinfo=UTC)
+    series = [make_bar(start + timedelta(minutes=5 * i), str(100 + i)) for i in range(108)]
+    vendor = ClosableFakeVendor(series)
+
+    preload = _make_warmup_preloader(
+        vendor, "AAPL", Timeframe.M5, warmup=4, buffer=10, now_fn=lambda: now
+    )
+    bars = await preload()
+
+    assert bars == series[-14:]
+
+
 async def test_preloader_queries_expected_window() -> None:
     now = datetime(2026, 7, 24, 20, 0, tzinfo=UTC)
     vendor = ClosableFakeVendor([])

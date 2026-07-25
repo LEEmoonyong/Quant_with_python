@@ -15,6 +15,7 @@
 두 군데 있으면 어느 쪽이 적용됐는지 사고 후에 알게 된다.
 """
 
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -149,6 +150,30 @@ def load_risk_limits(settings: dict[str, Any]) -> RiskLimits:
         require_stop_loss=bool(_require(risk, "require_stop_loss", "risk")),
         max_order_notional_usd=Decimal(str(_require(risk, "max_order_notional_usd", "risk"))),
     )
+
+
+def load_market_session(settings: Mapping[str, Any]) -> Literal["regular", "extended"]:
+    """`market.session` 을 읽는다 (KIS_NOTES §4).
+
+    **기본은 `regular`.** 섹션이나 키가 없어도 시간외가 새어 들어오지 않는다 —
+    설정 누락이 데이터 정책을 바꾸면 안 된다. `extended` 는 프리마켓/애프터마켓
+    체결까지 장중 봉에 넣겠다는 명시적 선택이며, 저장된 정규장 데이터로 돌린
+    백테스트와 라이브가 달라진다는 뜻이기도 하다 (D-008).
+    """
+    market = settings.get("market")
+    raw = market.get("session", "regular") if isinstance(market, dict) else "regular"
+    if raw == "regular":
+        return "regular"
+    if raw == "extended":
+        return "extended"
+    raise ConfigError(f"market.session 은 'regular' 또는 'extended' 여야 한다: {raw!r}")
+
+
+def load_calendar_exchange(settings: Mapping[str, Any]) -> str:
+    """`market.calendar` 거래소 코드. 기본 `XNYS` (D-002)."""
+    market = settings.get("market")
+    exchange = market.get("calendar", "XNYS") if isinstance(market, dict) else "XNYS"
+    return str(exchange)
 
 
 def mask(name: str, value: object) -> str:

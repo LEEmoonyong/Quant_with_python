@@ -36,11 +36,12 @@ from typing import Any, TextIO
 import structlog
 import yaml
 
+from qus.adapters.data.session import in_regular_session
 from qus.config import Secrets, describe, load_yaml
 from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
 from qus.core.errors import ConfigError, QusError
 from qus.core.models import Bar, Timeframe
-from qus.core.ports import BarRepository, BarVendor
+from qus.core.ports import BarRepository, BarVendor, MarketCalendar
 from qus.core.strategy.base import Strategy
 
 log = structlog.get_logger(__name__)
@@ -642,12 +643,19 @@ def _make_warmup_preloader(
     *,
     buffer: int = _WARMUP_BUFFER,
     now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+    calendar: MarketCalendar | None = None,
 ) -> Callable[[], Awaitable[list[Bar]]]:
     """`run_paper(preload=...)` 에 넣을 워밍업 조회 콜백을 만든다 (Phase 4-1 ①).
 
     최근 `warmup + buffer` 개 마감 봉을 벤더에서 받아 돌려준다. 워밍업이 필요 없는
     전략(`warmup <= 0`)이면 조회 없이 빈 리스트다. 일회용 벤더이므로 조회 뒤 닫는다.
+
+    `calendar` 를 주면 **장중 타임프레임에 한해** 정규장 밖 봉을 버린다
+    (KIS_NOTES §4). 라이브 틱 집계와 같은 술어를 써야 워밍업 구간과 라이브
+    구간이 같은 데이터로 지표를 계산한다. D1/W1 은 봉 ts 가 UTC 자정이라
+    정의상 세션 안에 있을 수 없으므로 필터를 태우지 않는다.
     """
+    filter_session = calendar is not None and tf.is_intraday()
 
     async def preload() -> list[Bar]:
         if warmup <= 0:
@@ -661,6 +669,10 @@ def _make_warmup_preloader(
             aclose = getattr(vendor, "aclose", None)
             if callable(aclose):
                 await aclose()
+        if filter_session:
+            assert calendar is not None  # filter_session 이 이미 보장한다
+            # 슬라이스 **전에** 거른다. 나중에 거르면 need 개를 못 채운다.
+            bars = [b for b in bars if in_regular_session(b.ts, calendar)]
         return bars[-need:] if len(bars) > need else bars
 
     return preload
@@ -674,6 +686,7 @@ def _build_paper(
     시세는 Alpaca(KIS HDFSCNT0 은 모의 미지원, §20), 주문·잔고·체결통보는 KIS 모의 도메인.
     """
     from qus.adapters.broker.kis_broker import KISBroker
+    from qus.adapters.calendar.pmc_calendar import PmcCalendar
     from qus.adapters.data.alpaca_feed import AlpacaFeed
     from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
     from qus.adapters.data.vendor_rest import AlpacaVendor
@@ -683,7 +696,7 @@ def _build_paper(
     from qus.adapters.kis.rest import KisRestClient
     from qus.adapters.kis.ws import KisWsClient
     from qus.adapters.store.sqlite_state import SqliteStateStore
-    from qus.config import load_risk_limits
+    from qus.config import load_calendar_exchange, load_market_session, load_risk_limits
     from qus.core.risk import RiskManager
     from qus.engine.live import LiveEngine
     from qus.engine.paper import EXEC_TR_ID
@@ -726,10 +739,17 @@ def _build_paper(
     )
     broker = KISBroker(rest=rest, state=state)
 
+    # 정규장 필터 (KIS_NOTES §4). `market.session: regular` 이면 캘린더를 만들어
+    # **틱 집계와 워밍업 프리로드 양쪽에 같은 것을 넘긴다.** 두 경로가 갈리면
+    # 워밍업 구간과 라이브 구간이 서로 다른 데이터로 지표를 계산한다.
+    session_calendar: MarketCalendar | None = None
+    if load_market_session(settings) == "regular":
+        session_calendar = PmcCalendar(load_calendar_exchange(settings))
+
     feed = AlpacaFeed(
         secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
     )
-    bar_source = TickAggregatedBarSource(feed)
+    bar_source = TickAggregatedBarSource(feed, calendar=session_calendar)
 
     approval = ApprovalManager(
         base_url=rest_base, app_key=secrets.app_key, app_secret=secrets.app_secret
@@ -760,7 +780,13 @@ def _build_paper(
     warmup_vendor = AlpacaVendor(
         secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
     )
-    preload = _make_warmup_preloader(warmup_vendor, args.symbols[0], args.tf, strategy.warmup_bars)
+    preload = _make_warmup_preloader(
+        warmup_vendor,
+        args.symbols[0],
+        args.tf,
+        strategy.warmup_bars,
+        calendar=session_calendar,
+    )
 
     return PaperSession(
         engine=engine,

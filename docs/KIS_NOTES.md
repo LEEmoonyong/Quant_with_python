@@ -37,6 +37,12 @@
 
 - 모든 시각 UTC 저장. 미국 서머타임으로 한국시간 개장이 23:30 ↔ 22:30으로 바뀐다. **하드코딩 금지**, `MarketCalendar` 포트(`src/qus/adapters/calendar/pmc_calendar.py`)만 사용. `src/qus/core/clock.py` 는 캘린더 데이터를 갖지 않는다 (D-002).
 - 프리마켓/애프터마켓 데이터는 기본적으로 봉 집계에서 **제외**한다(설정으로 포함 가능).
+  **구현 위치**(2026-07-25, D-015): 술어는 `src/qus/adapters/data/session.py` 의 `in_regular_session`
+  (반열림 `[개장, 폐장)`), 소비처는 `src/qus/adapters/data/tick_bar_source.py` 의
+  `TickAggregatedBarSource(calendar=...)` 와 `src/qus/cli.py` 의 `_make_warmup_preloader(calendar=...)`.
+  스위치는 `config/settings.yaml` 의 `market.session: regular|extended` 이며 **기본은 `regular`**.
+  두 소비처는 `src/qus/cli.py` 의 `_build_paper` 에서 **같은 캘린더 객체**를 받는다 — 갈리면
+  워밍업 구간과 라이브 구간이 다른 데이터로 지표를 계산한다.
 - 미국 결제 주기와 KIS 정산 시점이 달라 잔고 반영이 지연될 수 있다. reconciliation은 "불일치 = 즉시 오류"가 아니라 **N회 연속 불일치 시 경보**로 구현.
 
 ## 5. 잔고·통화

@@ -16,6 +16,13 @@
 라이브에서는 켠다(기본값) — 프로세스가 봉 중간에 시작되면 첫 봉이 거짓이다.
 리플레이 검증에서는 끈다 — 틱이 봉 경계 정각부터 시작하므로 부분 봉이 없고,
 켜 두면 첫 봉이 버려져 백테스트와 봉 수가 달라진다(대칭성 파괴).
+
+## 정규장 필터 (calendar)
+
+`calendar` 를 주면 정규장 `[개장, 폐장)` 밖의 틱을 버린다 (KIS_NOTES §4).
+시간외 체결을 그대로 집계하면 얇고 갭 많은 봉 위에서 지표가 계산되고,
+정규장 데이터로 돌린 백테스트와 라이브가 다른 봉을 본다 (D-008).
+주지 않으면 필터가 없다 — 리플레이/대칭성 테스트가 그 경로다.
 """
 
 import asyncio
@@ -25,10 +32,11 @@ from datetime import UTC, datetime
 
 import structlog
 
+from qus.adapters.data.session import in_regular_session
 from qus.core.aggregator import BarAggregator
 from qus.core.errors import EngineError, ValidationError
 from qus.core.models import Bar, Tick, Timeframe
-from qus.core.ports import MarketDataFeed
+from qus.core.ports import MarketCalendar, MarketDataFeed
 
 log = structlog.get_logger(__name__)
 
@@ -42,11 +50,13 @@ class TickAggregatedBarSource:
         self,
         feed: MarketDataFeed,
         *,
+        calendar: MarketCalendar | None = None,
         drop_first_partial: bool = True,
         timer_interval_sec: float = _DEFAULT_TIMER_INTERVAL_SEC,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._feed = feed
+        self._calendar = calendar
         self._drop_first_partial = drop_first_partial
         self._timer_interval = timer_interval_sec
         self._clock = clock if clock is not None else lambda: datetime.now(UTC)
@@ -54,6 +64,9 @@ class TickAggregatedBarSource:
         self._aggregators: dict[str, BarAggregator] = {}
         self._tf: Timeframe | None = None
         self._timer_task: asyncio.Task[None] | None = None
+        #: 정규장 밖이라 버린 틱 수. 조용히 버리지 않기 위한 관측 지점이다.
+        self.extended_ticks_dropped = 0
+        self._outside_session = False
 
     # ------------------------------------------------------------------
     # BarSource 포트
@@ -110,9 +123,39 @@ class TickAggregatedBarSource:
         agg = self._aggregators.get(tick.symbol)
         if agg is None:
             return  # 구독하지 않은 심볼
+        if not self._in_session(tick):
+            return  # 프리마켓/애프터마켓 — 집계기에 넣지 않는다 (KIS_NOTES §4)
         bar = agg.on_tick(tick)
         if bar is not None:
             await self._emit(bar)
+
+    def _in_session(self, tick: Tick) -> bool:
+        """정규장 안이면 True. 캘린더가 없으면 필터가 없다(리플레이 경로).
+
+        틱마다 로그를 남기면 개장 전 몇 시간 동안 로그가 폭발한다. 상태가
+        바뀌는 순간(장 안↔밖)에만 한 줄씩 남긴다.
+        """
+        if self._calendar is None:
+            return True
+        if in_regular_session(tick.ts, self._calendar):
+            if self._outside_session:
+                self._outside_session = False
+                log.info(
+                    "regular session resumed",
+                    symbol=tick.symbol,
+                    ts=tick.ts.isoformat(),
+                    dropped_total=self.extended_ticks_dropped,
+                )
+            return True
+        self.extended_ticks_dropped += 1
+        if not self._outside_session:
+            self._outside_session = True
+            log.info(
+                "dropping ticks outside regular session",
+                symbol=tick.symbol,
+                ts=tick.ts.isoformat(),
+            )
+        return False
 
     async def _emit(self, bar: Bar) -> None:
         assert bar.is_final  # 집계기 계약 — 마감된 봉만 나온다

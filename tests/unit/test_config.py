@@ -4,7 +4,15 @@ from decimal import Decimal
 
 import pytest
 
-from qus.config import Secrets, describe, load_risk_limits, load_yaml, mask
+from qus.config import (
+    Secrets,
+    describe,
+    load_calendar_exchange,
+    load_market_session,
+    load_risk_limits,
+    load_yaml,
+    mask,
+)
 from qus.core.errors import ConfigError
 from qus.core.risk import RiskLimits
 
@@ -204,3 +212,32 @@ def test_환경에_맞는_키가_선택된다():
 def test_알_수_없는_환경값은_거부된다():
     with pytest.raises(ValueError, match="kis_env"):
         Secrets(_env_file=None, kis_env="real")
+
+
+# ----------------------------------------------------------------------
+# market 섹션 — 정규장/시간외 스위치 (KIS_NOTES §4)
+# ----------------------------------------------------------------------
+def test_세션_기본값은_정규장이다():
+    """섹션이 없어도 시간외가 새어 들어오지 않는다. 기본이 안전한 쪽이어야 한다."""
+    assert load_market_session({}) == "regular"
+    assert load_market_session({"market": {}}) == "regular"
+
+
+def test_세션은_명시적으로_시간외로_열_수_있다():
+    assert load_market_session({"market": {"session": "extended"}}) == "extended"
+
+
+def test_알_수_없는_세션값은_거부된다():
+    with pytest.raises(ConfigError, match="market.session"):
+        load_market_session({"market": {"session": "premarket"}})
+
+
+def test_배포_설정은_정규장이다():
+    """`config/settings.yaml` 이 실제로 정규장으로 잠겨 있는지 확인한다."""
+    settings = load_yaml("config/settings.yaml")
+    assert load_market_session(settings) == "regular"
+    assert load_calendar_exchange(settings) == "XNYS"
+
+
+def test_캘린더_기본값은_XNYS_다():
+    assert load_calendar_exchange({}) == "XNYS"
