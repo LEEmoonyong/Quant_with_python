@@ -84,8 +84,34 @@ PAGE_HTML = """<!DOCTYPE html>
       <div id="live-order"></div>
     </div>
   </div>
+  <h2>자동매매 그룹</h2>
+  <div class="sub">저장된 전략 + 티커 + 매매 기간을 묶어 장중에 자동으로 매매한다.
+    <b>한 번에 하나만</b> 돈다 (한 계좌 = 한 세션).</div>
+  <div data-session-box></div>
+  <div data-groups></div>
+  <details><summary>그룹 만들기 / 수정</summary>
+    <form data-group-form>
+      <label>ID <input name="name" placeholder="my-group" size="14"></label>
+      <label>이름 <input name="label" placeholder="내 그룹" size="14"></label>
+      <label>전략 <select name="presets" multiple size="3"></select></label>
+      <label>티커(쉼표) <input name="symbols" placeholder="AAPL,MSFT" size="18"></label>
+      <br>
+      <label>주문유형 <select name="order_type">
+        <option value="LIMIT">지정가</option>
+        <option value="MARKETABLE_LIMIT">즉시체결형</option>
+      </select></label>
+      <label>TF <select name="timeframe"></select></label>
+      <label>자본 <input name="cash" value="100000" size="9"></label>
+      <label>시작 <input name="start" type="date"></label>
+      <label>종료 <input name="end" type="date"></label>
+      <button type="submit">저장</button>
+      <span data-group-status></span>
+      <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
+    </form>
+  </details>
+
   <h2>전략</h2>
-  <div class="sub">자동매매 세션은 CLI 로 시작한다. 여기는 등록된 전략 목록이다.</div>
+  <div class="sub">그룹에 넣을 수 있는 전략 목록. 만들기는 "전략 만들기" 탭에서.</div>
   <div id="live-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="live-orders"></div>
   <h2>체결 기록</h2><div id="live-fills"></div>
@@ -103,8 +129,34 @@ PAGE_HTML = """<!DOCTYPE html>
       <div id="paper-order"></div>
     </div>
   </div>
+  <h2>자동매매 그룹</h2>
+  <div class="sub">저장된 전략 + 티커 + 매매 기간을 묶어 장중에 자동으로 매매한다.
+    <b>한 번에 하나만</b> 돈다 (한 계좌 = 한 세션).</div>
+  <div data-session-box></div>
+  <div data-groups></div>
+  <details><summary>그룹 만들기 / 수정</summary>
+    <form data-group-form>
+      <label>ID <input name="name" placeholder="my-group" size="14"></label>
+      <label>이름 <input name="label" placeholder="내 그룹" size="14"></label>
+      <label>전략 <select name="presets" multiple size="3"></select></label>
+      <label>티커(쉼표) <input name="symbols" placeholder="AAPL,MSFT" size="18"></label>
+      <br>
+      <label>주문유형 <select name="order_type">
+        <option value="LIMIT">지정가</option>
+        <option value="MARKETABLE_LIMIT">즉시체결형</option>
+      </select></label>
+      <label>TF <select name="timeframe"></select></label>
+      <label>자본 <input name="cash" value="100000" size="9"></label>
+      <label>시작 <input name="start" type="date"></label>
+      <label>종료 <input name="end" type="date"></label>
+      <button type="submit">저장</button>
+      <span data-group-status></span>
+      <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
+    </form>
+  </details>
+
   <h2>전략</h2>
-  <div class="sub">자동매매 세션은 CLI 로 시작한다. 여기는 등록된 전략 목록이다.</div>
+  <div class="sub">그룹에 넣을 수 있는 전략 목록. 만들기는 "전략 만들기" 탭에서.</div>
   <div id="paper-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="paper-orders"></div>
   <h2>체결 기록</h2><div id="paper-fills"></div>
@@ -349,6 +401,8 @@ async function loadTradeTab(env) {
     {label: "심볼", key: "symbol"}, {label: "수량", key: "qty", num: true},
     {label: "평단", key: "avg_price", num: true}, {label: "진입", key: "opened_at"}]);
 
+  await loadGroups(env);
+
   const s = await api("/api/strategies");
   $(`${env}-strategies`).innerHTML = table(s, [
     {label: "이름", key: "name"},
@@ -368,6 +422,121 @@ async function loadTradeTab(env) {
     {label: "시각", key: "ts"}, {label: "심볼", key: "symbol"},
     {label: "방향", key: "side"}, {label: "수량", key: "qty", num: true},
     {label: "가격", key: "price", num: true}, {label: "수수료", key: "fee", num: true}]);
+}
+
+// -- 자동매매 그룹 -----------------------------------------------------
+async function loadGroups(env) {
+  const sec = $(env);
+  const sessionBox = sec.querySelector("[data-session-box]");
+  const groupsBox = sec.querySelector("[data-groups]");
+
+  const st = await api("/api/session");
+  sessionBox.innerHTML = st.running
+    ? `<div class="danger"><b>세션 실행 중</b> — 그룹 <b>${esc(st.session.group)}</b>
+        (${esc(st.session.env)}, PID ${esc(st.session.pid)}, 시작 ${esc(st.session.started_at)})
+        <button data-stop-session>중지</button>
+        <span data-stop-status></span>
+        <div class="sub">중지는 킬스위치로 한다 — 세션이 스냅샷을 저장하고 스스로 나간다.</div>
+       </div>`
+    : '<div class="box sub">돌고 있는 세션이 없다.</div>';
+  const stopBtn = sessionBox.querySelector("[data-stop-session]");
+  if (stopBtn) stopBtn.onclick = async () => {
+    const out = sessionBox.querySelector("[data-stop-status]");
+    out.textContent = " 중지 중…";
+    try {
+      const r = await api("/api/groups/stop", {method: "POST",
+        headers: {"Content-Type": "application/json"}, body: "{}"});
+      out.innerHTML = r.stopped ? ' <span class="ok">멈췄다</span>'
+                                : ` <span class="warn">${esc(r.reason)}</span>`;
+      loadGroups(env);
+    } catch (err) { out.innerHTML = ` <span class="err">${esc(err.message)}</span>`; }
+  };
+
+  const groups = (await api("/api/groups")).filter(g => g.env === env);
+  groupsBox.innerHTML = groups.length ? `<table><thead><tr>
+    <th>ID</th><th>이름</th><th>전략</th><th>티커</th><th>주문</th>
+    <th>기간</th><th>상태</th><th></th></tr></thead><tbody>` +
+    groups.map(g => `<tr>
+      <td><b>${esc(g.name)}</b></td><td>${esc(g.label)}</td>
+      <td>${esc(g.presets.join(" "))}</td><td>${esc(g.symbols.join(" "))}</td>
+      <td>${g.order_type === "LIMIT" ? "지정가" : "즉시체결"}</td>
+      <td>${esc(g.start)}${g.start === g.end ? " (하루)" : " ~ " + esc(g.end)}</td>
+      <td>${g.issues.length ? `<span class="bad">${esc(g.issues.join(", "))}</span>`
+                            : '<span class="ok">준비됨</span>'}</td>
+      <td><button data-check-group="${esc(g.name)}">확인</button>
+          <button data-start-group="${esc(g.name)}"
+            ${st.running || g.issues.length ? "disabled" : ""}>시작</button>
+          <button data-del-group="${esc(g.name)}">삭제</button></td>
+    </tr>`).join("") + "</tbody></table>"
+    : '<div class="sub">이 환경의 그룹이 없다.</div>';
+
+  groupsBox.querySelectorAll("[data-check-group]").forEach(b => b.onclick = async () => {
+    try {
+      const c = await api("/api/groups/check", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({name: b.dataset.checkGroup})});
+      alert(`돌릴 수 있다\n\n환경: ${c.env}\n실전: ${c.is_live}\n` +
+            `티커: ${c.symbols.join(", ")}\n거래소: ${JSON.stringify(c.exchanges)}\n` +
+            `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}`);
+    } catch (err) { alert("돌릴 수 없다\n\n" + err.message); }
+  });
+
+  groupsBox.querySelectorAll("[data-start-group]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.startGroup;
+    if (!confirm(`그룹 "${name}" 자동매매를 시작한다.\n` +
+                 `장중에 전략이 스스로 주문을 낸다. 계속할까?`)) return;
+    b.disabled = true; b.textContent = "…";
+    try {
+      await api("/api/groups/start", {method: "POST",
+        headers: {"Content-Type": "application/json"}, body: JSON.stringify({name})});
+      loadGroups(env);
+    } catch (err) {
+      b.disabled = false; b.textContent = "시작";
+      alert("시작할 수 없다\n\n" + err.message);
+    }
+  });
+
+  groupsBox.querySelectorAll("[data-del-group]").forEach(b => b.onclick = async () => {
+    await api("/api/groups/delete", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: b.dataset.delGroup})});
+    loadGroups(env);
+  });
+
+  await wireGroupForm(env);
+}
+
+async function wireGroupForm(env) {
+  const form = $(env).querySelector("[data-group-form]");
+  if (form.dataset.wired) return;
+  form.dataset.wired = "1";
+
+  const presets = await api("/api/presets");
+  form.presets.innerHTML = presets.map(p =>
+    `<option value="${esc(p.name)}"${p.validated ? "" : " disabled"}>` +
+    `${esc(p.label)}${p.validated ? "" : " (미검증)"}</option>`).join("");
+  fillTfSelect(form.timeframe, "1d");
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const status = $(env).querySelector("[data-group-status]");
+    status.textContent = " 저장 중…";
+    try {
+      await api("/api/groups/save", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          name: form.name.value, label: form.label.value, env,
+          presets: [...form.presets.selectedOptions].map(o => o.value),
+          symbols: form.symbols.value.split(",").map(s => s.trim()).filter(Boolean),
+          order_type: form.order_type.value, timeframe: form.timeframe.value,
+          cash: form.cash.value, start: form.start.value, end: form.end.value,
+        })});
+      status.innerHTML = ' <span class="ok">저장됨</span>';
+      loadGroups(env);
+    } catch (err) {
+      status.innerHTML = ` <span class="err">${esc(err.message)}</span>`;
+    }
+  };
 }
 
 // -- 주문: 미리보기 → 확인 문구 → 전송 --------------------------------

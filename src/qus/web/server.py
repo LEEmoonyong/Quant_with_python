@@ -48,7 +48,7 @@ import structlog
 from qus.config import Secrets
 from qus.core.errors import QusError
 from qus.core.models import Timeframe
-from qus.web import service, trading
+from qus.web import service, sessions, trading
 from qus.web.page import PAGE_HTML
 
 log = structlog.get_logger(__name__)
@@ -71,6 +71,12 @@ POST_ROUTES = frozenset(
         "/api/order/submit",
         "/api/presets/create",
         "/api/presets/delete",
+        "/api/groups/save",
+        "/api/groups/delete",
+        "/api/groups/check",
+        # ★ 자동매매 세션을 띄운다. 게이트는 groups.check_runnable 이 강제한다.
+        "/api/groups/start",
+        "/api/groups/stop",
     }
 )
 
@@ -93,6 +99,7 @@ class DashboardServer:
         exchanges_path: Path,
         universe_path: Path,
         preset_dir: Path | None = None,
+        group_dir: Path | None = None,
         lookup: object | None = None,
         # 브로커는 **컨텍스트 매니저를 돌려주는** 팩토리다. 요청마다 열고 닫아야
         # sqlite 연결이 스레드에 묶이지 않는다 (`broker()` docstring).
@@ -109,6 +116,7 @@ class DashboardServer:
         self.universe_path = Path(universe_path)
         # 전략 프리셋이 사는 곳. D-005 가 지정한 config/strategies/ 다.
         self.preset_dir = Path(preset_dir) if preset_dir else Path("config/strategies")
+        self.group_dir = Path(group_dir) if group_dir else Path("config/groups")
         self.calendar = calendar
         self._repo_factory = repo_factory
         self._repo: object | None = None
@@ -162,6 +170,52 @@ class DashboardServer:
                 now=self.now(),
                 state_path=self.secrets.state_db_path,
             )
+
+    # ------------------------------------------------------------------
+    # 자동매매 그룹 / 세션
+    # ------------------------------------------------------------------
+    def check_group(self, name: str) -> dict[str, Any]:
+        """그룹을 돌려도 되는지 확인만 한다. 세션을 띄우지 않는다."""
+        return service.check_group(
+            name,
+            self.group_dir,
+            secrets=self.secrets,
+            preset_dir=self.preset_dir,
+            resolve_exchange=self._exchange_resolver(),
+            today=self.now().date(),
+        )
+
+    def session_status(self) -> dict[str, Any]:
+        return sessions.status(self.secrets.data_dir, self.secrets.kill_switch_file)
+
+    def start_group(self, name: str) -> dict[str, Any]:
+        """★ 자동매매 세션을 띄운다.
+
+        **게이트를 먼저 전부 통과시킨다** (`check_group`). 통과하지 못하면
+        프로세스를 만들지 않는다 — 띄운 뒤 죽는 것과 애초에 안 띄우는 것은
+        다르다(전자는 그 사이에 주문이 나갈 수 있다).
+        """
+        summary = self.check_group(name)  # 실패하면 여기서 예외
+        started = sessions.start(
+            name,
+            data_dir=self.secrets.data_dir,
+            kill_switch=self.secrets.kill_switch_file,
+            env=summary["env"],
+        )
+        log.warning(
+            "group session started from dashboard",
+            group=name,
+            is_live=summary["is_live"],
+            symbols=summary["symbols"],
+            pid=started.get("pid"),
+        )
+        return {**started, "check": summary}
+
+    def stop_session(self) -> dict[str, Any]:
+        return sessions.stop(
+            data_dir=self.secrets.data_dir,
+            kill_switch=self.secrets.kill_switch_file,
+        )
 
     def create_preset(self, body: dict[str, Any]) -> dict[str, Any]:
         """전략 프리셋 생성. **백테스트를 통과해야 저장된다** (service 쪽 docstring)."""
@@ -412,6 +466,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(service.rule_meta())
         elif route == "/api/presets":
             self._json(service.list_presets(dash.preset_dir))
+        elif route == "/api/groups":
+            self._json(service.list_groups(dash.group_dir, preset_dir=dash.preset_dir))
+        elif route == "/api/session":
+            self._json(dash.session_status())
         elif route == "/api/chart":
             symbol = (query.get("symbol") or [""])[0]
             raw_tf = (query.get("tf") or ["1d"])[0]
@@ -480,6 +538,17 @@ class _Handler(BaseHTTPRequestHandler):
             elif route == "/api/presets/delete":
                 name = str(body.get("name", "")).strip()
                 self._json(service.delete_preset(name, self.dash.preset_dir))
+            elif route == "/api/groups/save":
+                self._json(service.save_group(body, self.dash.group_dir, now=self.dash.now()))
+            elif route == "/api/groups/delete":
+                name = str(body.get("name", "")).strip()
+                self._json(service.delete_group(name, self.dash.group_dir))
+            elif route == "/api/groups/check":
+                self._json(self.dash.check_group(str(body.get("name", "")).strip()))
+            elif route == "/api/groups/start":
+                self._json(self.dash.start_group(str(body.get("name", "")).strip()))
+            elif route == "/api/groups/stop":
+                self._json(self.dash.stop_session())
             else:
                 self._json(self.dash.backtest(body))
         except QusError as exc:

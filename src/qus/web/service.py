@@ -494,6 +494,71 @@ def run_backtest(
     }
 
 
+def list_groups(directory: str | Path, *, preset_dir: str | Path) -> list[dict[str, Any]]:
+    """저장된 자동매매 그룹 목록.
+
+    각 그룹의 프리셋이 **검증됐는지**를 함께 보여준다. 화면이 "이 그룹은 못 돈다"를
+    시작 버튼을 누르기 전에 알려줄 수 있어야 한다.
+    """
+    from qus.groups import list_groups as load_all
+    from qus.presets import load as load_preset
+
+    out: list[dict[str, Any]] = []
+    for g in load_all(directory):
+        issues: list[str] = []
+        for name in g.presets:
+            try:
+                preset = load_preset(name, preset_dir)
+                if preset.backtest is None:
+                    issues.append(f"{name}: 미검증")
+                elif preset.timeframe != g.timeframe:
+                    issues.append(f"{name}: TF 불일치({preset.timeframe})")
+            except ConfigError:
+                issues.append(f"{name}: 없음")
+        out.append({**g.to_dict(), "issues": issues})
+    return out
+
+
+def save_group(body: Mapping[str, Any], directory: str | Path, *, now: datetime) -> dict[str, Any]:
+    """그룹 생성·수정. 같은 이름이면 덮어쓴다(수정)."""
+    from qus.groups import build, save
+
+    group = build(dict(body), now=now)
+    path = save(group, directory)
+    log.info("group saved", name=group.name, presets=len(group.presets))
+    return {"saved": str(path), "group": group.to_dict()}
+
+
+def delete_group(name: str, directory: str | Path) -> dict[str, Any]:
+    from qus.groups import delete
+
+    return {"deleted": delete(name, directory), "name": name}
+
+
+def check_group(
+    name: str,
+    directory: str | Path,
+    *,
+    secrets: Secrets,
+    preset_dir: str | Path,
+    resolve_exchange: Any,  # noqa: ANN401
+    today: date,
+) -> dict[str, Any]:
+    """그룹을 돌려도 되는지 확인만 한다 (**세션을 띄우지 않는다**)."""
+    from qus.groups import check_runnable
+    from qus.groups import load as load_group
+
+    summary = check_runnable(
+        load_group(name, directory),
+        secrets=secrets,
+        preset_dir=preset_dir,
+        resolve_exchange=resolve_exchange,
+        today=today,
+    )
+    summary["preview"] = True
+    return summary
+
+
 def rule_meta() -> dict[str, Any]:
     """전략 빌더가 조립할 수 있는 항목들. UI 가 하드코딩하지 않게 서버가 알려준다."""
     from qus.core.strategy.rules import available_indicators

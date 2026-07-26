@@ -164,11 +164,15 @@ def build_parser() -> argparse.ArgumentParser:
         "paper",
         help="모의투자 계좌로 실시간 페이퍼 트레이딩 (KIS_ENV=paper 필수)",
     )
-    paper.add_argument("--strategy", required=True, help="전략 이름 (sma_cross | rsi_reversion)")
+    # --group 을 주면 전략·심볼·TF·자본을 그룹 설정에서 읽는다. 그래서 개별
+    # 인자는 required 가 아니고, 대신 아래에서 "둘 중 하나는 있어야 한다"를 검사한다.
     paper.add_argument(
-        "--symbols", required=True, type=_parse_symbols, help="쉼표 구분 심볼 (예: AAPL,MSFT)"
+        "--group",
+        help="전략 그룹 이름 (config/groups/*.yaml). 주면 전략·심볼·TF·자본을 그룹에서 읽는다",
     )
-    paper.add_argument("--tf", required=True, type=_parse_timeframe, help="타임프레임 (예: 5m)")
+    paper.add_argument("--strategy", help="전략 이름 (--group 을 안 쓸 때 필수)")
+    paper.add_argument("--symbols", type=_parse_symbols, help="쉼표 구분 심볼 (예: AAPL,MSFT)")
+    paper.add_argument("--tf", type=_parse_timeframe, help="타임프레임 (예: 5m)")
     paper.add_argument(
         "--cash", type=Decimal, default=Decimal("100000"), help="엔진 기준 초기 자산 USD"
     )
@@ -737,6 +741,67 @@ def _make_warmup_preloader(
     return preload
 
 
+def _resolve_paper_strategy(
+    args: argparse.Namespace, secrets: Secrets, resolve_exchange: Any
+) -> Strategy:
+    """`--group` 이면 그룹에서, 아니면 `--strategy` 로 전략을 만든다.
+
+    그룹 경로는 **`groups.check_runnable` 을 반드시 통과한다** — 대시보드가 이미
+    확인했더라도 여기서 다시 본다. CLI 로 직접 띄우는 경로가 게이트를 건너뛰면
+    대시보드의 검사가 무의미해진다.
+    """
+    from datetime import date
+
+    from qus.core.strategy.composite import CompositeStrategy
+    from qus.core.strategy.rules import RuleStrategy
+    from qus.groups import check_runnable
+    from qus.groups import load as load_group
+    from qus.presets import load as load_preset
+
+    if not args.group:
+        if not args.strategy:
+            raise ConfigError("--strategy 또는 --group 중 하나는 필요하다")
+        return _instantiate_strategy(args.strategy, args.param, args.tf)
+
+    group = load_group(args.group)
+    summary = check_runnable(
+        group,
+        secrets=secrets,
+        preset_dir=Path("config/strategies"),
+        resolve_exchange=resolve_exchange,
+        today=date.today(),
+    )
+    log.warning(
+        "starting group session",
+        group=group.name,
+        presets=[p["name"] for p in summary["presets"]],
+        symbols=summary["symbols"],
+        window=summary["window"],
+        is_live=summary["is_live"],
+    )
+
+    # 그룹 설정이 CLI 인자를 덮어쓴다 — 그룹이 진실의 원천이다.
+    args.symbols = list(group.symbols)
+    args.tf = Timeframe(group.timeframe)
+    args.cash = group.cash
+
+    strategies = []
+    for name in group.presets:
+        preset = load_preset(name)
+        strategies.append(
+            RuleStrategy(
+                params={
+                    "rules": preset.rules,
+                    "stop_pct": preset.stop_pct,
+                    "label": preset.label,
+                },
+                timeframe=args.tf,
+            )
+        )
+    # 전략이 하나여도 묶어서 넘긴다 — 신호 합치기 규칙(종목당 하나)이 항상 같게.
+    return CompositeStrategy(strategies, timeframe=args.tf)
+
+
 def _build_paper(
     args: argparse.Namespace, secrets: Secrets, settings: Mapping[str, Any]
 ) -> PaperSession:
@@ -800,6 +865,11 @@ def _build_paper(
     # 매핑에 없는 심볼은 주문 전에 ConfigError 로 막힌다 — 아래에서 미리 확인해
     # 세션을 띄우고 몇 시간 뒤 첫 주문에서 죽는 일이 없게 한다.
     resolve_exchange = load_exchange_resolver()
+
+    # ★ 전략을 여기서 만든다. `--group` 이면 이 호출이 args.symbols/tf/cash 를
+    #   그룹 설정으로 덮어쓰므로, 아래 심볼 검증보다 **먼저** 와야 한다.
+    strategy = _resolve_paper_strategy(args, secrets, resolve_exchange)
+
     for symbol in args.symbols:
         resolve_exchange(symbol)  # 등록 안 된 심볼이면 여기서 즉시 실패
 
@@ -837,7 +907,6 @@ def _build_paper(
 
     limits = load_risk_limits(dict(settings))
     risk = RiskManager(limits, kill_switch_file=secrets.kill_switch_file)
-    strategy = _instantiate_strategy(args.strategy, args.param, args.tf)
     engine = LiveEngine(
         strategy,
         broker,
@@ -1061,6 +1130,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     from qus.adapters.calendar.pmc_calendar import PmcCalendar
     from qus.exchanges import DEFAULT_EXCHANGES_PATH
+    from qus.groups import DEFAULT_GROUP_DIR
     from qus.presets import DEFAULT_PRESET_DIR
     from qus.universe import DEFAULT_UNIVERSE_PATH
     from qus.web.server import DashboardServer, serve
@@ -1081,6 +1151,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         exchanges_path=DEFAULT_EXCHANGES_PATH,
         universe_path=DEFAULT_UNIVERSE_PATH,
         preset_dir=DEFAULT_PRESET_DIR,
+        group_dir=DEFAULT_GROUP_DIR,
         # 브로커는 **주문 탭을 실제로 쓸 때** 만들어진다. 대시보드를 띄우는 것만으로
         # KIS 토큰을 발급받지 않는다.
         broker_factory=lambda: _kis_broker_session(secrets, ctx.settings),

@@ -1,0 +1,15 @@
+name: daily-dip
+label: 하루짜리 눌림목
+env: paper
+presets:
+- rsi-dip
+symbols:
+- AAPL
+- MSFT
+order_type: MARKETABLE_LIMIT
+cash: '100000'
+timeframe: 1d
+start: '2026-07-26'
+end: '2026-07-26'
+created_at: '2026-07-26T04:46:40.790100+00:00'
+enabled: true

@@ -1,0 +1,476 @@
+"""전략 그룹 + 세션 감독 테스트.
+
+**이 파일이 지키는 것은 "돌아가는가"가 아니라 "돌면 안 될 때 안 도는가"다.**
+그룹은 사람이 버튼을 누르면 장중 내내 자동으로 주문을 낸다. 게이트가 유일한
+방어선이고, 하나라도 뚫리면 검증 안 된 전략이 실계좌에 주문을 낼 수 있다.
+"""
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from qus.adapters.kis.codec import UsExchange
+from qus.config import Secrets
+from qus.core.errors import ConfigError, KillSwitchActive, StrategyError
+from qus.core.models import Bar, Side, Signal, Timeframe
+from qus.core.strategy.base import Strategy
+from qus.core.strategy.composite import CompositeStrategy
+from qus.core.strategy.context import StrategyContext
+from qus.groups import Group, build, check_runnable, delete, list_groups, load, save
+from qus.presets import Preset
+from qus.presets import save as save_preset
+from qus.web import sessions
+
+D = Decimal
+NOW = datetime(2026, 7, 26, 12, 0, tzinfo=UTC)
+TODAY = NOW.date()
+
+
+# ----------------------------------------------------------------------
+# 공통
+# ----------------------------------------------------------------------
+def secrets(tmp_path: Path, *, env: str = "paper", live: bool = False, cap: int = 15) -> Secrets:
+    return Secrets(
+        kis_env=env,
+        live_trading_enabled=live,
+        kill_switch_file=str(tmp_path / "KILL"),
+        data_dir=str(tmp_path / "data"),
+        state_db_path=str(tmp_path / "state.sqlite"),
+        kis_ws_max_subscriptions=cap,
+    )
+
+
+def resolver(known: set[str] | None = None):  # noqa: ANN201
+    table = known if known is not None else {"AAPL", "MSFT"}
+
+    def resolve(symbol: str) -> UsExchange:
+        if symbol.upper() not in table:
+            raise ConfigError(f"거래소를 모르는 심볼이다: {symbol!r}")
+        return UsExchange.NASDAQ
+
+    return resolve
+
+
+def make_preset(tmp_path: Path, name: str = "p1", *, validated: bool = True, tf: str = "1d"):  # noqa: ANN201
+    preset = Preset(
+        name=name,
+        label=f"전략 {name}",
+        rules={"entry": [], "exit": []},
+        timeframe=tf,
+        symbols=("AAPL",),
+        cash=D("100000"),
+        stop_pct=D("0.05"),
+        created_at=NOW,
+        backtest={"digest": "abc123", "fills": 10} if validated else None,
+    )
+    save_preset(preset, tmp_path / "presets")
+    return preset
+
+
+BODY = {
+    "name": "my-group",
+    "label": "내 그룹",
+    "env": "paper",
+    "presets": ["p1"],
+    "symbols": ["AAPL", "MSFT"],
+    "order_type": "LIMIT",
+    "cash": "100000",
+    "timeframe": "1d",
+    "start": TODAY.isoformat(),
+    "end": (TODAY + timedelta(days=7)).isoformat(),
+}
+
+
+def group(**over: object) -> Group:
+    return build({**BODY, **over}, now=NOW)
+
+
+# ----------------------------------------------------------------------
+# 모델 / 검증
+# ----------------------------------------------------------------------
+def test_그룹을_만든다():
+    g = group()
+    assert g.symbols == ("AAPL", "MSFT")
+    assert g.is_single_day() is False
+    assert g.window_contains(TODAY) is True
+
+
+def test_하루만_돌리는_그룹():
+    g = group(start=TODAY.isoformat(), end=TODAY.isoformat())
+    assert g.is_single_day() is True
+
+
+def test_매매기간은_필수다():
+    """★ 무기한 자동매매는 '켜 놓고 잊는' 상태가 된다."""
+    with pytest.raises(ConfigError, match="start 는 필수"):
+        group(start="")
+    with pytest.raises(ConfigError, match="end 는 필수"):
+        group(end="")
+
+
+def test_종료일이_시작일보다_이르면_거부():
+    with pytest.raises(ConfigError, match="end 가 start 보다"):
+        group(start="2026-07-26", end="2026-07-20")
+
+
+def test_시장가는_받지_않는다():
+    """KIS 가 미국 주식 매수에 일반 시장가 코드를 주지 않는다 (KIS_NOTES §12)."""
+    with pytest.raises(ConfigError, match="시장가는 KIS 가 제공하지 않는다"):
+        group(order_type="MARKET")
+
+
+def test_즉시체결형은_받는다():
+    assert group(order_type="MARKETABLE_LIMIT").order_type == "MARKETABLE_LIMIT"
+
+
+def test_중복_티커는_제거된다():
+    """같은 종목을 두 번 넣어도 두 배로 사지 않게."""
+    assert group(symbols=["AAPL", "aapl", "MSFT"]).symbols == ("AAPL", "MSFT")
+
+
+@pytest.mark.parametrize(
+    ("over", "msg"),
+    [
+        ({"presets": []}, "전략"),
+        ({"symbols": []}, "티커"),
+        ({"env": "prod"}, "env"),
+        ({"cash": "0"}, "cash"),
+        ({"name": "../evil"}, "그룹 이름"),
+        ({"timeframe": ""}, "timeframe"),
+    ],
+)
+def test_잘못된_그룹은_거부된다(over, msg):
+    with pytest.raises(ConfigError, match=msg):
+        group(**over)
+
+
+def test_저장하고_읽는다(tmp_path: Path):
+    save(group(), tmp_path)
+    got = load("my-group", tmp_path)
+    assert got.label == "내 그룹"
+    assert got.cash == D("100000")
+    assert got.symbols == ("AAPL", "MSFT")
+
+
+def test_삭제(tmp_path: Path):
+    save(group(), tmp_path)
+    assert delete("my-group", tmp_path) is True
+    assert delete("my-group", tmp_path) is False
+
+
+def test_깨진_파일은_건너뛴다(tmp_path: Path):
+    save(group(), tmp_path)
+    (tmp_path / "broken.yaml").write_text("a: b: c:", encoding="utf-8")
+    assert [g.name for g in list_groups(tmp_path)] == ["my-group"]
+
+
+# ----------------------------------------------------------------------
+# ★ check_runnable — 세션을 띄우기 전의 마지막 관문 ★
+# ----------------------------------------------------------------------
+def run_check(tmp_path: Path, *, g: Group | None = None, **kw: object) -> dict:
+    return check_runnable(
+        g or group(),
+        secrets=kw.pop("secrets", None) or secrets(tmp_path),  # type: ignore[arg-type]
+        preset_dir=tmp_path / "presets",
+        resolve_exchange=kw.pop("resolve_exchange", None) or resolver(),
+        today=kw.pop("today", TODAY),  # type: ignore[arg-type]
+    )
+
+
+def test_모든_게이트를_통과하면_요약을_준다(tmp_path: Path):
+    make_preset(tmp_path)
+    summary = run_check(tmp_path)
+    assert summary["symbols"] == ["AAPL", "MSFT"]
+    assert summary["is_live"] is False
+    assert summary["presets"][0]["name"] == "p1"
+
+
+def test_검증되지_않은_프리셋은_거부한다(tmp_path: Path):
+    """★ 백테스트 안 된 전략이 자동으로 주문을 내는 것이 가장 피하고 싶은 상태다."""
+    make_preset(tmp_path, validated=False)
+    with pytest.raises(ConfigError, match="검증되지 않은 전략"):
+        run_check(tmp_path)
+
+
+def test_없는_프리셋은_거부한다(tmp_path: Path):
+    with pytest.raises(ConfigError, match="프리셋이 없다"):
+        run_check(tmp_path)
+
+
+def test_프리셋_TF_가_그룹과_다르면_거부한다(tmp_path: Path):
+    make_preset(tmp_path, tf="5m")
+    with pytest.raises(ConfigError, match="타임프레임"):
+        run_check(tmp_path)
+
+
+def test_환경이_다르면_거부한다(tmp_path: Path):
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="환경이 다르다"):
+        run_check(tmp_path, g=group(env="live"))
+
+
+def test_실계좌_게이트가_꺼져_있으면_거부한다(tmp_path: Path):
+    """★ CLAUDE.md 규칙 6."""
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="LIVE_TRADING_ENABLED"):
+        run_check(
+            tmp_path,
+            g=group(env="live"),
+            secrets=secrets(tmp_path, env="live", live=False),
+        )
+
+
+def test_킬스위치가_켜져_있으면_거부한다(tmp_path: Path):
+    make_preset(tmp_path)
+    (tmp_path / "KILL").write_text("")
+    with pytest.raises(KillSwitchActive):
+        run_check(tmp_path)
+
+
+def test_매매기간_밖이면_거부한다(tmp_path: Path):
+    """★ 지난 그룹이 다시 돌면 안 된다."""
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="매매 기간 밖"):
+        run_check(tmp_path, today=TODAY + timedelta(days=30))
+
+
+def test_거래소_미등록_티커가_있으면_거부한다(tmp_path: Path):
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="거래소를 모르는"):
+        run_check(tmp_path, resolve_exchange=resolver({"AAPL"}))  # MSFT 없음
+
+
+def test_구독_상한을_넘으면_거부한다(tmp_path: Path):
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="구독 상한"):
+        run_check(tmp_path, secrets=secrets(tmp_path, cap=1))
+
+
+def test_꺼진_그룹은_거부한다(tmp_path: Path):
+    make_preset(tmp_path)
+    with pytest.raises(ConfigError, match="꺼져 있다"):
+        run_check(tmp_path, g=group(enabled=False))
+
+
+# ----------------------------------------------------------------------
+# CompositeStrategy
+# ----------------------------------------------------------------------
+class Scripted(Strategy):
+    """정해진 신호를 내는 가짜 전략."""
+
+    name = "scripted"
+
+    def __init__(self, signals: list[Signal], timeframe: Timeframe = Timeframe.D1) -> None:
+        self._signals = signals
+        super().__init__({}, timeframe)
+
+    def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
+        return list(self._signals)
+
+
+def sig(symbol: str, side: Side) -> Signal:
+    return Signal(symbol=symbol, side=side, strength=1.0, reason="x", stop_price=D("1"))
+
+
+def a_bar(symbol: str = "AAPL") -> Bar:
+    p = D("100")
+    return Bar(
+        symbol=symbol, ts=NOW, tf=Timeframe.D1, open=p, high=p, low=p, close=p, volume=D("1")
+    )
+
+
+def a_ctx(n: int = 5) -> StrategyContext:
+    history = [a_bar() for _ in range(n)]
+    return StrategyContext(
+        now=NOW,
+        history=history,
+        positions={},
+        equity_usd=D("10000"),
+        cash_usd=D("10000"),
+        indicators=None,  # type: ignore[arg-type]
+        params={},
+    )
+
+
+def test_종목당_하나의_신호만_내보낸다():
+    """★ 둘 다 BUY 를 내면 플래너가 주문을 두 개 만들어 비중이 두 배가 된다."""
+    composite = CompositeStrategy(
+        [
+            Scripted([sig("AAPL", Side.BUY)]),
+            Scripted([sig("AAPL", Side.BUY)]),
+        ]
+    )
+    out = composite.on_bar(a_bar(), a_ctx())
+    assert len(out) == 1
+
+
+def test_청산이_진입을_이긴다():
+    composite = CompositeStrategy(
+        [
+            Scripted([sig("AAPL", Side.BUY)]),
+            Scripted([sig("AAPL", Side.SELL)]),
+        ]
+    )
+    assert composite.on_bar(a_bar(), a_ctx())[0].side is Side.SELL
+
+
+def test_순서를_바꿔도_청산이_이긴다():
+    composite = CompositeStrategy(
+        [
+            Scripted([sig("AAPL", Side.SELL)]),
+            Scripted([sig("AAPL", Side.BUY)]),
+        ]
+    )
+    assert composite.on_bar(a_bar(), a_ctx())[0].side is Side.SELL
+
+
+def test_다른_종목은_각각_나간다():
+    composite = CompositeStrategy(
+        [
+            Scripted([sig("AAPL", Side.BUY)]),
+            Scripted([sig("MSFT", Side.BUY)]),
+        ]
+    )
+    assert [s.symbol for s in composite.on_bar(a_bar(), a_ctx())] == ["AAPL", "MSFT"]
+
+
+def test_워밍업은_가장_긴_전략에_맞춘다():
+    class Slow(Scripted):
+        def compute_warmup(self) -> int:
+            return 200
+
+    composite = CompositeStrategy([Scripted([]), Slow([])])
+    assert composite.warmup_bars == 200
+
+
+def test_전략이_없으면_거부():
+    with pytest.raises(StrategyError, match="전략이 하나도 없다"):
+        CompositeStrategy([])
+
+
+def test_타임프레임이_섞이면_거부():
+    with pytest.raises(StrategyError, match="타임프레임"):
+        CompositeStrategy([Scripted([], Timeframe.M5)], timeframe=Timeframe.D1)
+
+
+# ----------------------------------------------------------------------
+# 세션 감독
+# ----------------------------------------------------------------------
+class FakeProcess:
+    def __init__(self, pid: int = 4242) -> None:
+        self.pid = pid
+
+
+def test_세션이_없으면_running_False(tmp_path: Path):
+    st = sessions.status(tmp_path, tmp_path / "KILL")
+    assert st["running"] is False
+    assert st["session"] is None
+
+
+def test_시작하면_기록이_남는다(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: True)
+    r = sessions.start(
+        "my-group",
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        env="paper",
+        popen=lambda cmd: FakeProcess(),
+    )
+    assert r["started"] is True
+    assert sessions.status(tmp_path, tmp_path / "KILL")["running"] is True
+
+
+def test_이미_돌고_있으면_거부한다(tmp_path: Path, monkeypatch):
+    """★ 한 계좌 = 한 세션 (SPEC §2). 두 개가 뜨면 주문이 겹친다."""
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: True)
+    sessions.start(
+        "g1",
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        env="paper",
+        popen=lambda cmd: FakeProcess(),
+    )
+    with pytest.raises(ConfigError, match="이미 세션이 돌고 있다"):
+        sessions.start(
+            "g2",
+            data_dir=tmp_path,
+            kill_switch=tmp_path / "KILL",
+            env="paper",
+            popen=lambda cmd: FakeProcess(),
+        )
+
+
+def test_킬스위치가_켜져_있으면_시작하지_않는다(tmp_path: Path):
+    (tmp_path / "KILL").write_text("")
+    with pytest.raises(ConfigError, match="킬스위치"):
+        sessions.start(
+            "g1",
+            data_dir=tmp_path,
+            kill_switch=tmp_path / "KILL",
+            env="paper",
+            popen=lambda cmd: FakeProcess(),
+        )
+
+
+def test_죽은_세션_기록은_정리된다(tmp_path: Path, monkeypatch):
+    """크래시로 남은 기록이 다음 시작을 막으면 안 된다."""
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: True)
+    sessions.start(
+        "g1",
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        env="paper",
+        popen=lambda cmd: FakeProcess(),
+    )
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: False)  # 프로세스가 죽었다
+    assert sessions.status(tmp_path, tmp_path / "KILL")["running"] is False
+
+
+def test_중지는_킬스위치로_하고_끝나면_지운다(tmp_path: Path, monkeypatch):
+    """★ 강제 종료하지 않는다 — 세션이 스냅샷을 저장하고 나가야 한다.
+
+    그리고 정리가 끝나면 킬스위치를 내린다. 남으면 다음 시작이 막힌다.
+    """
+    alive = {"v": True}
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: alive["v"])
+    sessions.start(
+        "g1",
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        env="paper",
+        popen=lambda cmd: FakeProcess(),
+    )
+
+    def fake_sleep(_s: float) -> None:
+        alive["v"] = False  # 세션이 킬스위치를 보고 종료했다
+
+    r = sessions.stop(data_dir=tmp_path, kill_switch=tmp_path / "KILL", sleep=fake_sleep)
+    assert r["stopped"] is True
+    assert not (tmp_path / "KILL").exists(), "킬스위치가 남으면 다음 시작이 막힌다"
+
+
+def test_안_멈추면_킬스위치를_남긴다(tmp_path: Path, monkeypatch):
+    """세션이 아직 못 봤을 수 있다. 내려버리면 영영 안 멈춘다."""
+    monkeypatch.setattr(sessions, "pid_alive", lambda pid: True)
+    sessions.start(
+        "g1",
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        env="paper",
+        popen=lambda cmd: FakeProcess(),
+    )
+    r = sessions.stop(
+        data_dir=tmp_path,
+        kill_switch=tmp_path / "KILL",
+        timeout_sec=2,
+        sleep=lambda s: None,
+    )
+    assert r["stopped"] is False
+    assert (tmp_path / "KILL").exists()
+
+
+def test_돌고_있지_않으면_중지는_무해하다(tmp_path: Path):
+    r = sessions.stop(data_dir=tmp_path, kill_switch=tmp_path / "KILL")
+    assert r["stopped"] is False
