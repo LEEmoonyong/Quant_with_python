@@ -4,6 +4,10 @@
 읽을 수 있을 만큼만 두고 빌드 도구·프레임워크·외부 CDN 을 쓰지 않는다.
 파일 하나로 끝나야 `python -m qus.cli web` 만으로 뜬다.
 
+차트도 외부 라이브러리 없이 **SVG 를 직접 그린다**. 캔들 몇백 개를 그리는 데
+차트 라이브러리를 CDN 으로 끌어올 이유가 없고, 로컬 전용 화면이라 오프라인에서도
+떠야 한다.
+
 문자열로 들고 있는 이유: 패키지 데이터 파일을 추가하면 wheel 빌드 설정
 (`[tool.hatch.build]`)까지 건드려야 한다. 화면 한 장에 그만한 값이 없다.
 """
@@ -19,9 +23,11 @@ PAGE_HTML = """<!DOCTYPE html>
   body { font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
          margin: 0; padding: 16px; line-height: 1.5; }
   h1 { font-size: 18px; margin: 0 0 4px; }
-  h2 { font-size: 14px; margin: 20px 0 6px; border-bottom: 1px solid #8888; padding-bottom: 3px; }
-  .sub { opacity: .7; font-size: 12px; margin-bottom: 12px; }
-  nav button { margin: 0 4px 4px 0; padding: 4px 10px; cursor: pointer; }
+  h2 { font-size: 14px; margin: 18px 0 6px; border-bottom: 1px solid #8888;
+       padding-bottom: 3px; }
+  h3 { font-size: 13px; margin: 12px 0 4px; }
+  .sub { opacity: .7; font-size: 12px; margin-bottom: 10px; }
+  nav button { margin: 0 4px 4px 0; padding: 5px 12px; cursor: pointer; }
   nav button.on { font-weight: bold; text-decoration: underline; }
   section { display: none; }
   section.on { display: block; }
@@ -37,31 +43,87 @@ PAGE_HTML = """<!DOCTYPE html>
   form { font-size: 12px; margin-bottom: 10px; }
   label { display: inline-block; margin: 0 10px 6px 0; }
   input, select { font-family: inherit; font-size: 12px; padding: 2px 4px; }
-  pre { font-size: 12px; background: #8881; padding: 8px; overflow-x: auto; max-height: 340px; }
   .err { color: #c02020; white-space: pre-wrap; font-size: 12px; }
   .banner { border: 2px solid; padding: 8px; margin-bottom: 12px; font-size: 13px; }
+  .cols { display: flex; flex-wrap: wrap; gap: 24px; }
+  .cols > div { flex: 1 1 320px; min-width: 300px; }
+  .box { border: 1px solid #8886; padding: 10px; margin-bottom: 10px; }
+  .danger { border: 2px solid #c02020; padding: 10px; margin-bottom: 10px; }
+  svg { width: 100%; height: auto; display: block; }
+  .gates li { font-size: 12px; }
 </style>
 </head>
 <body>
 <h1>qus dashboard</h1>
-<div class="sub">로컬 전용(127.0.0.1). <b>주문 기능 없음</b>
-  — 페이퍼/실전 세션은 CLI 로만 시작한다.</div>
+<div class="sub">로컬 전용(127.0.0.1). 전략 자동매매 세션은 CLI 로만 시작한다
+  (<code>python -m qus.cli paper</code>).</div>
 
 <div id="banner" class="banner">로딩 중…</div>
 
 <nav>
-  <button data-tab="overview" class="on">상태</button>
+  <button data-tab="live" class="on">실전투자</button>
+  <button data-tab="paper">모의투자</button>
+  <button data-tab="chart">차트</button>
   <button data-tab="backtest">백테스트</button>
-  <button data-tab="account">계좌</button>
   <button data-tab="data">데이터</button>
   <button data-tab="catalog">전략·거래소</button>
   <button data-tab="reports">리포트</button>
 </nav>
 
-<section id="overview" class="on">
-  <h2>안전 게이트</h2><div id="gates" class="kv"></div>
-  <h2>시장</h2><div id="market" class="kv"></div>
-  <h2>유효 설정 (비밀 마스킹)</h2><div id="config" class="kv"></div>
+<!-- 실전 / 모의 : 구조가 같아 같은 렌더러를 쓴다 -->
+<section id="live">
+  <div id="live-gate"></div>
+  <div class="cols">
+    <div>
+      <h2>계좌</h2><div id="live-account" class="kv"></div>
+      <h2>포트폴리오</h2><div id="live-positions"></div>
+    </div>
+    <div>
+      <h2>주문</h2>
+      <div id="live-order"></div>
+    </div>
+  </div>
+  <h2>전략</h2>
+  <div class="sub">자동매매 세션은 CLI 로 시작한다. 여기는 등록된 전략 목록이다.</div>
+  <div id="live-strategies"></div>
+  <h2>미체결 / UNKNOWN</h2><div id="live-orders"></div>
+  <h2>체결 기록</h2><div id="live-fills"></div>
+</section>
+
+<section id="paper">
+  <div id="paper-gate"></div>
+  <div class="cols">
+    <div>
+      <h2>계좌</h2><div id="paper-account" class="kv"></div>
+      <h2>포트폴리오</h2><div id="paper-positions"></div>
+    </div>
+    <div>
+      <h2>주문</h2>
+      <div id="paper-order"></div>
+    </div>
+  </div>
+  <h2>전략</h2>
+  <div class="sub">자동매매 세션은 CLI 로 시작한다. 여기는 등록된 전략 목록이다.</div>
+  <div id="paper-strategies"></div>
+  <h2>미체결 / UNKNOWN</h2><div id="paper-orders"></div>
+  <h2>체결 기록</h2><div id="paper-fills"></div>
+</section>
+
+<section id="chart">
+  <h2>차트</h2>
+  <div class="sub">저장된 봉을 그린다(네트워크 없음). 없으면
+    <code>data sync</code> 로 먼저 수집. 종목 검색은 전략·거래소 탭에서.</div>
+  <form id="ch-form">
+    <label>심볼 <input id="ch-symbol" value="AAPL" size="8"></label>
+    <label>TF <select id="ch-tf"></select></label>
+    <label>봉 수 <input id="ch-limit" value="180" size="5"></label>
+    <button type="submit">불러오기</button>
+    <span id="ch-status"></span>
+  </form>
+  <div id="ch-meta" class="kv"></div>
+  <div id="ch-plot"></div>
+  <h3>기술적 지표</h3><div id="ch-ind"></div>
+  <h3>이 종목 매매 내역</h3><div id="ch-fills"></div>
 </section>
 
 <section id="backtest">
@@ -85,25 +147,15 @@ PAGE_HTML = """<!DOCTYPE html>
   <div id="bt-result"></div>
 </section>
 
-<section id="account">
-  <h2>엔진 스냅샷</h2>
-  <div class="sub">엔진이 아는 상태다. KIS 잔고와의 대조는 세션의 reconcile 이 한다.</div>
-  <div id="pf" class="kv"></div>
-  <div id="pf-positions"></div>
-  <h2>미체결 / UNKNOWN 주문</h2>
-  <div class="sub">UNKNOWN 이 있으면 <b>그 심볼은 신규 주문이 막혀 있다</b>.</div>
-  <div id="orders"></div>
-  <h2>체결 기록</h2><div id="fills"></div>
-</section>
-
 <section id="data">
   <h2>저장된 봉</h2>
   <div class="sub">data/parquet 를 훑는다. 없으면 <code>data sync</code> 로 수집.</div>
   <div id="stored"></div>
+  <h2>시장</h2><div id="market" class="kv"></div>
+  <h2>유효 설정 (비밀 마스킹)</h2><div id="config" class="kv"></div>
 </section>
 
 <section id="catalog">
-  <h2>등록된 전략</h2><div id="strategies"></div>
   <h2>심볼 검색 · 등록</h2>
   <div class="sub">Yahoo Finance 로 찾아 <b>거래소를 자동 확인</b>해 등록한다.
     NYSE Arca(SPY·IWM 등)는 KIS 코드 미확인이라 등록할 수 없다.</div>
@@ -114,6 +166,7 @@ PAGE_HTML = """<!DOCTYPE html>
   </form>
   <div id="sym-results"></div>
 
+  <h2>등록된 전략</h2><div id="strategies"></div>
   <h2>심볼 → 거래소</h2>
   <div class="sub">여기 없는 심볼은 <b>주문이 거부된다</b>(기본값 없음).</div>
   <div id="exchanges"></div>
@@ -128,6 +181,8 @@ PAGE_HTML = """<!DOCTYPE html>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const TFS = ["1m","3m","5m","15m","1h","1d","1w"];
+let OVERVIEW = null;   // 마지막으로 받은 게이트/시장 상태
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -137,7 +192,6 @@ async function api(path, opts) {
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
 }
-
 function kv(el, obj) {
   el.innerHTML = Object.entries(obj).map(([k, v]) =>
     `<div>${esc(k)}</div><div>${esc(fmt(v))}</div>`).join("");
@@ -158,6 +212,10 @@ function table(rows, cols) {
   }).join("") + "</tr>").join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
+function fillTfSelect(el, sel) {
+  el.innerHTML = TFS.map(t =>
+    `<option${t === sel ? " selected" : ""}>${t}</option>`).join("");
+}
 
 // -- 탭 -------------------------------------------------------------
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
@@ -168,34 +226,265 @@ document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   load(b.dataset.tab);
 });
 
-// -- 로더 -----------------------------------------------------------
+// -- 상태 배너 -------------------------------------------------------
 async function loadOverview() {
   const d = await api("/api/overview");
-  kv($("gates"), d.gates);
-  kv($("market"), d.market);
-  kv($("config"), d.config);
-
+  OVERVIEW = d;
   const g = d.gates, m = d.market;
   const cls = g.is_live ? "bad" : "ok";
-  const mode = g.is_live ? "실전 (LIVE)" : `모의 (${esc(g.kis_env)})`;
+  const mode = g.is_live ? "실전 (LIVE — 실제 자금)" : `모의 (${esc(g.kis_env)})`;
   let extra = "";
   if (g.kill_switch_present) extra += ' <span class="bad">킬스위치 ON</span>';
   if (g.paper_lock_present)
     extra += ` <span class="warn">세션 실행 중 (PID ${esc(g.paper_lock_pid)})</span>`;
-  extra += m.is_open_now ? ' <span class="ok">장중</span>' : ' <span class="warn">장 마감</span>';
+  extra += m.is_open_now ? ' <span class="ok">장중</span>'
+                         : ' <span class="warn">장 마감</span>';
   $("banner").className = "banner " + cls;
   $("banner").innerHTML =
-    `<b>${mode}</b> · LIVE_TRADING_ENABLED=${esc(g.live_trading_enabled)}${extra}`;
+    `<b>${mode}</b> · KIS_ENV=${esc(g.kis_env)} ·
+     LIVE_TRADING_ENABLED=${esc(g.live_trading_enabled)}${extra}`;
+  return d;
 }
 
+// -- 실전 / 모의 탭 (같은 렌더러) ------------------------------------
+function gateBox(env, g) {
+  const active = (g.kis_env === env);
+  const isLive = env === "live";
+  const rows = [
+    [`KIS_ENV = ${g.kis_env}`, active,
+     active ? "이 환경으로 주문이 나간다" : `현재 ${g.kis_env} — 이 탭에서는 주문 불가`],
+    ["LIVE_TRADING_ENABLED", !isLive || g.live_trading_enabled,
+     isLive ? "실계좌 주문에 필요" : "모의에는 불필요"],
+    ["킬스위치 꺼짐", !g.kill_switch_present,
+     g.kill_switch_present ? "켜져 있으면 신규 진입 금지" : ""],
+  ];
+  const canOrder = active && (!isLive || g.live_trading_enabled) && !g.kill_switch_present;
+  const cls = isLive ? (canOrder ? "danger" : "box") : "box";
+  return {
+    canOrder,
+    html: `<div class="${cls}">
+      <b>${isLive ? "실전투자" : "모의투자"}</b>
+      ${isLive && canOrder ? ' <span class="bad">실제 자금이 나갑니다</span>' : ""}
+      <ul class="gates">${rows.map(([n, ok, note]) =>
+        `<li><span class="${ok ? "ok" : "bad"}">${ok ? "OK" : "차단"}</span>
+         ${esc(n)}${note ? ` <span class="sub">— ${esc(note)}</span>` : ""}</li>`).join("")}
+      </ul></div>`,
+  };
+}
+
+function orderForm(env, canOrder) {
+  if (!canOrder) {
+    return `<div class="sub">이 환경에서는 주문할 수 없다 (위 게이트 참고).
+      환경 전환은 <code>.env</code> 의 <code>KIS_ENV</code> 로만 한다.</div>`;
+  }
+  return `<form data-order="${env}">
+    <label>심볼 <input name="symbol" value="AAPL" size="8"></label>
+    <label>방향 <select name="side"><option>BUY</option><option>SELL</option></select></label>
+    <label>수량 <input name="qty" value="1" size="5"></label>
+    <label>지정가 <input name="limit_price" value="" size="8" placeholder="필수"></label>
+    <button type="submit">미리보기</button>
+    <span data-status="${env}"></span>
+  </form>
+  <div data-confirm="${env}"></div>`;
+}
+
+async function loadTradeTab(env) {
+  const d = OVERVIEW || (await loadOverview());
+  const g = d.gates;
+  const gate = gateBox(env, g);
+  $(`${env}-gate`).innerHTML = gate.html;
+  $(`${env}-order`).innerHTML = orderForm(env, gate.canOrder);
+  wireOrderForm(env);
+
+  const p = await api("/api/portfolio");
+  kv($(`${env}-account`), {
+    "환경": g.kis_env, "스냅샷 있음": p.snapshot ?? false,
+    "현금(USD)": p.cash_usd, "실현손익": p.realized_pnl,
+    "주문당 한도": "config/settings.yaml 의 risk.max_order_notional_usd",
+  });
+  $(`${env}-positions`).innerHTML = table(p.positions, [
+    {label: "심볼", key: "symbol"}, {label: "수량", key: "qty", num: true},
+    {label: "평단", key: "avg_price", num: true}, {label: "진입", key: "opened_at"}]);
+
+  const s = await api("/api/strategies");
+  $(`${env}-strategies`).innerHTML = table(s, [
+    {label: "이름", key: "name"},
+    {label: "파라미터", get: r => r.error ? "ERROR: " + r.error
+       : (r.params || []).map(p => `${p.name}=${p.default}`).join(", ")}]);
+
+  const o = await api("/api/orders");
+  const cols = [
+    {label: "주문ID", key: "client_order_id"}, {label: "심볼", key: "symbol"},
+    {label: "방향", key: "side"}, {label: "수량", key: "qty", num: true},
+    {label: "상태", key: "status"}, {label: "지정가", key: "limit_price", num: true}];
+  $(`${env}-orders`).innerHTML =
+    "<b>미체결</b>" + table(o.open, cols) + "<b>UNKNOWN</b>" + table(o.unknown, cols);
+
+  const f = await api("/api/fills");
+  $(`${env}-fills`).innerHTML = table(f, [
+    {label: "시각", key: "ts"}, {label: "심볼", key: "symbol"},
+    {label: "방향", key: "side"}, {label: "수량", key: "qty", num: true},
+    {label: "가격", key: "price", num: true}, {label: "수수료", key: "fee", num: true}]);
+}
+
+// -- 주문: 미리보기 → 확인 문구 → 전송 --------------------------------
+function wireOrderForm(env) {
+  const form = document.querySelector(`form[data-order="${env}"]`);
+  if (!form) return;
+  const status = document.querySelector(`[data-status="${env}"]`);
+  const box = document.querySelector(`[data-confirm="${env}"]`);
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const body = {env, symbol: fd.get("symbol"), side: fd.get("side"),
+                  qty: fd.get("qty"), limit_price: fd.get("limit_price")};
+    status.textContent = " 확인 중…";
+    box.innerHTML = "";
+    try {
+      const p = await api("/api/order/preview", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body)});
+      status.textContent = "";
+      box.innerHTML = `<div class="${p.is_live ? "danger" : "box"}">
+        <b>${p.is_live ? "실전 주문 — 실제 자금" : "모의 주문"}</b>
+        <div class="kv">
+          <div>심볼</div><div>${esc(p.symbol)} (${esc(p.exchange)})</div>
+          <div>방향/수량</div><div>${esc(p.side)} ${esc(p.qty)}주</div>
+          <div>지정가</div><div>$${esc(p.limit_price)}</div>
+          <div>주문금액</div><div>$${esc(p.notional)} (한도 $${esc(p.max_order_notional_usd)})</div>
+        </div>
+        <div class="sub">보내려면 아래 문구를 정확히 입력한다:
+          <b>${esc(p.confirm_phrase)}</b></div>
+        <input data-phrase="${env}" size="24" placeholder="${esc(p.confirm_phrase)}">
+        <button data-send="${env}">주문 전송</button>
+        <span data-sent="${env}"></span>
+      </div>`;
+      box.querySelector(`[data-send="${env}"]`).onclick = async () => {
+        const typed = box.querySelector(`[data-phrase="${env}"]`).value;
+        const sent = box.querySelector(`[data-sent="${env}"]`);
+        sent.textContent = " 전송 중…";
+        try {
+          const r = await api("/api/order/submit", {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({...body, confirm: typed})});
+          sent.innerHTML = ` <span class="ok">접수됨 ${esc(r.status)}
+            (${esc(r.broker_order_id || r.client_order_id)})</span>`;
+          loadTradeTab(env);
+        } catch (err) {
+          sent.innerHTML = ` <span class="err">${esc(err.message)}</span>`;
+        }
+      };
+    } catch (err) {
+      status.textContent = "";
+      box.innerHTML = `<div class="err">${esc(err.message)}</div>`;
+    }
+  };
+}
+
+// -- 차트 (SVG 직접 그리기) -------------------------------------------
+function drawChart(d) {
+  const bars = d.bars;
+  if (!bars.length) return '<div class="sub">봉이 없다</div>';
+  const W = 1000, H = 320, PAD = 40;
+  const highs = bars.map(b => +b.high), lows = bars.map(b => +b.low);
+  const hi = Math.max(...highs), lo = Math.min(...lows);
+  const span = (hi - lo) || 1;
+  const x = i => PAD + (i * (W - PAD * 2)) / Math.max(1, bars.length - 1);
+  const y = v => H - PAD - ((v - lo) / span) * (H - PAD * 2);
+  const bw = Math.max(1, (W - PAD * 2) / bars.length * 0.6);
+
+  const candles = bars.map((b, i) => {
+    const o = +b.open, c = +b.close;
+    const up = c >= o;
+    const col = up ? "#197d19" : "#c02020";
+    const top = y(Math.max(o, c)), bot = y(Math.min(o, c));
+    return `<line x1="${x(i)}" y1="${y(+b.high)}" x2="${x(i)}" y2="${y(+b.low)}"
+              stroke="${col}" stroke-width="1"/>
+            <rect x="${x(i) - bw / 2}" y="${top}" width="${bw}"
+              height="${Math.max(1, bot - top)}" fill="${col}"/>`;
+  }).join("");
+
+  const lineFor = (vals, col) => {
+    let path = "", started = false;
+    vals.forEach((v, i) => {
+      if (v === null) { started = false; return; }
+      path += (started ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1) + " ";
+      started = true;
+    });
+    return path ? `<path d="${path}" fill="none" stroke="${col}" stroke-width="1.2"/>` : "";
+  };
+  const inds = Object.entries(d.indicators)
+    .filter(([k]) => k.startsWith("sma"))
+    .map(([k, v], n) => lineFor(v, n === 0 ? "#1f6feb" : "#a371f7")).join("");
+
+  // 체결 마커: 차트 구간 안의 것만
+  const t0 = new Date(bars[0].ts).getTime();
+  const t1 = new Date(bars[bars.length - 1].ts).getTime();
+  const marks = (d.fills || []).map(f => {
+    const t = new Date(f.ts).getTime();
+    if (t < t0 || t > t1) return "";
+    const i = Math.round(((t - t0) / Math.max(1, t1 - t0)) * (bars.length - 1));
+    const py = y(+f.price);
+    const col = f.side === "BUY" ? "#1f6feb" : "#d29922";
+    return `<circle cx="${x(i)}" cy="${py}" r="4" fill="${col}"
+              stroke="#fff" stroke-width="1"><title>${esc(f.side)} ${esc(f.qty)}
+              @ ${esc(f.price)}</title></circle>`;
+  }).join("");
+
+  const axis = `<line x1="${PAD}" y1="${H - PAD}" x2="${W - PAD}" y2="${H - PAD}"
+      stroke="#8886"/><line x1="${PAD}" y1="${PAD}" x2="${PAD}" y2="${H - PAD}" stroke="#8886"/>
+    <text x="4" y="${y(hi) + 4}" font-size="10" fill="#888">${hi.toFixed(2)}</text>
+    <text x="4" y="${y(lo) + 4}" font-size="10" fill="#888">${lo.toFixed(2)}</text>`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+    ${axis}${candles}${inds}${marks}</svg>
+    <div class="sub">캔들 ${bars.length}개 · 파란/보라선 = SMA ·
+      점 = 체결(파랑 매수, 주황 매도)</div>`;
+}
+
+$("ch-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("ch-status").textContent = " 불러오는 중…";
+  try {
+    const d = await api(`/api/chart?symbol=${encodeURIComponent($("ch-symbol").value)}` +
+      `&tf=${encodeURIComponent($("ch-tf").value)}&limit=${encodeURIComponent($("ch-limit").value)}`);
+    $("ch-status").textContent = "";
+    kv($("ch-meta"), {심볼: d.symbol, 타임프레임: d.timeframe,
+      "표시 봉": d.count, "저장된 봉": d.total_stored,
+      구간: `${d.bars[0].ts} ~ ${d.bars[d.bars.length - 1].ts}`});
+    $("ch-plot").innerHTML = drawChart(d);
+
+    const last = (arr) => {
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i] !== null) return arr[i];
+      return null;
+    };
+    $("ch-ind").innerHTML = table(
+      Object.entries(d.indicators).map(([k, v]) => ({
+        name: k, value: last(v) === null ? "—" : (+last(v)).toFixed(4),
+        valid: v.filter(x => x !== null).length})),
+      [{label: "지표", key: "name"}, {label: "최근값", key: "value", num: true},
+       {label: "유효 봉", key: "valid", num: true}]);
+
+    $("ch-fills").innerHTML = table(d.fills, [
+      {label: "시각", key: "ts"}, {label: "방향", key: "side"},
+      {label: "수량", key: "qty", num: true}, {label: "가격", key: "price", num: true},
+      {label: "수수료", key: "fee", num: true}]);
+  } catch (err) {
+    $("ch-status").textContent = "";
+    $("ch-plot").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+    $("ch-meta").innerHTML = ""; $("ch-ind").innerHTML = ""; $("ch-fills").innerHTML = "";
+  }
+};
+
+// -- 백테스트 ---------------------------------------------------------
 async function loadBacktest() {
   const list = await api("/api/strategies");
   const sel = $("bt-strategy");
   if (!sel.options.length) {
     sel.innerHTML = list.map(s =>
       `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
-    $("bt-tf").innerHTML = ["1m","3m","5m","15m","1h","1d","1w"]
-      .map(t => `<option${t === "1d" ? " selected" : ""}>${t}</option>`).join("");
+    fillTfSelect($("bt-tf"), "1d");
     sel.onchange = () => showParams(list);
   }
   showParams(list);
@@ -208,7 +497,6 @@ function showParams(list) {
     : "받는 파라미터: " + (s.params || []).map(p =>
         `${esc(p.name)}:${esc(p.type)}=${esc(p.default)}`).join(" · ");
 }
-
 $("bt-form").onsubmit = async (e) => {
   e.preventDefault();
   $("bt-status").textContent = " 실행 중…";
@@ -225,14 +513,11 @@ $("bt-form").onsubmit = async (e) => {
   }
   try {
     const r = await api("/api/backtest", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
+      method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
         strategy: $("bt-strategy").value, symbol: $("bt-symbol").value,
         tf: $("bt-tf").value, cash: $("bt-cash").value,
-        from: $("bt-from").value, to: $("bt-to").value, params,
-      }),
-    });
+        from: $("bt-from").value, to: $("bt-to").value, params})});
     $("bt-status").textContent = " 완료";
     const pct = (x) => (x * 100).toFixed(2) + "%";
     $("bt-result").innerHTML = `
@@ -243,7 +528,7 @@ $("bt-form").onsubmit = async (e) => {
         <div>CAGR / Sharpe</div><div>${pct(r.cagr)} / ${r.sharpe.toFixed(2)}</div>
         <div>MDD / 승률</div><div>${pct(r.max_drawdown)} / ${pct(r.win_rate)}</div>
         <div>체결 / 거래</div><div>${esc(r.fills)} / ${esc(r.trade_count)}</div>
-        <div>거부</div><div>${esc(r.rejections)} ${JSON.stringify(r.rejection_rules)}</div>
+        <div>거부</div><div>${esc(r.rejections)} ${esc(JSON.stringify(r.rejection_rules))}</div>
         <div>digest</div><div>${esc(r.digest)}</div>
         <div>리포트</div><div><a href="/reports/${encodeURIComponent(r.report)}"
           target="_blank">${esc(r.report)}</a></div>
@@ -254,55 +539,19 @@ $("bt-form").onsubmit = async (e) => {
   }
 };
 
-async function loadAccount() {
-  const p = await api("/api/portfolio");
-  kv($("pf"), {exists: p.exists, snapshot: p.snapshot ?? false,
-               cash_usd: p.cash_usd, realized_pnl: p.realized_pnl});
-  $("pf-positions").innerHTML = table(p.positions, [
-    {label: "심볼", key: "symbol"}, {label: "수량", key: "qty", num: true},
-    {label: "평단", key: "avg_price", num: true}, {label: "진입", key: "opened_at"}]);
-
-  const o = await api("/api/orders");
-  const cols = [
-    {label: "주문ID", key: "client_order_id"}, {label: "심볼", key: "symbol"},
-    {label: "방향", key: "side"}, {label: "수량", key: "qty", num: true},
-    {label: "상태", key: "status"}, {label: "지정가", key: "limit_price", num: true},
-    {label: "생성", key: "created_at"}];
-  $("orders").innerHTML =
-    "<b>미체결</b>" + table(o.open, cols) + "<b>UNKNOWN</b>" + table(o.unknown, cols);
-
-  const f = await api("/api/fills");
-  $("fills").innerHTML = table(f, [
-    {label: "시각", key: "ts"}, {label: "심볼", key: "symbol"},
-    {label: "방향", key: "side"}, {label: "수량", key: "qty", num: true},
-    {label: "가격", key: "price", num: true}, {label: "수수료", key: "fee", num: true}]);
-}
-
+// -- 데이터 -----------------------------------------------------------
 async function loadData() {
   const d = await api("/api/data");
   $("stored").innerHTML = table(d, [
     {label: "심볼", key: "symbol"}, {label: "TF", key: "timeframe"},
     {label: "연도", key: "years"}, {label: "파일", key: "files", num: true},
     {label: "크기(KB)", num: true, get: r => Math.round(r.bytes / 1024)}]);
+  const o = OVERVIEW || (await loadOverview());
+  kv($("market"), o.market);
+  kv($("config"), o.config);
 }
 
-async function loadCatalog() {
-  const s = await api("/api/strategies");
-  $("strategies").innerHTML = table(s, [
-    {label: "이름", key: "name"}, {label: "클래스", key: "class"},
-    {label: "파라미터", get: r => r.error ? "ERROR: " + r.error
-       : (r.params || []).map(p => `${p.name}:${p.type}=${p.default}`).join(", ")}]);
-
-  await loadCatalogExchanges();
-
-  const u = await api("/api/universe");
-  $("universe").innerHTML = u.error
-    ? `<div class="err">${esc(u.error)}</div>`
-    : table(Object.entries(u.groups).map(([k, v]) => ({g: k, n: v})),
-        [{label: "그룹", key: "g"}, {label: "심볼 수", key: "n", num: true}]);
-}
-
-// -- 심볼 검색 · 등록 ------------------------------------------------
+// -- 전략·거래소 ------------------------------------------------------
 $("sym-form").onsubmit = async (e) => {
   e.preventDefault();
   const q = $("sym-q").value.trim();
@@ -331,8 +580,7 @@ $("sym-form").onsubmit = async (e) => {
         try {
           const res = await api("/api/symbols/add", {
             method: "POST", headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({symbol: b.dataset.add}),
-          });
+            body: JSON.stringify({symbol: b.dataset.add})});
           b.textContent = res.already_present ? "이미 있음" : `${res.exchange} 등록됨`;
           loadCatalogExchanges();
         } catch (err) {
@@ -358,6 +606,21 @@ async function loadCatalogExchanges() {
          {label: "심볼", key: "syms"}]);
 }
 
+async function loadCatalog() {
+  const s = await api("/api/strategies");
+  $("strategies").innerHTML = table(s, [
+    {label: "이름", key: "name"}, {label: "클래스", key: "class"},
+    {label: "파라미터", get: r => r.error ? "ERROR: " + r.error
+       : (r.params || []).map(p => `${p.name}:${p.type}=${p.default}`).join(", ")}]);
+  await loadCatalogExchanges();
+  const u = await api("/api/universe");
+  $("universe").innerHTML = u.error
+    ? `<div class="err">${esc(u.error)}</div>`
+    : table(Object.entries(u.groups).map(([k, v]) => ({g: k, n: v})),
+        [{label: "그룹", key: "g"}, {label: "심볼 수", key: "n", num: true}]);
+}
+
+// -- 리포트 -----------------------------------------------------------
 async function loadReports() {
   const r = await api("/api/reports");
   $("reports-list").innerHTML = table(r, [
@@ -371,21 +634,22 @@ async function loadReports() {
   });
 }
 
-const LOADERS = {overview: loadOverview, backtest: loadBacktest, account: loadAccount,
-                 data: loadData, catalog: loadCatalog, reports: loadReports};
+const LOADERS = {
+  live: () => loadTradeTab("live"), paper: () => loadTradeTab("paper"),
+  chart: async () => { if (!$("ch-tf").options.length) fillTfSelect($("ch-tf"), "1d"); },
+  backtest: loadBacktest, data: loadData, catalog: loadCatalog, reports: loadReports,
+};
 
 async function load(tab) {
-  try { await LOADERS[tab](); }
+  try { await loadOverview(); await LOADERS[tab](); }
   catch (err) {
     const el = $(tab).querySelector("div") || $(tab);
     el.innerHTML = `<div class="err">${esc(err.message)}</div>`;
   }
 }
 
-load("overview");
-setInterval(() => {           // 게이트·장 상태는 계속 갱신한다
-  if ($("overview").classList.contains("on")) loadOverview().catch(() => {});
-}, 15000);
+load("live");
+setInterval(() => loadOverview().catch(() => {}), 15000);
 </script>
 </body>
 </html>

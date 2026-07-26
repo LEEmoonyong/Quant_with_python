@@ -493,6 +493,80 @@ def run_backtest(
     }
 
 
+def chart(
+    repo: object,
+    symbol: str,
+    tf: Timeframe,
+    *,
+    indicators: object,
+    limit: int = 300,
+    now: datetime,
+    state_path: str | Path | None = None,
+    sma_fast: int = 20,
+    sma_slow: int = 60,
+) -> dict[str, Any]:
+    """차트 탭 데이터 — OHLC + 지표 + 그 종목의 체결 내역.
+
+    **저장된 봉만 쓴다** (네트워크 없음). 없으면 `data sync` 를 안내한다.
+
+    지표는 화면 표시용이라 `float` 다 (D-007). 봉의 가격은 `Decimal` 로 두고
+    JSON 에서 문자열로 나간다 — 차트는 숫자가 필요하므로 `ohlc_num` 을 따로 준다.
+    """
+    from qus.core.clock import ensure_utc, floor_to_timeframe
+
+    end = floor_to_timeframe(ensure_utc(now), tf)
+    # 넉넉히 읽어 마지막 limit 개만 쓴다. 지표 워밍업이 화면 밖에서 채워지게.
+    start = datetime(1970, 1, 1, tzinfo=UTC)
+    bars = repo.load(symbol, tf, start, end)  # type: ignore[attr-defined]
+    if not bars:
+        raise ConfigError(f"저장된 봉이 없다: {symbol} {tf.value} (먼저 `data sync` 로 수집할 것)")
+
+    closes = [b.close for b in bars]
+    fast = indicators.sma(closes, sma_fast) if len(bars) >= sma_fast else []  # type: ignore[attr-defined]
+    slow = indicators.sma(closes, sma_slow) if len(bars) >= sma_slow else []  # type: ignore[attr-defined]
+    rsi = indicators.rsi(closes, 14) if len(bars) > 14 else []  # type: ignore[attr-defined]
+
+    tail = bars[-limit:]
+    offset = len(bars) - len(tail)
+
+    def slice_line(line: list[float]) -> list[float | None]:
+        # NaN 은 JSON 이 모른다. null 로 바꿔 화면이 "값 없음"으로 그리게 한다.
+        return [
+            None if (i >= len(line) or _isnan(line[i])) else line[i]
+            for i in range(offset, len(bars))
+        ]
+
+    fills_rows = [f for f in fills(state_path, symbol)] if state_path is not None else []
+
+    return {
+        "symbol": symbol,
+        "timeframe": tf.value,
+        "count": len(tail),
+        "total_stored": len(bars),
+        "bars": [
+            {
+                "ts": b.ts,
+                "open": b.open,
+                "high": b.high,
+                "low": b.low,
+                "close": b.close,
+                "volume": b.volume,
+            }
+            for b in tail
+        ],
+        "indicators": {
+            f"sma{sma_fast}": slice_line(fast),
+            f"sma{sma_slow}": slice_line(slow),
+            "rsi14": slice_line(rsi),
+        },
+        "fills": fills_rows,
+    }
+
+
+def _isnan(value: float) -> bool:
+    return value != value  # NaN 은 자기 자신과 다르다
+
+
 def _optional_candles() -> object | None:
     """`CandlestickSet` 구현. TA-Lib 미설치면 `None` (선택 포트, D-015)."""
     try:

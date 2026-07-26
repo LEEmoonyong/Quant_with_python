@@ -987,11 +987,56 @@ def _make_duckdb_repo() -> BarRepository:
     )
 
 
-def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
-    """로컬 대시보드. **주문 기능이 없다** — 읽기 전용 + 백테스트뿐이다.
+def _make_kis_broker(secrets: Secrets, settings: Mapping[str, Any]) -> object:
+    """대시보드 수동 주문용 KIS 브로커. **`KIS_ENV` 가 가리키는 도메인으로만 간다.**
 
-    페이퍼/실전 세션 시작은 일부러 넣지 않았다. 버튼 하나로 매매가 시작되는 경로를
-    만들면 멈춤 지점 #2(첫 실주문 승인)가 우회된다 (`qus.web` 패키지 docstring).
+    URL 을 코드에 박지 않는다 (KIS_NOTES §8) — `.env` 의 `KIS_ENV` 가 paper/live 를
+    정하고, 여기서는 그 값으로 설정에서 도메인을 고를 뿐이다.
+    """
+    from qus.adapters.broker.kis_broker import KISBroker
+    from qus.adapters.kis.auth import TokenManager
+    from qus.adapters.kis.ratelimit import TokenBucket
+    from qus.adapters.kis.rest import KisRestClient
+    from qus.adapters.store.sqlite_state import SqliteStateStore
+    from qus.exchanges import load_exchange_resolver
+
+    kis = settings.get("kis")
+    if not isinstance(kis, dict):
+        raise ConfigError("설정에 kis 섹션이 없다")
+    rest_base = kis["rest"]["live_base" if secrets.kis_env == "live" else "paper_base"]
+
+    bucket = TokenBucket(float(secrets.kis_rate_limit_per_sec), capacity=1)
+    state = SqliteStateStore(secrets.state_db_path)
+    token = TokenManager(
+        base_url=rest_base,
+        app_key=secrets.app_key,
+        app_secret=secrets.app_secret,
+        state=state,
+        rate_limiter=bucket,
+    )
+    rest = KisRestClient(
+        base_url=rest_base,
+        app_key=secrets.app_key,
+        app_secret=secrets.app_secret,
+        env=secrets.kis_env,
+        cano=secrets.account_no,
+        acnt_prdt_cd=(
+            secrets.kis_live_account_product_code
+            if secrets.kis_env == "live"
+            else secrets.kis_paper_account_product_code
+        ),
+        token=token,
+        rate_limiter=bucket,
+    )
+    return KISBroker(rest=rest, state=state, resolve_exchange=load_exchange_resolver())
+
+
+def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
+    """로컬 대시보드.
+
+    수동 주문 버튼이 있지만 **게이트는 하나도 풀려 있지 않다** — `qus.web.trading`
+    이 환경 일치·실계좌 게이트·킬스위치·거래소·주문당 금액·확인 문구를 서버에서
+    강제한다. 세션(전략 자동매매) 시작·중지는 여전히 CLI 전용이다.
     """
     from qus.adapters.calendar.pmc_calendar import PmcCalendar
     from qus.exchanges import DEFAULT_EXCHANGES_PATH
@@ -1013,6 +1058,9 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         report_dir=args.report,
         exchanges_path=DEFAULT_EXCHANGES_PATH,
         universe_path=DEFAULT_UNIVERSE_PATH,
+        # 브로커는 **주문 탭을 실제로 쓸 때** 만들어진다. 대시보드를 띄우는 것만으로
+        # KIS 토큰을 발급받지 않는다.
+        broker_factory=lambda: _make_kis_broker(secrets, ctx.settings),
         now=ctx.now,
     )
     httpd = serve(dashboard, host=args.host, port=args.port)

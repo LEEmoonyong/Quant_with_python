@@ -21,13 +21,17 @@ GET  /api/reports       리포트 목록
 GET  /api/symbols/search?q=  Yahoo 심볼 검색 + 거래소 자동 확인
 POST /api/symbols/add   확인된 심볼을 config/exchanges.yaml 에 등록
 POST /api/backtest      백테스트 실행
+POST /api/order/preview 주문을 내지 않고 게이트만 확인
+POST /api/order/submit  ★ 실제 주문 제출
 GET  /reports/<name>    리포트 HTML 서빙
 ```
 
-**주문 엔드포인트는 없다.** 페이퍼/실전 세션 시작·중지도 없다 (패키지 docstring).
-쓰기는 위 POST 둘뿐이며, 어느 쪽도 매매를 시작하지 않는다.
+주문 게이트는 `qus.web.trading` 이 **서버에서** 강제한다 — UI 로 끌 수 없다.
+**세션(전략 자동매매) 시작·중지는 없다.** 사람이 한 건 내는 주문과 전략이 무한히
+내는 주문은 위험의 크기가 다르다 (패키지 docstring).
 """
 
+import asyncio
 import json
 import threading
 from collections.abc import Iterator
@@ -44,7 +48,7 @@ import structlog
 from qus.config import Secrets
 from qus.core.errors import QusError
 from qus.core.models import Timeframe
-from qus.web import service
+from qus.web import service, trading
 from qus.web.page import PAGE_HTML
 
 log = structlog.get_logger(__name__)
@@ -55,6 +59,13 @@ DEFAULT_PORT = 8765
 
 #: 리포트 HTML 최대 크기. 그 이상이면 브라우저가 어차피 버거워한다.
 _MAX_REPORT_BYTES = 64 * 1024 * 1024
+
+#: 허용된 쓰기 경로. **여기 있는 것만 POST 를 받는다.**
+#: `/api/order/submit` 이 포함돼 있으므로 이 목록은 곧 "무엇이 매매를 시작할 수
+#: 있는가"의 답이다. 늘릴 때 반드시 그 질문을 먼저 할 것.
+POST_ROUTES = frozenset(
+    {"/api/backtest", "/api/symbols/add", "/api/order/preview", "/api/order/submit"}
+)
 
 
 class DashboardServer:
@@ -75,6 +86,9 @@ class DashboardServer:
         exchanges_path: Path,
         universe_path: Path,
         lookup: object | None = None,
+        broker_factory: Any = None,  # noqa: ANN401 - 실브로커 지연 생성 (주문 탭에서만)
+        resolve_exchange: Any = None,  # noqa: ANN401 - Callable[[str], UsExchange]
+        max_order_notional_usd: Decimal | None = None,
         now: Any = None,  # noqa: ANN401 - Callable[[], datetime]. 테스트가 시간을 고정한다
     ) -> None:
         self.secrets = secrets
@@ -88,7 +102,87 @@ class DashboardServer:
         self._repo: object | None = None
         self._repo_lock = threading.Lock()
         self._lookup = lookup
+        self._broker_factory = broker_factory
+        self._broker: object | None = None
+        self._broker_lock = threading.Lock()
+        self._resolve_exchange = resolve_exchange
+        self._max_order_notional_usd = max_order_notional_usd
         self.now = now or (lambda: datetime.now(UTC))
+
+    # ------------------------------------------------------------------
+    # 주문 (게이트는 trading.py 가 강제한다)
+    # ------------------------------------------------------------------
+    def _order_limits(self) -> Decimal:
+        """주문당 최대 금액. 설정에 없으면 **거부한다** — 무제한으로 열지 않는다."""
+        if self._max_order_notional_usd is not None:
+            return self._max_order_notional_usd
+        from qus.config import load_risk_limits
+
+        return load_risk_limits(dict(self.settings)).max_order_notional_usd
+
+    def _exchange_resolver(self) -> Any:  # noqa: ANN401
+        if self._resolve_exchange is None:
+            from qus.exchanges import load_exchange_resolver
+
+            self._resolve_exchange = load_exchange_resolver(self.exchanges_path)
+        return self._resolve_exchange
+
+    def chart(self, symbol: str, raw_tf: str, limit: int) -> dict[str, Any]:
+        """차트 데이터. 저장소는 백테스트와 같이 **쓰고 나서 닫는다**(락 방지)."""
+        from qus.adapters.indicators.numpy_set import NumpyIndicators
+        from qus.core.errors import ConfigError
+
+        ticker = symbol.strip().upper()
+        if not ticker:
+            raise ConfigError("symbol 은 필수다")
+        try:
+            tf = Timeframe(raw_tf.strip())
+        except ValueError:
+            valid = ", ".join(t.value for t in Timeframe)
+            raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
+
+        with self.repo() as repo:
+            return service.chart(
+                repo,
+                ticker,
+                tf,
+                indicators=NumpyIndicators(),
+                limit=limit,
+                now=self.now(),
+                state_path=self.secrets.state_db_path,
+            )
+
+    def order_preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        """주문을 내지 않고 게이트만 확인한다 (브로커·네트워크 없음)."""
+        return trading.preview_order(
+            body,
+            secrets=self.secrets,
+            max_order_notional_usd=self._order_limits(),
+            resolve_exchange=self._exchange_resolver(),
+        )
+
+    def broker(self) -> object:
+        """실브로커. **주문 탭을 실제로 쓸 때만** 만든다.
+
+        지연 생성인 이유: 대시보드를 띄우는 것만으로 KIS 에 토큰을 발급받을 이유가
+        없다. 조회만 하는 세션이 대부분이다.
+        """
+        with self._broker_lock:
+            if self._broker is None:
+                if self._broker_factory is None:
+                    raise QusError("이 대시보드에는 브로커가 배선돼 있지 않다 (주문 불가)")
+                self._broker = self._broker_factory()
+            return self._broker
+
+    async def order_submit(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await trading.submit_order(
+            body,
+            secrets=self.secrets,
+            max_order_notional_usd=self._order_limits(),
+            resolve_exchange=self._exchange_resolver(),
+            broker=self.broker(),
+            now=self.now(),
+        )
 
     def lookup(self) -> object:
         """심볼 조회기. 주입이 없으면 기본 yfinance 구현을 늦게 만든다.
@@ -189,6 +283,22 @@ def _parse_backtest(body: dict[str, Any]) -> service.BacktestRequest:
     )
 
 
+def _int_param(query: dict[str, list[str]], name: str, *, default: int, maximum: int) -> int:
+    """쿼리 파라미터를 정수로. 범위를 벗어나면 자른다(요청을 거부하지 않는다).
+
+    화면이 보낸 숫자가 조금 크다고 오류를 내면 쓰기 불편하고, 무제한으로 두면
+    브라우저가 죽는다. 상한으로 자르는 쪽이 맞다.
+    """
+    raw = (query.get(name) or [""])[0]
+    if not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(1, min(value, maximum))
+
+
 def _parse_dt(raw: object) -> datetime | None:
     """`YYYY-MM-DD` → UTC 자정. 비어 있으면 None (naive 는 만들지 않는다, 규칙 3)."""
     from qus.core.errors import ConfigError
@@ -262,6 +372,11 @@ class _Handler(BaseHTTPRequestHandler):
         elif route == "/api/symbols/search":
             term = (query.get("q") or [""])[0]
             self._json(service.search_symbols(dash.lookup(), term))
+        elif route == "/api/chart":
+            symbol = (query.get("symbol") or [""])[0]
+            raw_tf = (query.get("tf") or ["1d"])[0]
+            limit = _int_param(query, "limit", default=300, maximum=2000)
+            self._json(dash.chart(symbol, raw_tf, limit))
         elif route == "/api/data":
             self._json(service.stored_data(dash.secrets.data_dir))
         elif route == "/api/portfolio":
@@ -300,10 +415,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 규약
         route = urlparse(self.path).path.rstrip("/") or "/"
-        # 쓰기 경로는 이 둘뿐이다. **주문은 없다** (패키지 docstring).
+        # 쓰기 경로 목록. **주문(`/api/order/submit`)이 여기 있으므로**, 무언가를
+        # 더할 때는 "이게 매매를 시작할 수 있나"를 먼저 답할 것.
         #   /api/backtest       저장된 봉으로 계산 + 리포트 HTML 생성
         #   /api/symbols/add    config/exchanges.yaml 에 심볼 등록
-        if route not in ("/api/backtest", "/api/symbols/add"):
+        #   /api/order/preview  주문을 내지 않고 게이트만 확인
+        #   /api/order/submit   ★ 실제 주문 제출 (게이트는 trading.py 가 강제)
+        if route not in POST_ROUTES:
             self._error(404, f"없는 경로다: {route}")
             return
         try:
@@ -311,12 +429,18 @@ class _Handler(BaseHTTPRequestHandler):
             if route == "/api/symbols/add":
                 symbol = str(body.get("symbol", "")).strip()
                 self._json(service.add_symbol(self.dash.lookup(), symbol, self.dash.exchanges_path))
-                return
-            self._json(self.dash.backtest(body))
+            elif route == "/api/order/preview":
+                self._json(self.dash.order_preview(body))
+            elif route == "/api/order/submit":
+                # 브로커가 async 라 이 요청에서만 이벤트 루프를 띄운다.
+                # 핸들러는 요청당 한 스레드라 루프가 겹치지 않는다.
+                self._json(asyncio.run(self.dash.order_submit(body)))
+            else:
+                self._json(self.dash.backtest(body))
         except QusError as exc:
             self._error(400, f"{type(exc).__name__}: {exc}")
-        except Exception as exc:  # noqa: BLE001 — 백테스트 실패가 서버를 죽이면 안 된다
-            log.warning("dashboard backtest failed", error=str(exc))
+        except Exception as exc:  # noqa: BLE001 — 요청 실패가 서버를 죽이면 안 된다
+            log.warning("dashboard POST failed", route=route, error=str(exc))
             self._error(500, f"{type(exc).__name__}: {exc}")
 
     def _read_json(self) -> dict[str, Any]:

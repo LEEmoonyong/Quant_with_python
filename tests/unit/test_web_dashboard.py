@@ -389,7 +389,11 @@ def test_HTML_페이지가_뜬다(dashboard: DashboardServer):
     with running(dashboard) as base, urlopen(f"{base}/", timeout=10) as res:  # noqa: S310
         html = res.read().decode("utf-8")
     assert "qus dashboard" in html
-    assert "주문 기능 없음" in html  # 화면에도 명시된다
+    # 요청된 탭이 전부 있어야 한다
+    for tab in ("live", "paper", "chart", "backtest", "data", "catalog", "reports"):
+        assert f'data-tab="{tab}"' in html, f"{tab} 탭이 없다"
+    # 세션은 여전히 CLI 전용임을 화면이 말해야 한다
+    assert "CLI 로만 시작한다" in html
 
 
 def test_읽기_API_들이_전부_응답한다(dashboard: DashboardServer):
