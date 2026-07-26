@@ -29,6 +29,22 @@ core 에서 `float()` 을 부르지 않아도 된다.
 
 각 피연산자가 요구하는 봉 수 중 가장 큰 값 + 2 다. +2 인 이유는 교차 판정에
 직전/현재 두 개의 **유효한** 값이 필요하기 때문이다.
+
+## 두 종류의 지표 — `indicator` 와 `talib`
+
+`kind="indicator"` 는 `IndicatorSet` 의 13개다. numpy·talib 두 구현이 1e-9 로
+일치하므로 TA-Lib 없이도 전부 동작한다 (D-010).
+
+`kind="talib"` 은 TA-Lib 함수 99개다. **numpy 짝이 없다.** 그래서 두 가지가 다르다:
+
+1. 계열은 `ctx.require_talib()` 로 얻는다 — 미설치면 시끄럽게 실패한다
+2. 워밍업은 TA-Lib 이 알려주는 `lookback` 이다. 손으로 유도해 적으면 99개 중
+   어딘가가 틀리고, 틀린 워밍업은 "지표가 아직 NaN 인 구간에서 신호를 내는
+   전략"으로 조용히 둔갑한다
+
+2번 때문에 `RuleStrategy` 는 **생성자에서** `TalibFunctionSet` 을 받는다
+(`warmup_bars` 가 `__init__` 에서 확정되므로 ctx 를 기다릴 수 없다).
+자세한 이유는 `Strategy.wants_talib_functions` 의 docstring 에 있다.
 """
 
 from collections.abc import Mapping, Sequence
@@ -39,6 +55,7 @@ from typing import ClassVar
 
 from qus.core.errors import StrategyError
 from qus.core.models import Bar, Side, Signal, Timeframe
+from qus.core.ports import TalibFunctionSet
 from qus.core.strategy.base import ParamSpec, Strategy
 from qus.core.strategy.context import StrategyContext
 
@@ -63,6 +80,9 @@ _INDICATORS: dict[str, tuple[str, ...]] = {
 #: 가격 피연산자. 봉에서 바로 꺼낸다 (`Decimal`).
 _PRICES: frozenset[str] = frozenset({"open", "high", "low", "close", "volume"})
 
+#: 피연산자 종류.
+_KINDS: frozenset[str] = frozenset({"indicator", "price", "const", "talib"})
+
 #: 지원하는 비교/교차 연산자.
 _OPERATORS: frozenset[str] = frozenset({"<", "<=", ">", ">=", "cross_above", "cross_below"})
 
@@ -71,10 +91,16 @@ _OPERATORS: frozenset[str] = frozenset({"<", "<=", ">", ">=", "cross_above", "cr
 class Operand:
     """조건의 한쪽 항.
 
-    `kind` 는 셋 중 하나다:
-    - `indicator` — `name` 이 `_INDICATORS` 의 키. `args` 에 기간 등을 준다
+    `kind` 는 넷 중 하나다:
+    - `indicator` — `name` 이 `_INDICATORS` 의 키(소문자). `args` 에 기간 등을 준다.
+      numpy·talib 두 구현이 1e-9 로 일치하는 13개다 (D-010)
     - `price` — `name` 이 `open/high/low/close/volume`
     - `const` — `value` 를 그대로 쓴다
+    - `talib` — `name` 이 TA-Lib 함수명(대문자). 다중 출력은 `MACD.macdsignal`
+      처럼 성분을 고른다. **numpy 짝이 없어 TA-Lib 설치가 필요하다**
+
+    `indicator` 와 `talib` 은 이름이 겹칠 수 있다(`rsi` vs `RSI`). `kind` 가
+    바로 옆에 있으므로 애매해지지 않는다 — 접두사를 붙이지 않는 이유다.
     """
 
     kind: str
@@ -132,9 +158,91 @@ class RuleSpec:
 # ----------------------------------------------------------------------
 # 검증 / 파싱
 # ----------------------------------------------------------------------
-def parse_operand(raw: Mapping[str, object]) -> Operand:
-    """dict → `Operand`. 모르는 이름·빠진 인자는 여기서 거부한다."""
+def split_talib_name(name: str) -> tuple[str, str]:
+    """`"MACD.macdsignal"` → `("MACD", "macdsignal")`. 성분이 없으면 `("CCI", "")`.
+
+    함수명은 대문자, 출력명은 소문자로 정규화한다 — TA-Lib 의 표기가 그렇고,
+    사용자가 어느 쪽으로 적어도 같은 규칙이 되어야 프리셋이 갈리지 않는다.
+    """
+    func, _, output = name.strip().partition(".")
+    return func.strip().upper(), output.strip().lower()
+
+
+def _parse_talib_operand(raw: Mapping[str, object], talib: TalibFunctionSet | None) -> Operand:
+    """`kind="talib"` 피연산자.
+
+    `talib` 이 `None` 이면 **구조만** 본다(이름 비어있지 않음, 인자가 숫자).
+    미설치 기계에서 프리셋 목록조차 못 읽게 되면 안 되기 때문이다. 이름·인자의
+    유효성은 실행 시점에 어댑터가 시끄럽게 거부한다.
+
+    기존 지표(`indicator`)의 "인자는 1 이상" 규칙을 **적용하지 않는다.**
+    `matype=0` 은 SMA 를 뜻하는 유효한 값이고, TA-Lib 파라미터마다 범위가 다르다.
+    범위 판정은 값의 의미를 아는 어댑터의 일이다.
+    """
+    func, output = split_talib_name(str(raw.get("name", "")))
+    if not func:
+        raise StrategyError(f"talib 피연산자에 함수 이름이 필요하다: {raw!r}")
+
+    raw_args = raw.get("args") or {}
+    if not isinstance(raw_args, Mapping):
+        raise StrategyError(f"{func}: args 는 객체여야 한다: {raw_args!r}")
+
+    args: dict[str, float] = {}
+    for key, value in raw_args.items():
+        if not isinstance(value, int | float) or isinstance(value, bool):
+            raise StrategyError(f"{func}.{key} 는 숫자여야 한다: {value!r}")
+        args[str(key)] = value  # 캐스팅 없이 (D-007)
+
+    if talib is not None:
+        _check_talib_signature(func, output, args, talib)
+
+    name = f"{func}.{output}" if output else func
+    return Operand(kind="talib", name=name, args=args)
+
+
+def _check_talib_signature(
+    func: str, output: str, args: Mapping[str, float], talib: TalibFunctionSet
+) -> None:
+    """TA-Lib 메타데이터로 이름·출력 성분·인자 이름을 검증한다.
+
+    조립 시점에 잡을 수 있는 것을 실행 시점까지 미루지 않는다 — 화면에서 만든
+    규칙이 백테스트 30분 뒤에 오타로 실패하면 사용자가 원인을 못 찾는다.
+    """
+    try:
+        info = talib.info(func)
+    except Exception as exc:
+        # 어댑터는 `ValidationError` 를 내지만, 가짜 구현이 다른 예외를 낼 수도
+        # 있다. 여기서는 전략 조립 오류이므로 `StrategyError` 로 바꿔 올린다.
+        raise StrategyError(f"쓸 수 없는 TA-Lib 함수다: {func!r} ({exc})") from exc
+
+    outputs = [str(o) for o in info["outputs"]]
+    if not output:
+        if len(outputs) > 1:
+            raise StrategyError(
+                f"{func} 는 출력이 {len(outputs)}개다. `{func}.{outputs[0]}` 처럼 "
+                f"성분을 고를 것 (가능: {', '.join(outputs)})"
+            )
+    elif output not in outputs:
+        raise StrategyError(
+            f"{func} 에 없는 출력 성분이다: {output!r} (가능: {', '.join(outputs)})"
+        )
+
+    known = {str(k) for k in info["parameters"]}
+    unknown = sorted(set(args) - known)
+    if unknown:
+        available = ", ".join(sorted(known)) or "(없음)"
+        raise StrategyError(f"{func}: 모르는 인자다(오타?) {unknown} (사용 가능: {available})")
+
+
+def parse_operand(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None) -> Operand:
+    """dict → `Operand`. 모르는 이름·빠진 인자는 여기서 거부한다.
+
+    `talib` 을 주면 `kind="talib"` 피연산자의 이름·출력 성분·인자까지 검증한다.
+    주지 않으면 그 부분은 구조 검증만 한다 (`_parse_talib_operand`).
+    """
     kind = str(raw.get("kind", "")).strip().lower()
+    if kind == "talib":
+        return _parse_talib_operand(raw, talib)
     if kind == "const":
         value = raw.get("value")
         if not isinstance(value, int | float) or isinstance(value, bool):
@@ -152,7 +260,7 @@ def parse_operand(raw: Mapping[str, object]) -> Operand:
         return Operand(kind="price", name=name)
 
     if kind != "indicator":
-        raise StrategyError(f"kind 는 indicator/price/const 여야 한다: {kind!r}")
+        raise StrategyError(f"kind 는 {'/'.join(sorted(_KINDS))} 중 하나여야 한다: {kind!r}")
 
     if name not in _INDICATORS:
         raise StrategyError(f"모르는 지표다: {name!r} (가능: {', '.join(sorted(_INDICATORS))})")
@@ -183,17 +291,23 @@ def parse_operand(raw: Mapping[str, object]) -> Operand:
     return Operand(kind="indicator", name=name, args=args)
 
 
-def parse_condition(raw: Mapping[str, object]) -> Condition:
+def parse_condition(
+    raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None
+) -> Condition:
     op = str(raw.get("op", "")).strip()
     if op not in _OPERATORS:
         raise StrategyError(f"모르는 연산자다: {op!r} (가능: {', '.join(sorted(_OPERATORS))})")
     left, right = raw.get("left"), raw.get("right")
     if not isinstance(left, Mapping) or not isinstance(right, Mapping):
         raise StrategyError(f"조건에 left/right 가 필요하다: {raw!r}")
-    return Condition(left=parse_operand(left), op=op, right=parse_operand(right))
+    return Condition(
+        left=parse_operand(left, talib=talib),
+        op=op,
+        right=parse_operand(right, talib=talib),
+    )
 
 
-def parse_rules(raw: Mapping[str, object]) -> RuleSpec:
+def parse_rules(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None) -> RuleSpec:
     """`{"entry": [...], "exit": [...]}` → `RuleSpec`.
 
     **진입 조건이 비어 있으면 거부한다.** 빈 AND 는 항상 참이라 첫 봉부터 매수한다.
@@ -208,8 +322,8 @@ def parse_rules(raw: Mapping[str, object]) -> RuleSpec:
     if not entry_raw:
         raise StrategyError("entry 조건이 비어 있다. 빈 조건은 항상 참이라 첫 봉부터 매수한다")
 
-    entry = tuple(parse_condition(c) for c in entry_raw if isinstance(c, Mapping))
-    exit_ = tuple(parse_condition(c) for c in exit_raw if isinstance(c, Mapping))
+    entry = tuple(parse_condition(c, talib=talib) for c in entry_raw if isinstance(c, Mapping))
+    exit_ = tuple(parse_condition(c, talib=talib) for c in exit_raw if isinstance(c, Mapping))
     if len(entry) != len(entry_raw):
         raise StrategyError("entry 에 객체가 아닌 항목이 있다")
     if len(exit_) != len(exit_raw):
@@ -220,13 +334,26 @@ def parse_rules(raw: Mapping[str, object]) -> RuleSpec:
 # ----------------------------------------------------------------------
 # 평가
 # ----------------------------------------------------------------------
-def operand_warmup(operand: Operand) -> int:
+def operand_warmup(operand: Operand, *, talib: TalibFunctionSet | None = None) -> int:
     """이 피연산자가 값을 내려면 필요한 최소 봉 수.
 
-    지표 구현의 워밍업 규약과 맞춘다 (D-015 표):
+    기존 13개는 지표 구현의 워밍업 규약과 맞춘다 (D-015 표):
     `adx` 는 `2*period`, `macd` 는 `(slow-1)+(signal-1)+1`,
     `stoch` 은 `(fastk-1)+(slowk-1)+(slowd-1)+1`.
+
+    **`kind="talib"` 은 TA-Lib 이 알려주는 `lookback` 을 그대로 쓴다.** 99개를
+    손으로 유도해 적으면 그중 어딘가가 틀리고, 틀린 워밍업은 "지표가 아직 NaN 인
+    구간에서 신호를 내는 전략"으로 조용히 둔갑한다. 그래서 `talib` 이 없으면
+    어림값을 쓰지 않고 **실패한다.**
     """
+    if operand.kind == "talib":
+        if talib is None:
+            raise StrategyError(
+                f"{operand.name}: TA-Lib 함수의 워밍업은 lookback 으로만 계산할 수 있다. "
+                "TalibFunctionSet 이 주입되지 않았다 — `uv sync --extra talib` 로 설치할 것"
+            )
+        func, _ = split_talib_name(operand.name)
+        return talib.lookback(func, operand.args)
     if operand.kind != "indicator":
         return 1
     a = operand.args
@@ -239,11 +366,19 @@ def operand_warmup(operand: Operand) -> int:
     return int(a["period"])
 
 
-def spec_warmup(spec: RuleSpec) -> int:
-    """규칙 전체의 워밍업. 가장 늦게 유효해지는 피연산자 + 2 (교차 판정용)."""
+def spec_warmup(spec: RuleSpec, *, talib: TalibFunctionSet | None = None) -> int:
+    """규칙 전체의 워밍업. 가장 늦게 유효해지는 피연산자 + 2 (교차 판정용).
+
+    `+2` 로 충분한 이유: `lookback` 이 `L` 이면 첫 유효 인덱스가 `L` 이므로
+    `L+2` 봉이면 인덱스 `L`, `L+1` 두 개가 유효하다 — 교차 판정에 필요한 딱 두 개다.
+    """
     need = 1
     for condition in (*spec.entry, *spec.exit):
-        need = max(need, operand_warmup(condition.left), operand_warmup(condition.right))
+        need = max(
+            need,
+            operand_warmup(condition.left, talib=talib),
+            operand_warmup(condition.right, talib=talib),
+        )
     return need + 2
 
 
@@ -257,6 +392,8 @@ def _series(operand: Operand, ctx: StrategyContext) -> Sequence[Decimal] | Seque
         return [operand.value] * len(ctx.history)
     if operand.kind == "price":
         return [getattr(bar, operand.name) for bar in ctx.history]
+    if operand.kind == "talib":
+        return _talib_series(operand, ctx)
 
     ind = ctx.indicators
     a = operand.args
@@ -291,6 +428,44 @@ def _series(operand: Operand, ctx: StrategyContext) -> Sequence[Decimal] | Seque
         )
         return {"stoch.k": slow_k, "stoch.d": slow_d}[name]
     raise StrategyError(f"평가할 수 없는 지표다: {name!r}")  # pragma: no cover - 파싱이 막는다
+
+
+def _talib_series(operand: Operand, ctx: StrategyContext) -> Sequence[float]:
+    """`kind="talib"` 피연산자의 계열.
+
+    `ctx.require_talib()` 로 꺼내므로 미설치 환경에서는 **시끄럽게 실패한다.**
+    조용히 빈 계열을 돌려주면 "신호가 한 번도 안 나는 전략"이 되어, 전략이 틀린
+    건지 라이브러리가 없는 건지 구분할 수 없다.
+
+    OHLCV 다섯 계열을 항상 넘긴다. 함수가 실제로 무엇을 쓰는지는 어댑터가
+    메타데이터를 보고 고르므로 여기서 알 필요가 없다.
+    """
+    ta = ctx.require_talib()
+    func, output = split_talib_name(operand.name)
+    series = ta.call(
+        func,
+        open_=ctx.opens(),
+        high=ctx.highs(),
+        low=ctx.lows(),
+        close=ctx.closes(),
+        volume=ctx.volumes(),
+        args=operand.args,
+    )
+    if not output:
+        # 다중 출력을 성분 없이 쓰는 것은 파싱이 막는다(talib 이 주어졌을 때).
+        # 미설치 기계에서 만든 규칙이 흘러올 수 있으므로 여기서도 확인한다.
+        if len(series) != 1:
+            raise StrategyError(
+                f"{func} 는 출력이 {len(series)}개다. `이름.출력명` 으로 성분을 고를 것"
+            )
+        return series[0]
+
+    outputs = [str(o) for o in ta.info(func)["outputs"]]
+    if output not in outputs:
+        raise StrategyError(
+            f"{func} 에 없는 출력 성분이다: {output!r} (가능: {', '.join(outputs)})"
+        )
+    return series[outputs.index(output)]
 
 
 def _at(series: Sequence[Decimal] | Sequence[float], back: int) -> Decimal | float | None:
@@ -372,6 +547,10 @@ class RuleStrategy(Strategy):
 
     name: ClassVar[str] = "rule"
 
+    #: 생성자에 `talib_functions=` 를 받는다. 구성 지점이 이 플래그를 보고 넘긴다.
+    #: 이유는 `Strategy.wants_talib_functions` 의 docstring 에 있다.
+    wants_talib_functions: ClassVar[bool] = True
+
     param_specs: ClassVar[tuple[ParamSpec, ...]] = (
         # 규칙 자체. 구조 검증은 `parse_rules` 가 한다(ParamSpec 은 타입만 본다).
         ParamSpec("rules", dict, required=True),
@@ -384,12 +563,18 @@ class RuleStrategy(Strategy):
         self,
         params: Mapping[str, object] | None = None,
         timeframe: Timeframe = Timeframe.D1,
+        *,
+        talib_functions: TalibFunctionSet | None = None,
     ) -> None:
         raw = (params or {}).get("rules")
         if not isinstance(raw, Mapping):
             raise StrategyError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
-        # 워밍업 계산에 규칙이 필요하므로 super().__init__ 보다 먼저 파싱한다.
-        self.spec = parse_rules(raw)
+        # 둘 다 `super().__init__` 보다 먼저 둔다 — 거기서 `compute_warmup()` 이
+        # 불리고, 그 계산이 이 두 개를 쓴다.
+        # `talib_functions` 를 파싱에 넘기면 TA-Lib 함수 이름·출력 성분·인자도
+        # 이 시점에 검증된다(주지 않으면 구조 검증만).
+        self._talib_functions = talib_functions
+        self.spec = parse_rules(raw, talib=talib_functions)
         super().__init__(params, timeframe)
         self.stop_pct = self.param_decimal("stop_pct")
         self.label = self.param_str("label")
@@ -397,7 +582,13 @@ class RuleStrategy(Strategy):
             raise StrategyError(f"stop_pct 는 0 초과 1 미만이어야 한다: {self.stop_pct}")
 
     def compute_warmup(self) -> int:
-        return spec_warmup(self.spec)
+        """규칙에서 계산한다. TA-Lib 함수를 쓰면 `lookback` 이 필요하다.
+
+        **평가 시점의 접근은 `ctx.require_talib()` 이다.** 여기 저장한 포트는
+        워밍업 계산 전용이며, 둘이 같은 객체를 가리키게 배선하는 것은 구성
+        지점의 책임이다 (`cli.py` / `web/service.py`).
+        """
+        return spec_warmup(self.spec, talib=self._talib_functions)
 
     def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
         # 청산을 먼저 본다. 같은 봉에서 둘 다 참이면 파는 쪽을 택한다 —

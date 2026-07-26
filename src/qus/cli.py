@@ -547,6 +547,20 @@ def _make_candles() -> object | None:
     return TalibCandlesticks()
 
 
+def _make_talib() -> object | None:
+    """`TalibFunctionSet` 구현을 만든다. TA-Lib 이 없으면 `None`.
+
+    `_make_candles()` 와 같은 성격의 선택 포트다. 없으면 기존 13개 지표로 만든
+    전략은 그대로 돌고, TA-Lib 함수를 쓴 규칙만 명확한 오류를 본다.
+    """
+    try:
+        from qus.adapters.indicators.talib_functions import TalibFunctions
+    except ImportError:
+        log.info("TA-Lib not installed; TA-Lib function operands unavailable")
+        return None
+    return TalibFunctions()
+
+
 def _parse_params(raw: Sequence[str]) -> dict[str, object]:
     """`--param fast=20` 들을 dict 로.
 
@@ -579,7 +593,13 @@ def _instantiate_strategy(name: str, params: Sequence[str], tf: Timeframe) -> St
         raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
     module, cls_name = _STRATEGIES[name]
     strategy_cls = getattr(importlib.import_module(module), cls_name)
-    strategy: Strategy = strategy_cls(params=_parse_params(params), timeframe=tf)
+    # 지표를 메타데이터로 다루는 전략(`RuleStrategy`)만 이 포트를 생성자에 받는다.
+    # 워밍업 계산에 쓰이며, TA-Lib 함수를 쓴 규칙은 이걸 주지 않으면 생성 시점에
+    # 실패한다 (`Strategy.wants_talib_functions` 참고).
+    extra: dict[str, object] = {}
+    if getattr(strategy_cls, "wants_talib_functions", False):
+        extra["talib_functions"] = _make_talib()
+    strategy: Strategy = strategy_cls(params=_parse_params(params), timeframe=tf, **extra)
     return strategy
 
 
@@ -616,6 +636,7 @@ def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
         NumpyIndicators(),
         initial_cash=args.cash,
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
+        talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -786,6 +807,7 @@ def _resolve_paper_strategy(
     args.cash = group.cash
 
     strategies = []
+    talib_functions = _make_talib()
     for name in group.presets:
         preset = load_preset(name)
         strategies.append(
@@ -796,6 +818,7 @@ def _resolve_paper_strategy(
                     "label": preset.label,
                 },
                 timeframe=args.tf,
+                talib_functions=talib_functions,  # type: ignore[arg-type]
             )
         )
     # 전략이 하나여도 묶어서 넘긴다 — 신호 합치기 규칙(종목당 하나)이 항상 같게.
@@ -916,6 +939,7 @@ def _build_paper(
         risk=risk,
         state_store=state,
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
+        talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
     )
 
     execution = settings.get("execution")

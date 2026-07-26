@@ -229,10 +229,54 @@ periods`). 봉마다 다른 기간 배열을 만들 수 없으므로 제네릭 �
 | int 파라미터 | `set_parameters(timeperiod=14.0)` 은 `TypeError` 다. JSON 왕복의 `14.0` 은 받고 `14.7` 은 **거부한다**(절삭하면 넣은 값과 도는 값이 달라진다) |
 | 범위 위반 | `RSI(timeperiod=1)` 은 `set_parameters` 를 **통과하고** `lookback` 이 `-1` 이 되며, 실패는 호출 시점에 raw `Exception` 으로 터진다. 음수 lookback 을 거부하고 예외를 `ValidationError` 로 변환한다 |
 
-**②를 시작할 때 알아야 할 것:** `Operand.kind = "talib"`, `name` 은 `CCI` 또는
-`MACD.macdsignal`. 워밍업은 `ta.lookback(name, args) + 2`(교차 판정용 `+2` 규약 유지).
-`StrategyContext` 에 `talib_functions: TalibFunctionSet | None` + `require_talib()` 가
-아직 **없다** — ②에서 추가한다.
+### ② 규칙 엔진 연결 — **완료** (2026-07-26)
+
+- `src/qus/core/strategy/rules.py`: `Operand.kind` 에 `"talib"` 추가. `name` 은
+  `CCI` 또는 `MACD.macdsignal`. 함수명은 대문자, 출력 성분은 소문자로 정규화한다
+  (`split_talib_name`) — 사용자가 어느 쪽으로 적어도 프리셋이 갈리지 않는다
+- `parse_operand(raw, talib=...)`: 포트를 주면 **함수명·출력 성분·인자 이름까지**
+  조립 시점에 검증한다. 주지 않으면 구조만 본다(미설치 기계에서 프리셋을 못 읽으면
+  안 된다). 이름·인자 유효성은 실행 시점에 어댑터가 다시 거부한다
+- `operand_warmup(op, talib=...)`: TA-Lib 은 `lookback` 을 그대로 쓴다.
+  `talib` 이 없으면 어림값을 쓰지 않고 **실패한다**
+- `StrategyContext`: `talib_functions: TalibFunctionSet | None` + `require_talib()`
+  + `volumes()`(거래량 함수 입력용)
+- 두 엔진(`backtest.py`·`live.py`)의 **같은 자리**에 `talib_functions=` 추가
+
+**★ 여기서 설계를 한 번 뒤집었다 (기존 테스트가 잡아줬다):**
+
+처음에 `Strategy.__init__` 에 `talib_functions=` 를 추가했더니
+`test_전략은_브로커나_피드를_받지_않는다`(생성자 시그니처를 `(params, timeframe)` 로
+고정하는 가드레일, ARCHITECTURE §5)가 실패하고, `__init__` 을 정의한 모든 전략이
+`TypeError` 로 깨졌다. 정작 그 인자를 쓰는 것은 `RuleStrategy` 하나다.
+
+→ **베이스는 건드리지 않는다.** 필요한 전략만 자기 생성자에 받고,
+`Strategy.wants_talib_functions: ClassVar[bool]`(기본 `False`, `RuleStrategy` 만
+`True`)을 보고 구성 지점이 넘길지 결정한다. `inspect.signature` 대신 플래그를 쓴
+이유는 의도가 드러나기 때문이다.
+
+**왜 생성자와 ctx 두 경로가 다 필요한가:** `warmup_bars` 는 `__init__` 에서
+확정되는데(엔진이 프리로드 개수를 정할 때 읽는다) TA-Lib 워밍업은 어댑터만 아는
+`lookback` 이고 core 는 talib 을 import 할 수 없다(D-001). ctx 는 봉이 흐를 때
+생기므로 그때는 늦다. **평가 시점의 접근은 `ctx.require_talib()`,** 생성자로 받은
+것은 워밍업 계산 전용이다. 둘이 같은 객체를 가리키게 하는 것은 구성 지점의 책임이다.
+
+**구성 지점 3곳 배선 완료:** `cli.py` 의 `_make_talib()`(전략 생성·backtest·live),
+`cli.py` 의 그룹 경로(`RuleStrategy` 직접 생성), `web/service.py` 의
+`optional_talib()`(전략 생성·엔진·`create_preset` 의 규칙 검증).
+
+**테스트 38개 추가** (`tests/unit/test_rule_talib.py` 33 + `test_strategy_context.py` 4
++ 배선 대칭성). 가짜 `TalibFunctionSet` 으로 배선을 검증하고(TA-Lib 없이도 돈다),
+파일 끝의 `importorskip` 구역에서 실제 TA-Lib 과의 연결을 따로 본다.
+
+**함정:** 기존 지표의 "인자는 1 이상" 규칙을 TA-Lib 에 적용하면 안 된다 —
+`matype=0` 은 SMA 를 뜻하는 유효한 값이다. 범위 판정은 어댑터가 한다.
+
+**③을 시작할 때 알아야 할 것:** `src/qus/web/service.py` 에 `optional_talib()` 이
+이미 있다(밑줄 없는 이름이라 밖에서도 쓴다). `rule_meta()` 가 `names()`/`info()` 를
+그룹별로 묶어 내보내면 되고, `info()["param_enums"]` 에 `matype` 이름표가 이미 실려
+있다. `core/strategy/rules.py` 의 `available_indicators()` 는 아직 TA-Lib 을 모른다 —
+거기에 종류(`kinds`)를 더할지, `service.py` 에서 합칠지는 ③에서 정할 것.
 
 ## 6. 참고 위치
 

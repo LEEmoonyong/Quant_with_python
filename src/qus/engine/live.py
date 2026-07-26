@@ -38,7 +38,13 @@ from qus.core.errors import EngineError
 from qus.core.models import Bar, Fill, Order, Position
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
-from qus.core.ports import BrokerPort, CandlestickSet, IndicatorSet, StateStore
+from qus.core.ports import (
+    BrokerPort,
+    CandlestickSet,
+    IndicatorSet,
+    StateStore,
+    TalibFunctionSet,
+)
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
 from qus.engine.results import BacktestResult, EquityPoint, Rejection
@@ -65,6 +71,7 @@ class LiveEngine:
         risk: RiskChecker | None = None,
         state_store: StateStore | None = None,
         candles: CandlestickSet | None = None,
+        talib_functions: TalibFunctionSet | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -80,6 +87,8 @@ class LiveEngine:
         # 캔들패턴은 numpy 짝이 없는 선택 포트다. BacktestEngine 과 같은 자리에
         # 같은 방식으로 둔다 — 여기가 갈리면 대칭성이 깨진다 (D-015).
         self._candles = candles
+        # TA-Lib 함수 집합도 같은 이유로 BacktestEngine 과 같은 자리에 둔다.
+        self._talib_functions = talib_functions
 
         self._portfolio = Portfolio(cash_usd=initial_cash)
         # 심볼별 히스토리 (Phase 4-1 ④-b). 전략이 보는 `ctx.history` 는 **그 심볼의
@@ -363,6 +372,7 @@ class LiveEngine:
             indicators=self._indicators,
             params=self._strategy.params,
             candles=self._candles,
+            talib_functions=self._talib_functions,
         )
 
 

@@ -23,7 +23,7 @@ from decimal import Decimal
 
 from qus.core.errors import LookAheadError, StrategyError
 from qus.core.models import Bar, Position
-from qus.core.ports import CandlestickSet, IndicatorSet
+from qus.core.ports import CandlestickSet, IndicatorSet, TalibFunctionSet
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +62,13 @@ class StrategyContext:
     "패턴이 한 번도 안 잡히는 전략"이 아니라 명확한 실패가 된다.
     """
 
+    talib_functions: TalibFunctionSet | None = None
+    """TA-Lib 비패턴 함수 99개. **`None` 일 수 있다** (`candles` 와 같은 사정).
+
+    numpy 짝이 없어 TA-Lib 이 설치돼 있을 때만 주입된다. 규칙 엔진의
+    `kind="talib"` 피연산자와 이걸 쓰는 전략은 `require_talib()` 로 꺼낸다.
+    """
+
     def position_of(self, symbol: str) -> Position | None:
         """보유 중이 아니면 None."""
         return self.positions.get(symbol)
@@ -78,6 +85,20 @@ class StrategyContext:
                 "주입되지 않았다 — `uv sync --extra talib` 로 설치할 것 (D-015)"
             )
         return self.candles
+
+    def require_talib(self) -> TalibFunctionSet:
+        """TA-Lib 함수 집합을 꺼낸다. 없으면 **시끄럽게 실패한다.**
+
+        `require_candles()` 와 같은 이유다: `None` 을 흘려보내면 전략이 조용히
+        신호를 내지 않는 상태가 되고, 전략이 틀린 건지 라이브러리가 없는 건지
+        구분할 수 없다.
+        """
+        if self.talib_functions is None:
+            raise StrategyError(
+                "이 전략은 TA-Lib 함수가 필요하다. TalibFunctionSet 이 주입되지 "
+                "않았다 — `uv sync --extra talib` 로 설치할 것"
+            )
+        return self.talib_functions
 
     def closes(self) -> list[Decimal]:
         """종가 배열. `indicators` 에 그대로 넘기는 용도.
@@ -98,6 +119,10 @@ class StrategyContext:
     def lows(self) -> list[Decimal]:
         """저가 배열. `atr`/`stoch`/`adx` 입력용."""
         return [bar.low for bar in self.history]
+
+    def volumes(self) -> list[Decimal]:
+        """거래량 배열. `OBV`/`MFI`/`AD` 같은 TA-Lib 거래량 함수 입력용."""
+        return [bar.volume for bar in self.history]
 
     def bars_since(self, ts: datetime) -> list[Bar]:
         """`ts` 이후(포함) 봉들.

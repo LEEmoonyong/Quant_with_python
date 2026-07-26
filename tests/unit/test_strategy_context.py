@@ -150,3 +150,52 @@ def test_require_candles_는_있으면_그대로_돌려준다():
         candles=fake,  # type: ignore[arg-type]
     )
     assert c.require_candles() is fake
+
+
+# ----------------------------------------------------------------------
+# TalibFunctionSet (선택 포트, 옵션 B ②)
+# ----------------------------------------------------------------------
+def test_talib_functions_는_기본이_None_이다():
+    """`candles` 와 같은 사정 — numpy 짝이 없어 TA-Lib 이 있을 때만 주입된다."""
+    assert ctx([1]).talib_functions is None
+
+
+def test_require_talib_는_없으면_시끄럽게_실패한다():
+    """None 을 흘리면 '신호가 한 번도 안 나는 전략'이 되어 원인을 못 찾는다."""
+    with pytest.raises(StrategyError, match="TA-Lib"):
+        ctx([1]).require_talib()
+
+
+def test_require_talib_는_있으면_그대로_돌려준다():
+    class FakeTalib:
+        def names(self):  # noqa: ANN202
+            return ["CCI"]
+
+        def info(self, name):  # noqa: ANN001, ANN202
+            return {"outputs": ["real"], "parameters": {}}
+
+        def lookback(self, name, args):  # noqa: ANN001, ANN202
+            return 0
+
+        def call(self, name, *, open_, high, low, close, volume, args):  # noqa: ANN001, ANN202
+            return [[0.0] * len(close)]
+
+    fake = FakeTalib()
+    c = StrategyContext(
+        now=datetime(2026, 7, 5, tzinfo=UTC),
+        history=[],
+        positions={},
+        equity_usd=D("10000"),
+        cash_usd=D("10000"),
+        indicators=FakeIndicators(),  # type: ignore[arg-type]
+        params={},
+        talib_functions=fake,  # type: ignore[arg-type]
+    )
+    assert c.require_talib() is fake
+
+
+def test_volumes_는_거래량_배열이다():
+    """`OBV`/`MFI`/`AD` 같은 TA-Lib 거래량 함수 입력용. Decimal 을 그대로 둔다 (D-007)."""
+    c = ctx([1, 2, 3])
+    assert c.volumes() == [bar.volume for bar in c.history]
+    assert all(isinstance(v, Decimal) for v in c.volumes())

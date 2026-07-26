@@ -173,6 +173,29 @@ class Strategy(ABC):
 
     timeframe: Timeframe
 
+    wants_talib_functions: ClassVar[bool] = False
+    """이 전략이 생성자에 `talib_functions=` 를 받는지.
+
+    **기본은 `False` 이고, `RuleStrategy` 만 `True` 다.** 지금은 그것만이 지표를
+    메타데이터로 다루는 전략이기 때문이다.
+
+    ## 왜 베이스 생성자에 넣지 않았나
+
+    `warmup_bars` 는 `__init__` 에서 확정되는데(엔진이 프리로드 개수를 정할 때
+    읽으므로 나중에 바뀌면 안 된다), TA-Lib 함수의 워밍업은 어댑터만 아는
+    `lookback` 이고 `core` 는 talib 을 import 할 수 없다 (D-001). 그래서 규칙
+    전략은 생성 시점에 그 포트를 받아야 한다.
+
+    그렇다고 베이스 생성자에 인자를 더하면 **`__init__` 을 정의한 모든 전략이**
+    그것을 받아 넘기게 되고, 정작 쓰는 것은 하나다. `Strategy` 생성자가
+    `(params, timeframe)` 뿐이라는 규약도 테스트로 지켜지고 있다
+    (`test_전략은_브로커나_피드를_받지_않는다`, ARCHITECTURE §5).
+
+    그래서 필요한 전략만 자기 생성자에 받고, 구성 지점은 이 플래그를 보고
+    넘길지 결정한다. 플래그를 두는 이유는 `inspect.signature` 로 시그니처를
+    들여다보는 것보다 의도가 드러나기 때문이다.
+    """
+
     def __init__(
         self,
         params: Mapping[str, object] | None = None,

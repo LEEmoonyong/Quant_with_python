@@ -442,7 +442,14 @@ def run_backtest(
 
     module_path, cls_name = registry[request.strategy]
     strategy_cls = getattr(importlib.import_module(module_path), cls_name)
-    strategy = strategy_cls(params=request.params, timeframe=request.tf)
+    talib_functions = optional_talib()
+    # 워밍업 계산용이다. TA-Lib 함수를 쓴 규칙은 이걸 주지 않으면 생성 시점에
+    # 실패한다 — 잘못된 워밍업을 가진 전략이 엔진까지 흘러가지 않게 한다.
+    # 받는 전략만 넘긴다 (`Strategy.wants_talib_functions`).
+    extra: dict[str, object] = {}
+    if getattr(strategy_cls, "wants_talib_functions", False):
+        extra["talib_functions"] = talib_functions
+    strategy = strategy_cls(params=request.params, timeframe=request.tf, **extra)
 
     result = BacktestEngine(
         strategy,
@@ -452,6 +459,7 @@ def run_backtest(
         # 캔들 전략(D-015)이 대시보드에서도 돌아야 한다. TA-Lib 이 없으면 None 이고
         # 그 전략만 `require_candles()` 에서 명확히 실패한다.
         candles=_optional_candles(),  # type: ignore[arg-type]
+        talib_functions=talib_functions,  # type: ignore[arg-type]
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -616,7 +624,8 @@ def create_preset(
     raw_rules = body.get("rules")
     if not isinstance(raw_rules, Mapping):
         raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
-    parse_rules(raw_rules)  # 구조 검증 — 틀리면 여기서 StrategyError
+    # TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 여기서 검증된다(없으면 구조만).
+    parse_rules(raw_rules, talib=optional_talib())  # type: ignore[arg-type]
 
     symbols = body.get("symbols") or []
     if not isinstance(symbols, list) or not symbols:
@@ -798,6 +807,19 @@ def _optional_candles() -> object | None:
     except ImportError:
         return None
     return TalibCandlesticks()
+
+
+def optional_talib() -> object | None:
+    """`TalibFunctionSet` 구현. TA-Lib 미설치면 `None` (선택 포트).
+
+    `_optional_candles()` 와 같은 성격이지만 이름에 밑줄이 없다 — 전략 생성과
+    규칙 검증 두 곳에서 필요해 모듈 밖에서도 쓴다.
+    """
+    try:
+        from qus.adapters.indicators.talib_functions import TalibFunctions
+    except ImportError:
+        return None
+    return TalibFunctions()
 
 
 def _count_rules(rejections: object) -> dict[str, int]:
