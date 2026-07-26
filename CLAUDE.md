@@ -99,8 +99,16 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 (`config/exchanges.yaml`, **기본값 NASDAQ 제거**) + WS 구독 상한 강제.
 장중 봉은 정규장 틱만 집계한다(D-016).
 
-**실주문·라이브 검증은 여전히 0회.** 남은 것(코딩 아님): **모의투자 4주 무중단 운영.**
-첫 실주문은 **멈춤 지점 #2**(수량·금액·심볼 승인 필요). `.env` 의
-`KIS_ENV=paper`/`LIVE_TRADING_ENABLED=false` 불변.
+**Phase 4-1 이후 (테스트 1520개):** 로컬 대시보드(`cli web`, 탭 8개) + 심볼 검색·거래소
+자동해석(yfinance, ARCA 는 KIS 코드 미확인이라 제외) + 전략 4종 추가 + **조건 조합 전략
+빌더**(`core/strategy/rules.py` — 지표를 엮어 설정만으로 전략을 만든다) + 전략 프리셋
+(`config/strategies/*.yaml`, **백테스트를 통과해야 저장**) + 자동매매 그룹
+(`config/groups/*.yaml`, 게이트 7개 + 세션 프로세스 시작·중지).
+
+**모의계좌 첫 실주문 완료** (대시보드 수동 주문, 게이트 7개 통과). 그 외 실주문 없음.
+`.env` 는 `KIS_ENV=paper` / `LIVE_TRADING_ENABLED=true` — **둘 다 참이어야 실전이므로
+실계좌 게이트는 닫혀 있다.** 남은 것(코딩 아님): **모의투자 4주 무중단 운영.**
 **Phase 5 진입 전 `docs/PHASE5_PRECHECK.md` 의 검증 항목을 실제로 통과해야 한다**
-(§C 의 거래소 매핑·WS 상한은 코드 완료, 나머지는 실측 미완).
+(§C 의 거래소 매핑·WS 상한은 코드 완료, §B-2 의 `HDFSCNT0` `LAST` 형식은 실전 전 필수).
+
+**다음 작업**: `docs/TALIB_FULL_HANDOFF.md` — TA-Lib 161함수를 별도 포트로 노출(옵션 B).
