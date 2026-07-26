@@ -64,7 +64,14 @@ _MAX_REPORT_BYTES = 64 * 1024 * 1024
 #: `/api/order/submit` 이 포함돼 있으므로 이 목록은 곧 "무엇이 매매를 시작할 수
 #: 있는가"의 답이다. 늘릴 때 반드시 그 질문을 먼저 할 것.
 POST_ROUTES = frozenset(
-    {"/api/backtest", "/api/symbols/add", "/api/order/preview", "/api/order/submit"}
+    {
+        "/api/backtest",
+        "/api/symbols/add",
+        "/api/order/preview",
+        "/api/order/submit",
+        "/api/presets/create",
+        "/api/presets/delete",
+    }
 )
 
 
@@ -85,6 +92,7 @@ class DashboardServer:
         report_dir: Path,
         exchanges_path: Path,
         universe_path: Path,
+        preset_dir: Path | None = None,
         lookup: object | None = None,
         # 브로커는 **컨텍스트 매니저를 돌려주는** 팩토리다. 요청마다 열고 닫아야
         # sqlite 연결이 스레드에 묶이지 않는다 (`broker()` docstring).
@@ -99,6 +107,8 @@ class DashboardServer:
         self.report_dir = Path(report_dir)
         self.exchanges_path = Path(exchanges_path)
         self.universe_path = Path(universe_path)
+        # 전략 프리셋이 사는 곳. D-005 가 지정한 config/strategies/ 다.
+        self.preset_dir = Path(preset_dir) if preset_dir else Path("config/strategies")
         self.calendar = calendar
         self._repo_factory = repo_factory
         self._repo: object | None = None
@@ -151,6 +161,18 @@ class DashboardServer:
                 limit=limit,
                 now=self.now(),
                 state_path=self.secrets.state_db_path,
+            )
+
+    def create_preset(self, body: dict[str, Any]) -> dict[str, Any]:
+        """전략 프리셋 생성. **백테스트를 통과해야 저장된다** (service 쪽 docstring)."""
+        with self.repo() as repo:
+            return service.create_preset(
+                body,
+                repo=repo,
+                settings=self.settings,
+                report_dir=self.report_dir,
+                directory=self.preset_dir,
+                now=self.now(),
             )
 
     def order_preview(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -386,6 +408,10 @@ class _Handler(BaseHTTPRequestHandler):
         elif route == "/api/symbols/search":
             term = (query.get("q") or [""])[0]
             self._json(service.search_symbols(dash.lookup(), term))
+        elif route == "/api/rules/meta":
+            self._json(service.rule_meta())
+        elif route == "/api/presets":
+            self._json(service.list_presets(dash.preset_dir))
         elif route == "/api/chart":
             symbol = (query.get("symbol") or [""])[0]
             raw_tf = (query.get("tf") or ["1d"])[0]
@@ -449,6 +475,11 @@ class _Handler(BaseHTTPRequestHandler):
                 # 브로커가 async 라 이 요청에서만 이벤트 루프를 띄운다.
                 # 핸들러는 요청당 한 스레드라 루프가 겹치지 않는다.
                 self._json(asyncio.run(self.dash.order_submit(body)))
+            elif route == "/api/presets/create":
+                self._json(self.dash.create_preset(body))
+            elif route == "/api/presets/delete":
+                name = str(body.get("name", "")).strip()
+                self._json(service.delete_preset(name, self.dash.preset_dir))
             else:
                 self._json(self.dash.backtest(body))
         except QusError as exc:

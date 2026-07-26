@@ -1,0 +1,42 @@
+name: rsi-dip
+label: RSI 눌림목 매수
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: rsi
+      args:
+        period: 14
+    op: cross_below
+    right:
+      kind: const
+      value: 35
+  exit:
+  - left:
+      kind: indicator
+      name: rsi
+      args:
+        period: 14
+    op: cross_above
+    right:
+      kind: const
+      value: 65
+timeframe: 1d
+symbols:
+- AAPL
+cash: '100000'
+stop_pct: '0.05'
+created_at: '2026-07-26T04:27:22.298082+00:00'
+start: ''
+end: ''
+backtest:
+  symbol: AAPL
+  bars: 2637
+  fills: 76
+  total_return_pct: '122.8845800'
+  sharpe: 0.6721169309625674
+  max_drawdown: -0.24502005596385434
+  win_rate: 0.95
+  digest: 4d48f463bc972b17
+  report: AAPL_rule_1d.html
+  ran_at: '2026-07-26T04:27:22.298082+00:00'

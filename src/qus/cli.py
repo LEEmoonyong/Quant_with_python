@@ -1061,6 +1061,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
     """
     from qus.adapters.calendar.pmc_calendar import PmcCalendar
     from qus.exchanges import DEFAULT_EXCHANGES_PATH
+    from qus.presets import DEFAULT_PRESET_DIR
     from qus.universe import DEFAULT_UNIVERSE_PATH
     from qus.web.server import DashboardServer, serve
 
@@ -1079,6 +1080,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         report_dir=args.report,
         exchanges_path=DEFAULT_EXCHANGES_PATH,
         universe_path=DEFAULT_UNIVERSE_PATH,
+        preset_dir=DEFAULT_PRESET_DIR,
         # 브로커는 **주문 탭을 실제로 쓸 때** 만들어진다. 대시보드를 띄우는 것만으로
         # KIS 토큰을 발급받지 않는다.
         broker_factory=lambda: _kis_broker_session(secrets, ctx.settings),

@@ -64,6 +64,7 @@ PAGE_HTML = """<!DOCTYPE html>
   <button data-tab="live" class="on">실전투자</button>
   <button data-tab="paper">모의투자</button>
   <button data-tab="chart">차트</button>
+  <button data-tab="builder">전략 만들기</button>
   <button data-tab="backtest">백테스트</button>
   <button data-tab="data">데이터</button>
   <button data-tab="catalog">전략·거래소</button>
@@ -124,6 +125,48 @@ PAGE_HTML = """<!DOCTYPE html>
   <div id="ch-plot"></div>
   <h3>기술적 지표</h3><div id="ch-ind"></div>
   <h3>이 종목 매매 내역</h3><div id="ch-fills"></div>
+</section>
+
+<section id="builder">
+  <h2>전략 만들기</h2>
+  <div class="sub">지표를 조합해 진입/청산 규칙을 만들고, <b>백테스트를 통과해야</b>
+    저장된다. 저장된 전략은 모의/실전 탭의 그룹에서 쓴다.</div>
+
+  <div class="box">
+    <h3>1. 대상 · 봉 · 자본 · 기간</h3>
+    <label>심볼(쉼표) <input id="bd-symbols" value="AAPL" size="20"></label>
+    <label>TF <select id="bd-tf"></select></label>
+    <label>자본 <input id="bd-cash" value="100000" size="9"></label>
+    <label>손절% <input id="bd-stop" value="0.05" size="5"></label>
+    <label>from <input id="bd-from" placeholder="YYYY-MM-DD" size="10"></label>
+    <label>to <input id="bd-to" placeholder="YYYY-MM-DD" size="10"></label>
+  </div>
+
+  <div class="box">
+    <h3>2. 진입 조건 (전부 만족해야 매수)</h3>
+    <div id="bd-entry"></div>
+    <button type="button" data-add-cond="entry">+ 조건 추가</button>
+  </div>
+
+  <div class="box">
+    <h3>3. 청산 조건 (전부 만족해야 매도)</h3>
+    <div class="sub">비워 두면 손절만 남는다.</div>
+    <div id="bd-exit"></div>
+    <button type="button" data-add-cond="exit">+ 조건 추가</button>
+  </div>
+
+  <div class="box">
+    <h3>4. 이름 짓고 생성</h3>
+    <label>ID <input id="bd-name" placeholder="my-strategy" size="18"></label>
+    <label>표시이름 <input id="bd-label" placeholder="내 전략" size="18"></label>
+    <button id="bd-create">백테스트 후 생성</button>
+    <span id="bd-status"></span>
+    <div class="sub">ID 는 파일명이 된다 (영문 소문자·숫자·-·_).</div>
+  </div>
+  <div id="bd-result"></div>
+
+  <h2>저장된 전략</h2>
+  <div id="bd-presets"></div>
 </section>
 
 <section id="backtest">
@@ -484,6 +527,172 @@ $("ch-form").onsubmit = async (e) => {
   }
 };
 
+// -- 전략 빌더 ---------------------------------------------------------
+let RULE_META = null;
+
+function operandFields(side) {
+  // 피연산자 하나: 종류 → 이름 → 인자. 종류에 따라 보이는 칸이 달라진다.
+  return `<select data-f="${side}-kind">
+      <option value="indicator">지표</option>
+      <option value="price">가격</option>
+      <option value="const">상수</option>
+    </select>
+    <select data-f="${side}-ind">${RULE_META.indicators.map(i =>
+      `<option>${esc(i)}</option>`).join("")}</select>
+    <select data-f="${side}-price" style="display:none">${RULE_META.prices.map(p =>
+      `<option>${esc(p)}</option>`).join("")}</select>
+    <input data-f="${side}-const" size="6" value="0" style="display:none">
+    <span data-f="${side}-args"></span>`;
+}
+
+function condRow(kind, idx) {
+  return `<div class="sub" data-cond="${kind}" data-idx="${idx}"
+      style="margin-bottom:6px">
+    ${operandFields("l")}
+    <select data-f="op">${RULE_META.operators.map(o =>
+      `<option>${esc(o)}</option>`).join("")}</select>
+    ${operandFields("r")}
+    <button type="button" data-del>삭제</button>
+  </div>`;
+}
+
+function wireCondRow(row) {
+  ["l", "r"].forEach(side => {
+    const kindSel = row.querySelector(`[data-f="${side}-kind"]`);
+    const indSel = row.querySelector(`[data-f="${side}-ind"]`);
+    const priceSel = row.querySelector(`[data-f="${side}-price"]`);
+    const constIn = row.querySelector(`[data-f="${side}-const"]`);
+    const argsBox = row.querySelector(`[data-f="${side}-args"]`);
+
+    const renderArgs = () => {
+      const names = RULE_META.indicator_args[indSel.value] || [];
+      // 인자 이름은 지표마다 다르다. 서버가 준 목록으로 칸을 만든다.
+      argsBox.innerHTML = names.map(n => {
+        const def = n === "nbdev" ? 2 : (n === "period" ? 20 : (n === "fast" ? 12 :
+          n === "slow" ? 26 : n === "signal" ? 9 : n === "fastk" ? 14 : 3));
+        return ` ${esc(n)}<input data-arg="${esc(n)}" size="4" value="${def}">`;
+      }).join("");
+    };
+    const sync = () => {
+      const k = kindSel.value;
+      indSel.style.display = k === "indicator" ? "" : "none";
+      argsBox.style.display = k === "indicator" ? "" : "none";
+      priceSel.style.display = k === "price" ? "" : "none";
+      constIn.style.display = k === "const" ? "" : "none";
+      if (k === "indicator") renderArgs();
+    };
+    kindSel.onchange = sync;
+    indSel.onchange = renderArgs;
+    sync();
+  });
+  row.querySelector("[data-del]").onclick = () => row.remove();
+}
+
+function readOperand(row, side) {
+  const k = row.querySelector(`[data-f="${side}-kind"]`).value;
+  if (k === "const")
+    return {kind: "const", value: Number(row.querySelector(`[data-f="${side}-const"]`).value)};
+  if (k === "price")
+    return {kind: "price", name: row.querySelector(`[data-f="${side}-price"]`).value};
+  const name = row.querySelector(`[data-f="${side}-ind"]`).value;
+  const args = {};
+  row.querySelectorAll(`[data-f="${side}-args"] [data-arg]`).forEach(i => {
+    args[i.dataset.arg] = Number(i.value);
+  });
+  return {kind: "indicator", name, args};
+}
+
+function readConditions(kind) {
+  return [...document.querySelectorAll(`#bd-${kind} [data-cond]`)].map(row => ({
+    left: readOperand(row, "l"),
+    op: row.querySelector('[data-f="op"]').value,
+    right: readOperand(row, "r"),
+  }));
+}
+
+function addCond(kind) {
+  const box = $(`bd-${kind}`);
+  const idx = box.children.length;
+  box.insertAdjacentHTML("beforeend", condRow(kind, idx));
+  wireCondRow(box.lastElementChild);
+}
+
+async function loadBuilder() {
+  if (!RULE_META) {
+    RULE_META = await api("/api/rules/meta");
+    fillTfSelect($("bd-tf"), "1d");
+    document.querySelectorAll("[data-add-cond]").forEach(b =>
+      b.onclick = () => addCond(b.dataset.addCond));
+    addCond("entry");   // 진입 조건은 최소 1개 필요하다
+    addCond("exit");
+    $("bd-create").onclick = createPreset;
+  }
+  await loadPresets();
+}
+
+async function createPreset() {
+  $("bd-status").textContent = " 백테스트 중…";
+  $("bd-result").innerHTML = "";
+  try {
+    const r = await api("/api/presets/create", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        name: $("bd-name").value, label: $("bd-label").value,
+        symbols: $("bd-symbols").value.split(",").map(s => s.trim()).filter(Boolean),
+        timeframe: $("bd-tf").value, cash: $("bd-cash").value,
+        stop_pct: $("bd-stop").value,
+        start: $("bd-from").value, end: $("bd-to").value,
+        rules: {entry: readConditions("entry"), exit: readConditions("exit")},
+      })});
+    const b = r.backtest;
+    const pct = (x) => (x * 100).toFixed(2) + "%";
+    $("bd-status").innerHTML = ' <span class="ok">생성됨</span>';
+    $("bd-result").innerHTML = `<div class="box"><b>백테스트 결과</b><div class="kv">
+      <div>구간</div><div>${esc(b.start)} ~ ${esc(b.end)} (${esc(b.bars)}봉)</div>
+      <div>수익률</div><div>${esc(b.total_return_pct)}%</div>
+      <div>체결 / 거부</div><div>${esc(b.fills)} / ${esc(b.rejections)}</div>
+      <div>Sharpe / MDD</div><div>${b.sharpe.toFixed(2)} / ${pct(b.max_drawdown)}</div>
+      <div>digest</div><div>${esc(b.digest)}</div>
+      <div>리포트</div><div><a href="/reports/${encodeURIComponent(b.report)}"
+        target="_blank">${esc(b.report)}</a></div></div></div>`;
+    await loadPresets();
+  } catch (err) {
+    $("bd-status").textContent = "";
+    $("bd-result").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+  }
+}
+
+async function loadPresets() {
+  const rows = await api("/api/presets");
+  $("bd-presets").innerHTML = rows.length ? `<table><thead><tr>
+    <th>ID</th><th>이름</th><th>TF</th><th>심볼</th><th>검증</th>
+    <th>수익률</th><th>규칙</th><th></th></tr></thead><tbody>` +
+    rows.map(p => `<tr>
+      <td><b>${esc(p.name)}</b></td><td>${esc(p.label)}</td>
+      <td>${esc(p.timeframe)}</td><td>${esc((p.symbols || []).join(" "))}</td>
+      <td>${p.validated ? '<span class="ok">OK</span>'
+                        : '<span class="warn">미검증</span>'}</td>
+      <td class="num">${p.backtest ? esc(p.backtest.total_return_pct) + "%" : "—"}</td>
+      <td class="sub">${esc(describeRules(p.rules))}</td>
+      <td><button data-del-preset="${esc(p.name)}">삭제</button></td>
+    </tr>`).join("") + "</tbody></table>"
+    : '<div class="sub">저장된 전략이 없다</div>';
+  document.querySelectorAll("[data-del-preset]").forEach(b => b.onclick = async () => {
+    await api("/api/presets/delete", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: b.dataset.delPreset})});
+    loadPresets();
+  });
+}
+
+function describeRules(rules) {
+  const one = (o) => o.kind === "const" ? o.value
+    : o.kind === "price" ? o.name
+    : `${o.name}(${Object.values(o.args || {}).join(",")})`;
+  const part = (cs) => (cs || []).map(c => `${one(c.left)} ${c.op} ${one(c.right)}`).join(" AND ");
+  return `진입: ${part(rules.entry) || "—"} / 청산: ${part(rules.exit) || "—"}`;
+}
+
 // -- 백테스트 ---------------------------------------------------------
 async function loadBacktest() {
   const list = await api("/api/strategies");
@@ -644,6 +853,7 @@ async function loadReports() {
 const LOADERS = {
   live: () => loadTradeTab("live"), paper: () => loadTradeTab("paper"),
   chart: async () => { if (!$("ch-tf").options.length) fillTfSelect($("ch-tf"), "1d"); },
+  builder: loadBuilder,
   backtest: loadBacktest, data: loadData, catalog: loadCatalog, reports: loadReports,
 };
 

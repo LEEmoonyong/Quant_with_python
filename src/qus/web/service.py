@@ -8,9 +8,10 @@
 """
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -491,6 +492,164 @@ def run_backtest(
         "report": html.name,
         "rejection_rules": _count_rules(result.rejections),
     }
+
+
+def rule_meta() -> dict[str, Any]:
+    """전략 빌더가 조립할 수 있는 항목들. UI 가 하드코딩하지 않게 서버가 알려준다."""
+    from qus.core.strategy.rules import available_indicators
+
+    meta = available_indicators()
+    meta["timeframes"] = [t.value for t in Timeframe]
+    return meta
+
+
+def list_presets(directory: str | Path) -> list[dict[str, Any]]:
+    """저장된 전략 프리셋 목록."""
+    from qus.presets import list_presets as load_all
+
+    return [
+        {
+            "name": p.name,
+            "label": p.label,
+            "timeframe": p.timeframe,
+            "symbols": list(p.symbols),
+            "cash": p.cash,
+            "stop_pct": p.stop_pct,
+            "created_at": p.created_at,
+            "start": p.start,
+            "end": p.end,
+            "rules": p.rules,
+            "backtest": p.backtest,
+            # 검증 없이 저장된 프리셋을 화면이 구분할 수 있게 한다.
+            "validated": p.backtest is not None,
+        }
+        for p in load_all(directory)
+    ]
+
+
+def create_preset(
+    body: Mapping[str, Any],
+    *,
+    repo: object,
+    settings: dict[str, Any],
+    report_dir: str | Path,
+    directory: str | Path,
+    now: datetime,
+) -> dict[str, Any]:
+    """전략 프리셋을 만든다. **백테스트를 통과해야 저장된다.**
+
+    "백테스트를 통해 전략을 생성한다"를 문자 그대로 구현한 것이다 — 검증하지
+    않은 전략이 그룹에 들어가 실계좌로 가는 경로를 막는다. 백테스트가 실패하면
+    (봉이 없거나 규칙이 틀렸거나) 파일은 만들어지지 않는다.
+    """
+    from qus.core.strategy.rules import parse_rules
+    from qus.presets import Preset, save, validate_name
+
+    name = validate_name(str(body.get("name", "")))
+    label = str(body.get("label") or name).strip()
+
+    raw_rules = body.get("rules")
+    if not isinstance(raw_rules, Mapping):
+        raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
+    parse_rules(raw_rules)  # 구조 검증 — 틀리면 여기서 StrategyError
+
+    symbols = body.get("symbols") or []
+    if not isinstance(symbols, list) or not symbols:
+        raise ConfigError("symbols 는 비어 있지 않은 배열이어야 한다")
+    tickers = tuple(str(s).strip().upper() for s in symbols if str(s).strip())
+    if not tickers:
+        raise ConfigError("유효한 심볼이 없다")
+
+    raw_tf = str(body.get("timeframe", "")).strip()
+    try:
+        tf = Timeframe(raw_tf)
+    except ValueError:
+        valid = ", ".join(t.value for t in Timeframe)
+        raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
+
+    cash = _money(body.get("cash", "100000"), "cash")
+    stop_pct = _money(body.get("stop_pct", "0.05"), "stop_pct")
+    if not Decimal(0) < stop_pct < Decimal(1):
+        raise ConfigError(f"stop_pct 는 0 초과 1 미만이어야 한다: {stop_pct}")
+
+    start = str(body.get("start") or "").strip()
+    end = str(body.get("end") or "").strip()
+
+    # ★ 저장 전에 백테스트. 첫 심볼로 검증한다(여러 종목이면 대표 하나).
+    params: dict[str, object] = {
+        "rules": dict(raw_rules),
+        "stop_pct": stop_pct,
+        "label": label,
+    }
+    result = run_backtest(
+        BacktestRequest(
+            strategy="rule",
+            symbol=tickers[0],
+            tf=tf,
+            cash=cash,
+            params=params,
+            start=_date(start),
+            end=_date(end),
+        ),
+        repo=repo,
+        settings=settings,
+        registry={"rule": ("qus.core.strategy.rules", "RuleStrategy")},
+        report_dir=report_dir,
+        now=now,
+    )
+
+    preset = Preset(
+        name=name,
+        label=label,
+        rules=dict(raw_rules),
+        timeframe=tf.value,
+        symbols=tickers,
+        cash=cash,
+        stop_pct=stop_pct,
+        created_at=now,
+        start=start,
+        end=end,
+        backtest={
+            "symbol": tickers[0],
+            "bars": result["bars"],
+            "fills": result["fills"],
+            "total_return_pct": str(result["total_return_pct"]),
+            "sharpe": result["sharpe"],
+            "max_drawdown": result["max_drawdown"],
+            "win_rate": result["win_rate"],
+            "digest": result["digest"],
+            "report": result["report"],
+            "ran_at": now.isoformat(),
+        },
+    )
+    path = save(preset, directory)
+    log.info("preset created", name=name, symbols=list(tickers), digest=result["digest"])
+    return {"saved": str(path), "preset": name, "backtest": result}
+
+
+def delete_preset(name: str, directory: str | Path) -> dict[str, Any]:
+    from qus.presets import delete
+
+    removed = delete(name, directory)
+    return {"deleted": removed, "name": name}
+
+
+def _money(raw: object, field: str) -> Decimal:
+    """숫자를 `Decimal` 로. **float 를 거치지 않는다** (D-007)."""
+    try:
+        return Decimal(str(raw).strip())
+    except InvalidOperation:
+        raise ConfigError(f"{field} 가 숫자가 아니다: {raw!r}") from None
+
+
+def _date(raw: str) -> datetime | None:
+    """`YYYY-MM-DD` → UTC 자정. 비어 있으면 None (naive 금지, 규칙 3)."""
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        raise ConfigError(f"날짜 형식이 아니다: {raw!r} (YYYY-MM-DD)") from None
 
 
 def chart(
