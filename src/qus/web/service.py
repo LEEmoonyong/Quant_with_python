@@ -20,6 +20,7 @@ import structlog
 from qus.config import Secrets, describe
 from qus.core.errors import ConfigError, QusError
 from qus.core.models import Timeframe
+from qus.core.ports import TalibFunctionSet
 
 log = structlog.get_logger(__name__)
 
@@ -459,7 +460,7 @@ def run_backtest(
         # 캔들 전략(D-015)이 대시보드에서도 돌아야 한다. TA-Lib 이 없으면 None 이고
         # 그 전략만 `require_candles()` 에서 명확히 실패한다.
         candles=_optional_candles(),  # type: ignore[arg-type]
-        talib_functions=talib_functions,  # type: ignore[arg-type]
+        talib_functions=talib_functions,
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -571,9 +572,34 @@ def rule_meta() -> dict[str, Any]:
     """전략 빌더가 조립할 수 있는 항목들. UI 가 하드코딩하지 않게 서버가 알려준다."""
     from qus.core.strategy.rules import available_indicators
 
-    meta = available_indicators()
+    # `available_indicators()` 는 `dict[str, list[str]]` 로 선언돼 있어 중첩 값을
+    # 담을 수 없다. 여기서 복사해 넓힌다 — core 의 시그니처를 화면 때문에 바꾸지 않는다.
+    meta: dict[str, Any] = dict(available_indicators())
     meta["timeframes"] = [t.value for t in Timeframe]
+    meta["talib"] = _talib_meta()
     return meta
+
+
+def _talib_meta() -> dict[str, Any]:
+    """TA-Lib 함수 목록 + 메타데이터. 미설치면 `available: False`.
+
+    **core 의 `available_indicators()` 에 넣지 않는다.** core 는 talib 을 모르고
+    (D-001) 알 필요도 없다. 어댑터를 아는 것은 이 계층이다.
+
+    `available` 플래그를 목록과 따로 두는 이유: 화면이 종류 자체를 숨길 근거가
+    필요하다. 목록만 비우면 "TA-Lib 함수"를 골랐는데 빈 드롭다운이 남고, 사용자는
+    설치가 안 된 것인지 함수가 없는 것인지 알 수 없다.
+
+    함수를 그룹으로 미리 묶지 않고 평평한 목록 + 그룹 이름 목록으로 주는 이유:
+    화면이 카테고리 드롭다운으로 걸러 쓰기 때문이다. 서버가 묶어 주면 같은
+    데이터를 두 형태로 들고 있게 된다.
+    """
+    talib = optional_talib()
+    if talib is None:
+        return {"available": False, "groups": [], "functions": []}
+    functions = [talib.info(name) for name in talib.names()]
+    groups = sorted({str(f["group"]) for f in functions})
+    return {"available": True, "groups": groups, "functions": functions}
 
 
 def list_presets(directory: str | Path) -> list[dict[str, Any]]:
@@ -625,7 +651,7 @@ def create_preset(
     if not isinstance(raw_rules, Mapping):
         raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
     # TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 여기서 검증된다(없으면 구조만).
-    parse_rules(raw_rules, talib=optional_talib())  # type: ignore[arg-type]
+    parse_rules(raw_rules, talib=optional_talib())
 
     symbols = body.get("symbols") or []
     if not isinstance(symbols, list) or not symbols:
@@ -809,11 +835,12 @@ def _optional_candles() -> object | None:
     return TalibCandlesticks()
 
 
-def optional_talib() -> object | None:
+def optional_talib() -> TalibFunctionSet | None:
     """`TalibFunctionSet` 구현. TA-Lib 미설치면 `None` (선택 포트).
 
-    `_optional_candles()` 와 같은 성격이지만 이름에 밑줄이 없다 — 전략 생성과
-    규칙 검증 두 곳에서 필요해 모듈 밖에서도 쓴다.
+    `_optional_candles()` 와 달리 반환 타입이 `object` 가 아닌 이유: 여기 값은
+    포트 메서드를 실제로 호출하는 데 쓰인다(`_talib_meta`). 이름에 밑줄이 없는
+    것도 같은 이유로, 전략 생성·규칙 검증·메타 세 곳에서 쓴다.
     """
     try:
         from qus.adapters.indicators.talib_functions import TalibFunctions

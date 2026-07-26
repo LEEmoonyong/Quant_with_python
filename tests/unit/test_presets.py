@@ -243,3 +243,56 @@ def test_규칙_메타를_알려준다():
     assert "sma" in meta["indicators"]
     assert "cross_above" in meta["operators"]
     assert "1d" in meta["timeframes"]
+
+
+# ----------------------------------------------------------------------
+# TA-Lib 함수 규칙 (옵션 B ②③)
+# ----------------------------------------------------------------------
+def _talib_rules(name: str = "CCI", **args: float) -> dict:
+    return {
+        "entry": [
+            {
+                "left": {"kind": "talib", "name": name, "args": args},
+                "op": "<",
+                "right": {"kind": "const", "value": 500},
+            }
+        ],
+        "exit": [],
+    }
+
+
+def test_TA_Lib_함수로_만든_프리셋이_저장된다(tmp_path: Path):
+    """★ 화면이 보내는 형태가 그대로 통과하는지 — 메타·파싱·워밍업·백테스트 전 경로.
+
+    `create_preset` 은 저장 전에 백테스트를 돌리므로, 여기까지 오면 TA-Lib 함수를
+    쓴 규칙이 실제로 계산됐다는 뜻이다.
+    """
+    pytest.importorskip("talib", reason="TA-Lib is an optional extra")
+
+    out = create(tmp_path, name="cci-dip", rules=_talib_rules(timeperiod=14))
+    assert (tmp_path / "presets" / "cci-dip.yaml").exists()
+    assert out["backtest"]["bars"] > 0
+
+
+def test_TA_Lib_다중_출력_성분도_저장된다(tmp_path: Path):
+    pytest.importorskip("talib", reason="TA-Lib is an optional extra")
+
+    create(tmp_path, name="macd-sig", rules=_talib_rules("MACD.macdsignal"))
+    assert (tmp_path / "presets" / "macd-sig.yaml").exists()
+
+
+def test_TA_Lib_함수_이름이_틀리면_저장되지_않는다(tmp_path: Path):
+    """★ 오타를 조립 시점에 잡는다. 백테스트를 다 돌린 뒤가 아니다."""
+    pytest.importorskip("talib", reason="TA-Lib is an optional extra")
+
+    with pytest.raises(StrategyError, match="TA-Lib"):
+        create(tmp_path, name="typo", rules=_talib_rules("NOSUCHFUNC"))
+    assert not (tmp_path / "presets" / "typo.yaml").exists()
+
+
+def test_다중_출력을_성분_없이_쓰면_저장되지_않는다(tmp_path: Path):
+    pytest.importorskip("talib", reason="TA-Lib is an optional extra")
+
+    with pytest.raises(StrategyError, match="출력"):
+        create(tmp_path, name="ambiguous", rules=_talib_rules("MACD"))
+    assert not (tmp_path / "presets" / "ambiguous.yaml").exists()

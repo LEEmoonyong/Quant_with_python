@@ -605,3 +605,86 @@ def test_html_이_아닌_파일은_서빙하지_않는다(dashboard: DashboardSe
         with pytest.raises(HTTPError) as exc:
             urlopen(f"{base}/reports/notes.txt", timeout=10)  # noqa: S310
         assert exc.value.code == 404
+
+
+# ----------------------------------------------------------------------
+# 전략 빌더 메타 — TA-Lib 함수 노출 (옵션 B ③)
+# ----------------------------------------------------------------------
+def test_메타에_TA_Lib_구역이_있다():
+    """UI 가 함수 목록을 하드코딩하지 않게 서버가 알려준다."""
+    meta = service.rule_meta()
+    assert "talib" in meta
+    assert set(meta["talib"]) == {"available", "groups", "functions"}
+
+
+def test_메타의_기존_13개는_그대로다():
+    """TA-Lib 을 더해도 `IndicatorSet` 목록이 바뀌면 안 된다 (D-010 의 약속)."""
+    meta = service.rule_meta()
+    assert len(meta["indicators"]) == 13
+    assert "rsi" in meta["indicators"]
+
+
+def test_TA_Lib_미설치면_비활성으로_나간다(monkeypatch: pytest.MonkeyPatch):
+    """★ 화면이 그 종류를 숨길 근거다. 목록만 비우면 빈 드롭다운이 남는다."""
+    monkeypatch.setattr(service, "optional_talib", lambda: None)
+    talib_meta = service.rule_meta()["talib"]
+    assert talib_meta["available"] is False
+    assert talib_meta["functions"] == []
+    assert talib_meta["groups"] == []
+
+
+def test_메타는_JSON_으로_나갈_수_있다():
+    """대시보드 응답은 `to_json` 을 거친다. OrderedDict 등이 섞이면 여기서 터진다."""
+    blob = service.to_json(service.rule_meta())
+    assert json.loads(blob.decode("utf-8"))["talib"] is not None
+
+
+def test_페이지에_TA_Lib_종류가_있다():
+    """화면 조립 UI 가 새 종류를 알아야 한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'value="talib"' in PAGE_HTML
+    assert "-tagroup" in PAGE_HTML  # 그룹(카테고리) 드롭다운
+    assert "-tafn" in PAGE_HTML  # 함수 드롭다운
+    assert "-taout" in PAGE_HTML  # 출력 성분 드롭다운
+
+
+def test_화면이_지표와_전략을_구분해_말한다():
+    """지표를 추가해도 전략이 저절로 생기지 않는다 — 사용자가 여러 번 물은 지점이다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "전략이 저절로 생기지는 않는다" in PAGE_HTML
+
+
+def test_JS_가_실제로_파싱된다():
+    """★ 위의 따옴표 세기는 휴리스틱이라 양방향으로 틀린다.
+
+    실제로 겪었다: 줄바꿈된 템플릿 리터럴(유효한 JS)이 따옴표 홀수로 잡혔고,
+    반대로 괄호가 안 맞는 종류의 문법 오류는 따옴표를 세도 안 걸린다.
+    `node` 가 있으면 진짜 파서로 검사한다 — 이 페이지는 JS 문법 오류 하나로
+    탭 버튼까지 죽은 전례가 두 번 있다.
+
+    위의 휴리스틱 테스트는 지운다기보다 남겨 둔다: 실패 메시지가 어느 줄인지
+    바로 알려주고, `node` 없는 환경에서도 돈다.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 가 없다 (따옴표 휴리스틱 테스트가 대신 지킨다)")
+
+    from qus.web.page import PAGE_HTML
+
+    js = PAGE_HTML.split("<script>")[1].split("</script>")[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "page.js"
+        path.write_text(js, encoding="utf-8")
+        done = subprocess.run(  # noqa: S603 - 우리가 만든 임시 파일을 우리 node 로 검사한다
+            [node, "--check", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert done.returncode == 0, f"JS 문법 오류:\n{done.stderr}"

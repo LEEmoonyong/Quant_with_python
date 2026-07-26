@@ -185,6 +185,9 @@ PAGE_HTML = """<!DOCTYPE html>
   <h2>전략 만들기</h2>
   <div class="sub">지표를 조합해 진입/청산 규칙을 만들고, <b>백테스트를 통과해야</b>
     저장된다. 저장된 전략은 모의/실전 탭의 그룹에서 쓴다.</div>
+  <div class="sub">종류 중 <b>지표</b>는 13개(numpy·TA-Lib 두 구현이 일치),
+    <b>TA-Lib 함수</b>는 99개(TA-Lib 설치 필요)다. 지표가 늘어나도
+    <b>전략이 저절로 생기지는 않는다</b> — 조건을 조립하는 것이 전략을 만드는 일이다.</div>
 
   <div class="box">
     <h3>1. 대상 · 봉 · 자본 · 기간</h3>
@@ -714,17 +717,32 @@ let RULE_META = null;
 
 function operandFields(side) {
   // 피연산자 하나: 종류 → 이름 → 인자. 종류에 따라 보이는 칸이 달라진다.
+  // TA-Lib 종류는 미설치면 아예 내놓지 않는다 — 고를 수 있는데 안 되는 것보다 낫다.
+  const ta = RULE_META.talib;
+  const taKind = ta.available ? `<option value="talib">TA-Lib 함수</option>` : "";
+  const taGroups = ta.groups.map(g => `<option>${esc(g)}</option>`).join("");
   return `<select data-f="${side}-kind">
       <option value="indicator">지표</option>
       <option value="price">가격</option>
       <option value="const">상수</option>
+      ${taKind}
     </select>
     <select data-f="${side}-ind">${RULE_META.indicators.map(i =>
       `<option>${esc(i)}</option>`).join("")}</select>
     <select data-f="${side}-price" style="display:none">${RULE_META.prices.map(p =>
       `<option>${esc(p)}</option>`).join("")}</select>
     <input data-f="${side}-const" size="6" value="0" style="display:none">
+    <select data-f="${side}-tagroup" style="display:none">${taGroups}</select>
+    <select data-f="${side}-tafn" style="display:none"></select>
+    <select data-f="${side}-taout" style="display:none"></select>
     <span data-f="${side}-args"></span>`;
+}
+
+function talibInfo(name) {
+  // 서버가 준 메타데이터에서 함수 하나를 찾는다. 없으면 null.
+  const list = RULE_META.talib.functions;
+  for (let i = 0; i < list.length; i++) if (list[i].name === name) return list[i];
+  return null;
 }
 
 function condRow(kind, idx) {
@@ -746,6 +764,10 @@ function wireCondRow(row) {
     const constIn = row.querySelector(`[data-f="${side}-const"]`);
     const argsBox = row.querySelector(`[data-f="${side}-args"]`);
 
+    const taGroupSel = row.querySelector(`[data-f="${side}-tagroup"]`);
+    const taFnSel = row.querySelector(`[data-f="${side}-tafn"]`);
+    const taOutSel = row.querySelector(`[data-f="${side}-taout"]`);
+
     const renderArgs = () => {
       const names = RULE_META.indicator_args[indSel.value] || [];
       // 인자 이름은 지표마다 다르다. 서버가 준 목록으로 칸을 만든다.
@@ -755,16 +777,46 @@ function wireCondRow(row) {
         return ` ${esc(n)}<input data-arg="${esc(n)}" size="4" value="${def}">`;
       }).join("");
     };
+    // TA-Lib 쪽은 기본값을 추측하지 않는다. 서버 메타데이터가 실물 기본값을 준다.
+    const renderTalibArgs = () => {
+      const info = talibInfo(taFnSel.value);
+      if (!info) { argsBox.innerHTML = ""; taOutSel.style.display = "none"; return; }
+      // 출력이 여러 개인 함수는 성분을 골라야 한다 (MACD.macdsignal).
+      taOutSel.innerHTML = info.outputs.map(o => `<option>${esc(o)}</option>`).join("");
+      taOutSel.style.display = info.outputs.length > 1 ? "" : "none";
+      argsBox.innerHTML = Object.keys(info.parameters).map(n => {
+        const choices = info.param_enums[n];
+        // matype 처럼 뜻이 있는 정수는 이름으로 고르게 한다. 저장은 정수 그대로다.
+        if (choices)
+          return ` ${esc(n)}<select data-arg="${esc(n)}">${choices.map(c =>
+            `<option value="${c.value}">${esc(c.short)}</option>`).join("")}</select>`;
+        const def = esc(String(info.parameters[n]));
+        return ` ${esc(n)}<input data-arg="${esc(n)}" size="5" value="${def}">`;
+      }).join("");
+    };
+    const renderTalibFns = () => {
+      const list = RULE_META.talib.functions.filter(f => f.group === taGroupSel.value);
+      taFnSel.innerHTML = list.map(f =>
+        `<option value="${esc(f.name)}">${esc(f.name)}</option>`).join("");
+      renderTalibArgs();
+    };
     const sync = () => {
       const k = kindSel.value;
+      const isTa = k === "talib";
       indSel.style.display = k === "indicator" ? "" : "none";
-      argsBox.style.display = k === "indicator" ? "" : "none";
+      argsBox.style.display = (k === "indicator" || isTa) ? "" : "none";
       priceSel.style.display = k === "price" ? "" : "none";
       constIn.style.display = k === "const" ? "" : "none";
+      taGroupSel.style.display = isTa ? "" : "none";
+      taFnSel.style.display = isTa ? "" : "none";
+      if (!isTa) taOutSel.style.display = "none";
       if (k === "indicator") renderArgs();
+      else if (isTa) renderTalibFns();
     };
     kindSel.onchange = sync;
     indSel.onchange = renderArgs;
+    taGroupSel.onchange = renderTalibFns;
+    taFnSel.onchange = renderTalibArgs;
     sync();
   });
   row.querySelector("[data-del]").onclick = () => row.remove();
@@ -776,11 +828,20 @@ function readOperand(row, side) {
     return {kind: "const", value: Number(row.querySelector(`[data-f="${side}-const"]`).value)};
   if (k === "price")
     return {kind: "price", name: row.querySelector(`[data-f="${side}-price"]`).value};
-  const name = row.querySelector(`[data-f="${side}-ind"]`).value;
   const args = {};
   row.querySelectorAll(`[data-f="${side}-args"] [data-arg]`).forEach(i => {
     args[i.dataset.arg] = Number(i.value);
   });
+  if (k === "talib") {
+    const fn = row.querySelector(`[data-f="${side}-tafn"]`).value;
+    const info = talibInfo(fn);
+    // 출력이 하나면 성분을 붙이지 않는다. 여러 개면 반드시 붙인다 — 서버가
+    // 성분 없는 다중 출력을 거부한다(어느 계열인지 알 수 없으므로).
+    const out = row.querySelector(`[data-f="${side}-taout"]`).value;
+    const name = (info && info.outputs.length > 1) ? fn + "." + out : fn;
+    return {kind: "talib", name, args};
+  }
+  const name = row.querySelector(`[data-f="${side}-ind"]`).value;
   return {kind: "indicator", name, args};
 }
 
