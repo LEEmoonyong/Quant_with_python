@@ -41,7 +41,7 @@ from qus.adapters.data.session import in_regular_session
 from qus.config import Secrets, describe, load_yaml
 from qus.core.clock import ensure_utc, floor_to_timeframe, next_bar_open
 from qus.core.errors import ConfigError, QusError
-from qus.core.models import Bar, Timeframe
+from qus.core.models import Bar, OrderType, Timeframe
 from qus.core.ports import BarRepository, BarVendor, MarketCalendar
 from qus.core.strategy.base import Strategy
 from qus.exchanges import load_exchange_resolver
@@ -775,7 +775,7 @@ def _resolve_paper_strategy(
 
     from qus.core.strategy.composite import CompositeStrategy
     from qus.core.strategy.rules import RuleStrategy
-    from qus.groups import check_runnable
+    from qus.groups import ORDER_TYPES, check_runnable
     from qus.groups import load as load_group
     from qus.presets import load as load_preset
 
@@ -805,6 +805,9 @@ def _resolve_paper_strategy(
     args.symbols = list(group.symbols)
     args.tf = Timeframe(group.timeframe)
     args.cash = group.cash
+    # 주문유형도 그룹이 정한다. 이걸 넘기지 않으면 화면에서 LIMIT 을 골라도
+    # 플래너 기본값(MARKETABLE_LIMIT)으로 나간다 — 설정이 조용히 무시된다.
+    args.order_type = ORDER_TYPES[group.order_type]
 
     strategies = []
     talib_functions = _make_talib()
@@ -940,6 +943,7 @@ def _build_paper(
         state_store=state,
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
+        order_type=getattr(args, "order_type", OrderType.MARKETABLE_LIMIT),
     )
 
     execution = settings.get("execution")

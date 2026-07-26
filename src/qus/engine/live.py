@@ -35,7 +35,7 @@ from decimal import Decimal
 import structlog
 
 from qus.core.errors import EngineError
-from qus.core.models import Bar, Fill, Order, Position
+from qus.core.models import Bar, Fill, Order, OrderType, Position
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
 from qus.core.ports import (
@@ -72,6 +72,7 @@ class LiveEngine:
         state_store: StateStore | None = None,
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
+        order_type: OrderType = OrderType.MARKETABLE_LIMIT,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -81,7 +82,9 @@ class LiveEngine:
         self._indicators = indicators
         self._initial_cash = initial_cash
         # 신호->주문 변환은 BacktestEngine 과 같은 클래스다 (대칭성의 핵심)
-        self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
+        self._planner = SignalPlanner(
+            target_weight_pct=target_weight_pct, risk=risk, order_type=order_type
+        )
         self._risk = risk
         self._state = state_store
         # 캔들패턴은 numpy 짝이 없는 선택 포트다. BacktestEngine 과 같은 자리에

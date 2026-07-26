@@ -84,10 +84,14 @@ class SignalPlanner:
         target_weight_pct: Decimal,
         risk: RiskChecker | None = None,
         lot: Decimal = Decimal(1),
+        order_type: OrderType = OrderType.MARKETABLE_LIMIT,
     ) -> None:
         self._target_weight_pct = target_weight_pct
         self._risk = risk
         self._lot = lot
+        # 기본이 MARKETABLE_LIMIT 인 이유: KIS 는 미국 주식에 일반 시장가를 주지
+        # 않는다 (KIS_NOTES §12). 즉시 체결을 노리는 지정가가 그 대체재다.
+        self._order_type = order_type
 
     def plan(
         self, signal: Signal, bar: Bar, ctx: StrategyContext, seq: int
@@ -111,7 +115,7 @@ class SignalPlanner:
             symbol=signal.symbol,
             side=signal.side,
             qty=qty,
-            type=OrderType.MARKETABLE_LIMIT,
+            type=self._order_type,
             created_at=bar.ts,
             limit_price=bar.close,
         )

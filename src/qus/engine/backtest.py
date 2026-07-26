@@ -45,7 +45,7 @@ import structlog
 from qus.adapters.broker.sim_broker import SimBroker
 from qus.core.clock import ensure_utc
 from qus.core.errors import EngineError
-from qus.core.models import Bar, Fill, Order, Timeframe
+from qus.core.models import Bar, Fill, Order, OrderType, Timeframe
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
 from qus.core.portfolio import Portfolio
 from qus.core.ports import CandlestickSet, IndicatorSet, TalibFunctionSet
@@ -79,6 +79,7 @@ class BacktestEngine:
         risk: RiskChecker | None = None,
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
+        order_type: OrderType = OrderType.MARKETABLE_LIMIT,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -91,7 +92,9 @@ class BacktestEngine:
         self._initial_cash = initial_cash
         # 신호->주문 변환은 LiveEngine 과 **같은 클래스**를 쓴다. 두 엔진에 따로
         # 두면 대칭성 테스트가 같은 것의 두 구현을 비교하게 된다 (ARCHITECTURE §8).
-        self._planner = SignalPlanner(target_weight_pct=target_weight_pct, risk=risk)
+        self._planner = SignalPlanner(
+            target_weight_pct=target_weight_pct, risk=risk, order_type=order_type
+        )
         self._risk = risk
         # 캔들패턴은 numpy 짝이 없는 선택 포트다. 없으면 None 이고, 필요한 전략이
         # `ctx.require_candles()` 로 꺼낼 때 시끄럽게 실패한다 (D-015).
