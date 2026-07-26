@@ -111,6 +111,13 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 **Phase 5 진입 전 `docs/PHASE5_PRECHECK.md` 의 검증 항목을 실제로 통과해야 한다**
 (§C 의 거래소 매핑·WS 상한은 코드 완료, §B-2 의 `HDFSCNT0` `LAST` 형식은 실전 전 필수).
 
+**그룹 실행 설정이 티커별이 됐다 (D-018, 테스트 1735개).** 주문유형·TF·기간·비율·
+분할 매수/매도·매도조건(손절/전략/종료일)을 티커마다 정한다. 통로는 `SymbolPlan`
+하나이며 `TickerConfig.to_plan() → Group.symbol_plans() → 엔진 → SignalPlanner` 로 흐른다.
+**아직 세션은 TF 하나로 돈다** — TF·주문유형이 섞인 그룹은 게이트 9가 실행을 거부한다.
+★ 확인된 D-008 위반: `_build_paper` 가 항상 `TickAggregatedBarSource` 를 써서
+`1d` 그룹이 틱으로 일봉을 만들고 있다. 세션 다중 TF 배선 전에 정리할 것.
+
 **TA-Lib 전 함수 노출 완료 (옵션 B ①~④, 테스트 1620개).** `TalibFunctionSet` 포트로
 비패턴 **99함수**(161 - 패턴 61 - `MAVP` 1)를 노출하고 전략 빌더에서 조합한다 (D-017).
 `talib.abstract` 메타데이터로 돌아 어댑터에 지표 공식이 없고, 워밍업은 `lookback` 을
