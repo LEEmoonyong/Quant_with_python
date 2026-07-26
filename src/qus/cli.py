@@ -26,7 +26,8 @@ CLI 가 사람에게 보여주는 요약은 로그가 아니라 프로그램의 
 import argparse
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -987,11 +988,21 @@ def _make_duckdb_repo() -> BarRepository:
     )
 
 
-def _make_kis_broker(secrets: Secrets, settings: Mapping[str, Any]) -> object:
-    """대시보드 수동 주문용 KIS 브로커. **`KIS_ENV` 가 가리키는 도메인으로만 간다.**
+@contextmanager
+def _kis_broker_session(secrets: Secrets, settings: Mapping[str, Any]) -> Iterator[object]:
+    """대시보드 수동 주문용 KIS 브로커를 **한 요청 동안만** 연다.
 
-    URL 을 코드에 박지 않는다 (KIS_NOTES §8) — `.env` 의 `KIS_ENV` 가 paper/live 를
-    정하고, 여기서는 그 값으로 설정에서 도메인을 고를 뿐이다.
+    **`KIS_ENV` 가 가리키는 도메인으로만 간다.** URL 을 코드에 박지 않는다
+    (KIS_NOTES §8) — `.env` 의 `KIS_ENV` 가 paper/live 를 정하고, 여기서는 그
+    값으로 설정에서 도메인을 고를 뿐이다.
+
+    컨텍스트 매니저인 이유: `SqliteStateStore` 의 sqlite3 연결이 만들어진 스레드에
+    묶이는데 대시보드는 요청마다 스레드가 다르다 (`web/server.py` 의 `broker()`
+    docstring). 매번 열고 닫는다.
+
+    **`recover()` 를 반드시 부른다.** 새 브로커는 메모리가 비어 있어 그냥 두면
+    UNKNOWN 주문이 있던 심볼이 열려 버린다 — 중복 체결로 가는 길이다
+    (ARCHITECTURE §7).
     """
     from qus.adapters.broker.kis_broker import KISBroker
     from qus.adapters.kis.auth import TokenManager
@@ -1007,28 +1018,35 @@ def _make_kis_broker(secrets: Secrets, settings: Mapping[str, Any]) -> object:
 
     bucket = TokenBucket(float(secrets.kis_rate_limit_per_sec), capacity=1)
     state = SqliteStateStore(secrets.state_db_path)
-    token = TokenManager(
-        base_url=rest_base,
-        app_key=secrets.app_key,
-        app_secret=secrets.app_secret,
-        state=state,
-        rate_limiter=bucket,
-    )
-    rest = KisRestClient(
-        base_url=rest_base,
-        app_key=secrets.app_key,
-        app_secret=secrets.app_secret,
-        env=secrets.kis_env,
-        cano=secrets.account_no,
-        acnt_prdt_cd=(
-            secrets.kis_live_account_product_code
-            if secrets.kis_env == "live"
-            else secrets.kis_paper_account_product_code
-        ),
-        token=token,
-        rate_limiter=bucket,
-    )
-    return KISBroker(rest=rest, state=state, resolve_exchange=load_exchange_resolver())
+    try:
+        token = TokenManager(
+            base_url=rest_base,
+            app_key=secrets.app_key,
+            app_secret=secrets.app_secret,
+            state=state,
+            rate_limiter=bucket,
+        )
+        rest = KisRestClient(
+            base_url=rest_base,
+            app_key=secrets.app_key,
+            app_secret=secrets.app_secret,
+            env=secrets.kis_env,
+            cano=secrets.account_no,
+            acnt_prdt_cd=(
+                secrets.kis_live_account_product_code
+                if secrets.kis_env == "live"
+                else secrets.kis_paper_account_product_code
+            ),
+            token=token,
+            rate_limiter=bucket,
+        )
+        broker = KISBroker(rest=rest, state=state, resolve_exchange=load_exchange_resolver())
+        # 살아있던 주문(미체결·UNKNOWN)을 복원한다. 안 하면 새 브로커가
+        # UNKNOWN 을 잊고 그 심볼에 신규 주문을 허용한다 (docstring 참고).
+        broker.recover()
+        yield broker
+    finally:
+        state.close()
 
 
 def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
@@ -1060,7 +1078,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         universe_path=DEFAULT_UNIVERSE_PATH,
         # 브로커는 **주문 탭을 실제로 쓸 때** 만들어진다. 대시보드를 띄우는 것만으로
         # KIS 토큰을 발급받지 않는다.
-        broker_factory=lambda: _make_kis_broker(secrets, ctx.settings),
+        broker_factory=lambda: _kis_broker_session(secrets, ctx.settings),
         now=ctx.now,
     )
     httpd = serve(dashboard, host=args.host, port=args.port)

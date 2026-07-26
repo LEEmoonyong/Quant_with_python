@@ -86,7 +86,9 @@ class DashboardServer:
         exchanges_path: Path,
         universe_path: Path,
         lookup: object | None = None,
-        broker_factory: Any = None,  # noqa: ANN401 - 실브로커 지연 생성 (주문 탭에서만)
+        # 브로커는 **컨텍스트 매니저를 돌려주는** 팩토리다. 요청마다 열고 닫아야
+        # sqlite 연결이 스레드에 묶이지 않는다 (`broker()` docstring).
+        broker_factory: Any = None,  # noqa: ANN401 - () -> ContextManager[BrokerPort]
         resolve_exchange: Any = None,  # noqa: ANN401 - Callable[[str], UsExchange]
         max_order_notional_usd: Decimal | None = None,
         now: Any = None,  # noqa: ANN401 - Callable[[], datetime]. 테스트가 시간을 고정한다
@@ -103,7 +105,6 @@ class DashboardServer:
         self._repo_lock = threading.Lock()
         self._lookup = lookup
         self._broker_factory = broker_factory
-        self._broker: object | None = None
         self._broker_lock = threading.Lock()
         self._resolve_exchange = resolve_exchange
         self._max_order_notional_usd = max_order_notional_usd
@@ -161,28 +162,41 @@ class DashboardServer:
             resolve_exchange=self._exchange_resolver(),
         )
 
-    def broker(self) -> object:
-        """실브로커. **주문 탭을 실제로 쓸 때만** 만든다.
+    @contextmanager
+    def broker(self) -> Iterator[object]:
+        """실브로커를 **요청마다 만들고 끝나면 닫는다.**
 
-        지연 생성인 이유: 대시보드를 띄우는 것만으로 KIS 에 토큰을 발급받을 이유가
-        없다. 조회만 하는 세션이 대부분이다.
+        ★ 캐시해 두면 안 되는 이유(실측): `ThreadingHTTPServer` 는 요청마다 새
+        스레드를 쓰는데, 브로커가 들고 있는 `SqliteStateStore` 의 sqlite3 연결은
+        **만들어진 스레드에 묶인다**("SQLite objects created in a thread can only
+        be used in that same thread"). 첫 요청에서 만든 브로커를 두 번째 요청이
+        쓰면 그대로 터진다.
+
+        `SqliteStateStore` 자체를 스레드 안전하게 고치지 않는 이유: 그 클래스는
+        "스레드/프로세스 동시 쓰기는 지원하지 않는다"를 명시한 단일 스레드 설계이고,
+        페이퍼 세션(단일 asyncio 루프)이 그 전제에 기대고 있다. 멀티스레드인 쪽은
+        대시보드이므로 여기서 맞추는 것이 맞다.
+
+        세션 컨텍스트가 `recover()` 까지 해 주므로 **UNKNOWN 주문 차단이 유지된다**
+        (ARCHITECTURE §7) — 새로 만든 브로커라고 그 심볼이 열리면 안 된다.
+        주문은 사람이 내는 것이라 드물어 매번 여는 비용은 무시할 만하다.
         """
-        with self._broker_lock:
-            if self._broker is None:
-                if self._broker_factory is None:
-                    raise QusError("이 대시보드에는 브로커가 배선돼 있지 않다 (주문 불가)")
-                self._broker = self._broker_factory()
-            return self._broker
+        if self._broker_factory is None:
+            raise QusError("이 대시보드에는 브로커가 배선돼 있지 않다 (주문 불가)")
+        # 동시에 두 주문이 들어와도 상태저장소가 겹치지 않게 직렬화한다.
+        with self._broker_lock, self._broker_factory() as broker:
+            yield broker
 
     async def order_submit(self, body: dict[str, Any]) -> dict[str, Any]:
-        return await trading.submit_order(
-            body,
-            secrets=self.secrets,
-            max_order_notional_usd=self._order_limits(),
-            resolve_exchange=self._exchange_resolver(),
-            broker=self.broker(),
-            now=self.now(),
-        )
+        with self.broker() as broker:
+            return await trading.submit_order(
+                body,
+                secrets=self.secrets,
+                max_order_notional_usd=self._order_limits(),
+                resolve_exchange=self._exchange_resolver(),
+                broker=broker,
+                now=self.now(),
+            )
 
     def lookup(self) -> object:
         """심볼 조회기. 주입이 없으면 기본 yfinance 구현을 늦게 만든다.

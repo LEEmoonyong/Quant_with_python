@@ -15,9 +15,10 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from qus.adapters.kis.codec import UsExchange
 from qus.config import Secrets
 from qus.core.errors import ConfigError
-from qus.core.models import Bar, Timeframe
+from qus.core.models import Bar, OrderStatus, Timeframe
 from qus.web import service
 from qus.web.server import DashboardServer, serve
 
@@ -279,6 +280,86 @@ def test_백테스트가_돌고_리포트를_만든다(dashboard: DashboardServe
     assert r["fills"] > 0, "체결 0건이면 이 테스트가 아무것도 증명하지 않는다"
     assert len(r["digest"]) == 16
     assert (dashboard.report_dir / r["report"]).is_file()
+
+
+async def test_주문마다_브로커를_새로_열고_닫는다(dashboard: DashboardServer):
+    """★ 실측 버그: 브로커를 캐시했더니 두 번째 주문에서 sqlite 가 터졌다.
+
+    "SQLite objects created in a thread can only be used in that same thread" —
+    ThreadingHTTPServer 는 요청마다 스레드가 다른데 sqlite3 연결은 만들어진
+    스레드에 묶인다. 요청마다 열고 닫아야 한다.
+    """
+    from contextlib import contextmanager
+
+    opened: list[int] = []
+    closed: list[int] = []
+
+    class FakeBroker:
+        async def submit(self, order):  # noqa: ANN001, ANN202
+            order.status = OrderStatus.NEW
+            order.broker_order_id = "01790/1"
+            return order
+
+    @contextmanager
+    def session():  # noqa: ANN202
+        opened.append(1)
+        try:
+            yield FakeBroker()
+        finally:
+            closed.append(1)
+
+    dashboard._broker_factory = session
+    dashboard._resolve_exchange = lambda s: UsExchange.NASDAQ
+    dashboard._max_order_notional_usd = Decimal("1000")
+
+    order = {
+        "env": "paper",
+        "symbol": "AAPL",
+        "side": "BUY",
+        "qty": "1",
+        "limit_price": "330",
+        "confirm": "BUY 1 AAPL",
+    }
+    for _ in range(3):
+        await dashboard.order_submit(order)
+
+    assert len(opened) == 3, "주문마다 브로커를 새로 열어야 한다"
+    assert len(closed) == 3, "주문마다 브로커를 닫아야 한다"
+
+
+async def test_주문이_실패해도_브로커를_닫는다(dashboard: DashboardServer):
+    """예외 경로에서 sqlite 연결이 남으면 다음 요청이 막힌다."""
+    from contextlib import contextmanager
+
+    closed: list[int] = []
+
+    class BoomBroker:
+        async def submit(self, order):  # noqa: ANN001, ANN202
+            raise RuntimeError("broker down")
+
+    @contextmanager
+    def session():  # noqa: ANN202
+        try:
+            yield BoomBroker()
+        finally:
+            closed.append(1)
+
+    dashboard._broker_factory = session
+    dashboard._resolve_exchange = lambda s: UsExchange.NASDAQ
+    dashboard._max_order_notional_usd = Decimal("1000")
+
+    with pytest.raises(RuntimeError):
+        await dashboard.order_submit(
+            {
+                "env": "paper",
+                "symbol": "AAPL",
+                "side": "BUY",
+                "qty": "1",
+                "limit_price": "330",
+                "confirm": "BUY 1 AAPL",
+            }
+        )
+    assert closed == [1]
 
 
 def test_백테스트_후_저장소를_닫는다(dashboard: DashboardServer):
