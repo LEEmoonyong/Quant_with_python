@@ -156,6 +156,9 @@ class BacktestEngine:
                 if self._risk is not None:
                     # 실현손익 증분은 Portfolio 가 계산한 값이다. 산식을 두 벌 두지 않는다.
                     self._risk.on_fill(fill, realized_delta=portfolio.realized_pnl - before)
+                # 분할 회차의 기준가를 갱신한다. 리스크와 **같은 자리**에서 부른다 —
+                # 한쪽 엔진만 부르면 백테스트와 라이브의 분할 시점이 갈린다.
+                self._planner.on_fill(fill)
                 self._strategy.on_fill(fill, self._context(bar, history, portfolio, marks))
 
             # 4. 워밍업 구간에서는 신호를 받지 않는다.

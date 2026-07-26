@@ -186,6 +186,8 @@ class LiveEngine:
             self._state.record_fill(fill)
         if self._risk is not None:
             self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
+        # 분할 회차의 기준가. BacktestEngine 과 같은 자리에서 부른다(대칭성).
+        self._planner.on_fill(fill)
         # 전략 컨텍스트는 **체결된 심볼의** 히스토리로 만든다. 마지막으로 처리한 봉이
         # 다른 종목일 수 있으므로, 그 종목 히스토리를 넘기면 전략이 엉뚱한 계열을 본다.
         history = self._histories.get(fill.symbol)
@@ -236,6 +238,7 @@ class LiveEngine:
                 self._state.record_fill(fill)
             if self._risk is not None:
                 self._risk.on_fill(fill, realized_delta=self._portfolio.realized_pnl - before)
+            self._planner.on_fill(fill)
             self._strategy.on_fill(fill, self._context(bar, history, marks))
 
         # 3. 워밍업 — **심볼마다** 한 번만. 프리로드가 이미 불렀으면 건너뛴다.

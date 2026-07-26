@@ -18,7 +18,8 @@ ARCHITECTURE §8 의 대칭성은 "백테스트와 라이브가 같은 코드를
 (의존성 방향은 항상 바깥 → 안쪽, ARCHITECTURE §1).
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
@@ -63,6 +64,58 @@ class RiskChecker(Protocol):
     def on_bar(self) -> None: ...
 
 
+#: 분할 트리거. 그룹 설정(`qus.groups.ScaleSpec`)이 이 값을 그대로 쓴다.
+SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown"})
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleRule:
+    """한 방향(매수 또는 매도)의 분할 규약.
+
+    `count == 1` 이면 분할하지 않으며, 플래너는 **예전 경로를 그대로 탄다.**
+    이미 돌려 둔 백테스트 결과가 바뀌지 않게 하려는 것이다.
+
+    `drawdown` 의 기준은 **직전 회차 체결가**다(평단이 아니다). 사용자가 정한
+    "가격이 X% 더 떨어질 때마다"가 그 뜻이고, 매수·매도 **둘 다 하락 기준**이다 —
+    매도는 내려갈수록 덜어내는 사다리가 된다.
+    """
+
+    count: int = 1
+    trigger: str = "signal"
+    step_pct: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolScale:
+    """심볼 하나의 매수·매도 분할 규약."""
+
+    entry: ScaleRule = field(default_factory=ScaleRule)
+    exit: ScaleRule = field(default_factory=ScaleRule)
+
+
+@dataclass(slots=True)
+class _ScaleState:
+    """진행 중인 분할의 상태.
+
+    ## 재시작하면 잊는다 (알려진 한계)
+
+    `StateStore` 에 저장하지 않으므로 세션이 재시작하면 회차가 1부터 다시 센다.
+    **위험한 방향은 아니다**: 매수는 목표 수량(`weight_pct`)이 상한이라 더 사지
+    않고, 매도는 결국 전량을 판다. 바뀌는 것은 몇 번에 나누느냐(속도)뿐이다.
+    지속화가 필요해지면 `StateStore` 에 넣는다.
+    """
+
+    entry_ref: Decimal | None = None
+    """직전 매수 체결가. `drawdown` 트리거의 기준."""
+
+    exit_ref: Decimal | None = None
+    """직전 매도 체결가."""
+
+
+#: 분할을 설정하지 않은 심볼이 쓰는 규약. 매번 만들지 않는다.
+_NO_SCALE = SymbolScale()
+
+
 @dataclass(frozen=True, slots=True)
 class PlanRejected:
     """주문으로 만들지 않기로 한 신호와 그 이유."""
@@ -85,6 +138,7 @@ class SignalPlanner:
         risk: RiskChecker | None = None,
         lot: Decimal = Decimal(1),
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
+        scales: Mapping[str, SymbolScale] | None = None,
     ) -> None:
         self._target_weight_pct = target_weight_pct
         self._risk = risk
@@ -92,6 +146,9 @@ class SignalPlanner:
         # 기본이 MARKETABLE_LIMIT 인 이유: KIS 는 미국 주식에 일반 시장가를 주지
         # 않는다 (KIS_NOTES §12). 즉시 체결을 노리는 지정가가 그 대체재다.
         self._order_type = order_type
+        # 심볼별 분할 규약. 없는 심볼은 분할하지 않는다(= 예전 동작).
+        self._scales: dict[str, SymbolScale] = dict(scales or {})
+        self._states: dict[str, _ScaleState] = {}
 
     def plan(
         self, signal: Signal, bar: Bar, ctx: StrategyContext, seq: int
@@ -122,6 +179,7 @@ class SignalPlanner:
 
     # ------------------------------------------------------------------
     def _quantity(self, signal: Signal, bar: Bar, ctx: StrategyContext) -> Decimal | PlanRejected:
+        scale = self._scales.get(signal.symbol, _NO_SCALE)
         if signal.side is Side.SELL:
             position = ctx.position_of(signal.symbol)
             if position is None or position.qty <= 0:
@@ -129,7 +187,12 @@ class SignalPlanner:
                     rule="no_position",
                     detail="보유가 없어 매도 신호를 주문으로 만들지 않는다",
                 )
-            return position.qty
+            if scale.exit.count <= 1:
+                return position.qty  # 분할 없음 — 예전 동작 그대로 전량
+            return self._scaled_exit(signal.symbol, scale.exit, position.qty, bar, ctx)
+
+        if scale.entry.count > 1:
+            return self._scaled_entry(signal.symbol, scale.entry, bar, ctx)
 
         qty = size_by_weight(self._target_weight_pct, ctx.equity_usd, bar.close, lot=self._lot)
         if qty <= 0:
@@ -141,6 +204,108 @@ class SignalPlanner:
                 ),
             )
         return qty
+
+    # -- 분할 ------------------------------------------------------------
+    def _scaled_entry(
+        self, symbol: str, rule: ScaleRule, bar: Bar, ctx: StrategyContext
+    ) -> Decimal | PlanRejected:
+        """분할 매수 한 회차.
+
+        **목표를 여러 번에 나눠 채우는 것이지 목표를 늘리는 것이 아니다.** 이미
+        목표만큼 들고 있으면 더 사지 않는다(분할 없는 경로와 다른 지점이며,
+        그래서 분할을 설정한 심볼에만 적용한다).
+        """
+        target = size_by_weight(self._target_weight_pct, ctx.equity_usd, bar.close, lot=self._lot)
+        position = ctx.position_of(symbol)
+        held = position.qty if position is not None else Decimal(0)
+
+        remaining = target - held
+        if remaining <= 0:
+            return PlanRejected(
+                rule="target_reached",
+                detail=f"{symbol}: 목표 {target} 주를 이미 채웠다(보유 {held})",
+            )
+
+        state = self._states.get(symbol)
+        ref = state.entry_ref if state is not None else None
+        if held > 0 and (wait := self._wait_for_drawdown(symbol, rule, ref, bar)) is not None:
+            return wait
+
+        tranche = self._tranche(rule, ctx, bar)
+        if tranche <= 0:
+            return PlanRejected(
+                rule="qty_zero",
+                detail=(
+                    f"{symbol}: 비중 {self._target_weight_pct}% 를 {rule.count} 회로 나누면 "
+                    f"가격 {bar.close} 에서 한 단위 미만이다"
+                ),
+            )
+        return min(tranche, remaining)
+
+    def _scaled_exit(
+        self, symbol: str, rule: ScaleRule, held: Decimal, bar: Bar, ctx: StrategyContext
+    ) -> Decimal | PlanRejected:
+        """분할 매도 한 회차. 남은 수량이 한 회차보다 적으면 **전부** 판다.
+
+        자투리를 남기지 않는 이유: 못 파는 잔량이 남으면 그건 청산이 아니다.
+        """
+        state = self._states.get(symbol)
+        ref = state.exit_ref if state is not None else None
+        if (
+            ref is not None
+            and (wait := self._wait_for_drawdown(symbol, rule, ref, bar)) is not None
+        ):
+            return wait
+
+        tranche = self._tranche(rule, ctx, bar)
+        if tranche <= 0 or held <= tranche:
+            return held
+        return tranche
+
+    def _tranche(self, rule: ScaleRule, ctx: StrategyContext, bar: Bar) -> Decimal:
+        """한 회차 수량 = 비중을 회차 수로 나눈 것.
+
+        `size_by_weight` 를 그대로 쓰므로 lot 내림과 Decimal 경계가 한 곳에 남는다
+        (D-007). 비중을 나눈 뒤 수량으로 바꾸지, 수량을 나누지 않는다 — 나중에
+        나누면 lot 반올림이 회차마다 다르게 튄다.
+        """
+        share = self._target_weight_pct / Decimal(rule.count)
+        return size_by_weight(share, ctx.equity_usd, bar.close, lot=self._lot)
+
+    def _wait_for_drawdown(
+        self, symbol: str, rule: ScaleRule, ref: Decimal | None, bar: Bar
+    ) -> PlanRejected | None:
+        """`drawdown` 트리거가 아직 안 찼으면 거부 사유를, 찼으면 `None`.
+
+        기준은 **직전 회차 체결가**이며 매수·매도 모두 하락 방향이다.
+        기준가가 없으면(첫 회차) 기다리지 않는다 — 비교할 대상이 없다.
+        """
+        if rule.trigger != "drawdown" or ref is None:
+            return None
+        threshold = ref * (Decimal(100) - rule.step_pct) / Decimal(100)
+        if bar.close > threshold:
+            return PlanRejected(
+                rule="scale_wait",
+                detail=(
+                    f"{symbol}: 다음 회차는 {threshold} 이하에서 (직전 체결 {ref}, "
+                    f"-{rule.step_pct}%). 현재 {bar.close}"
+                ),
+            )
+        return None
+
+    def on_fill(self, fill: Fill) -> None:
+        """체결을 반영해 회차 기준가를 갱신한다. **두 엔진이 같은 자리에서 부른다.**
+
+        매수 체결은 매도 회차를, 매도 체결은 매수 회차를 **초기화한다.** 포지션을
+        정리하기 시작했으면 다음 진입은 1회차부터여야 하고 그 반대도 마찬가지다.
+        """
+        state = self._states.setdefault(fill.symbol, _ScaleState())
+        if fill.side is Side.BUY:
+            state.entry_ref = fill.price
+            state.exit_ref = None
+        else:
+            state.exit_ref = fill.price
+            state.entry_ref = None
 
     def _client_order_id(self, signal: Signal, bar: Bar, seq: int) -> str:
         """멱등키.
