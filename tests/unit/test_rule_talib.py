@@ -527,3 +527,41 @@ def test_엔진이_주입하지_않으면_전략이_시끄럽게_실패한다(fa
         BacktestEngine(strat, _sim_broker(), NumpyIndicators(), initial_cash=Dec("100000")).run(
             bars([str(100 + i) for i in range(40)])
         )
+
+
+# ----------------------------------------------------------------------
+# 규칙이 TA-Lib 을 요구하는가 (그룹 게이트 8번의 근거)
+# ----------------------------------------------------------------------
+def test_raw_uses_talib():
+    """검증하지 않고 종류만 훑는다 — 프리셋의 유효성은 만들 때 이미 봤다."""
+    from qus.core.strategy.rules import raw_uses_talib
+
+    assert raw_uses_talib({"entry": [cond(ta_op("CCI"), ">", const(0))], "exit": []})
+    assert raw_uses_talib({"entry": [], "exit": [cond(const(0), "<", ta_op("OBV"))]})
+    assert not raw_uses_talib({"entry": [cond(ind_rsi(), "<", const(30))], "exit": []})
+    assert not raw_uses_talib({"entry": [], "exit": []})
+
+
+def test_raw_uses_talib_은_이상한_모양에도_안_터진다():
+    """★ 게이트에서 부르는 함수다. 여기서 예외가 나면 시작 버튼이 통째로 죽는다.
+
+    프리셋은 만들 때 검증되지만, 손으로 고친 YAML 이 들어올 수 있다.
+    "TA-Lib 이 필요한가"의 답은 그 경우에도 나와야 한다(모르면 False).
+    """
+    from qus.core.strategy.rules import raw_uses_talib
+
+    for broken in (
+        {},
+        {"entry": None, "exit": None},
+        {"entry": "not-a-list"},
+        {"entry": [None, 3, "x"]},
+        {"entry": [{"left": None, "right": 5}]},
+        {"entry": [{"left": {"kind": None}}]},
+    ):
+        assert raw_uses_talib(broken) is False
+
+
+def test_raw_uses_talib_은_대소문자를_가리지_않는다():
+    from qus.core.strategy.rules import raw_uses_talib
+
+    assert raw_uses_talib({"entry": [{"left": {"kind": "TALIB", "name": "CCI"}}], "exit": []})

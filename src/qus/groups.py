@@ -17,6 +17,9 @@
 5. **거래소 해석** — 매핑에 없는 티커가 하나라도 있으면 거부 (④-a)
 6. **매매 기간** — 오늘이 `[start, end]` 안에 있어야 한다. 지난 그룹은 안 돈다
 7. **구독 상한** — 티커 수가 `KIS_WS_MAX_SUBSCRIPTIONS` 를 넘으면 거부
+8. **TA-Lib 요구 충족** — 프리셋이 TA-Lib 함수를 쓰는데 설치돼 있지 않으면 거부.
+   프리셋을 만들 때는 있었어도 다른 기계에서 시작할 때 없을 수 있다. 조용히
+   시작해서 첫 봉에 세션이 죽는 것이 가장 나쁜 결과다
 
 ## 매매 기간은 필수다
 
@@ -52,6 +55,20 @@ ORDER_TYPES: dict[str, OrderType] = {
     "LIMIT": OrderType.LIMIT,
     "MARKETABLE_LIMIT": OrderType.MARKETABLE_LIMIT,
 }
+
+
+def talib_installed() -> bool:
+    """TA-Lib 어댑터를 **실제로 import 할 수 있는지.**
+
+    `importlib.util.find_spec` 으로 확인하지 않는 이유: TA-Lib 은 파이썬 모듈이
+    있어도 C 라이브러리 로드에 실패할 수 있다. 세션 프로세스가 실제로 겪는 것과
+    **같은 조건**으로 확인해야 게이트가 의미를 갖는다.
+    """
+    try:
+        import qus.adapters.indicators.talib_functions  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def validate_name(name: str) -> str:
@@ -255,6 +272,7 @@ def check_runnable(
     한쪽으로 우회할 수 있다 (모듈 docstring).
     """
     from qus.core.errors import KillSwitchActive
+    from qus.core.strategy.rules import raw_uses_talib
     from qus.presets import load as load_preset
 
     if not group.enabled:
@@ -285,6 +303,7 @@ def check_runnable(
 
     # 5. 프리셋 검증 — ★ 백테스트 안 된 전략이 자동으로 주문을 내면 안 된다
     checked: list[dict[str, Any]] = []
+    requires_talib: list[str] = []
     for name in group.presets:
         preset = load_preset(name, preset_dir)  # 없으면 ConfigError
         if preset.backtest is None:
@@ -296,11 +315,14 @@ def check_runnable(
             raise ConfigError(
                 f"{name} 의 타임프레임({preset.timeframe})이 그룹({group.timeframe})과 다르다"
             )
+        if raw_uses_talib(preset.rules):
+            requires_talib.append(name)
         checked.append(
             {
                 "name": name,
                 "label": preset.label,
                 "digest": preset.backtest.get("digest"),
+                "requires_talib": name in requires_talib,
             }
         )
 
@@ -316,11 +338,20 @@ def check_runnable(
             f"티커가 구독 상한을 넘는다: {len(group.symbols)} > {cap} (KIS_WS_MAX_SUBSCRIPTIONS)"
         )
 
+    # 8. TA-Lib 요구 충족 — 없으면 세션이 장중에 죽는다. 시작 전에 막는다.
+    if requires_talib and not talib_installed():
+        raise ConfigError(
+            f"TA-Lib 이 필요한 프리셋이다: {', '.join(requires_talib)}. "
+            "설치되어 있지 않아 세션이 시작 직후 죽는다 — `uv sync --extra talib` 로 "
+            "설치할 것"
+        )
+
     return {
         "name": group.name,
         "env": group.env,
         "is_live": group.env == "live" and secrets.live_trading_enabled,
         "presets": checked,
+        "requires_talib": requires_talib,
         "symbols": list(group.symbols),
         "exchanges": exchanges,
         "order_type": group.order_type,

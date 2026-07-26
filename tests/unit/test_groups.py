@@ -474,3 +474,81 @@ def test_안_멈추면_킬스위치를_남긴다(tmp_path: Path, monkeypatch):
 def test_돌고_있지_않으면_중지는_무해하다(tmp_path: Path):
     r = sessions.stop(data_dir=tmp_path, kill_switch=tmp_path / "KILL")
     assert r["stopped"] is False
+
+
+# ----------------------------------------------------------------------
+# 게이트 8 — TA-Lib 을 요구하는 프리셋 (옵션 B ④)
+# ----------------------------------------------------------------------
+_TALIB_RULES = {
+    "entry": [
+        {
+            "left": {"kind": "talib", "name": "CCI", "args": {"timeperiod": 14}},
+            "op": "<",
+            "right": {"kind": "const", "value": -100},
+        }
+    ],
+    "exit": [],
+}
+
+
+def make_talib_preset(tmp_path: Path, name: str = "p1") -> Preset:
+    preset = Preset(
+        name=name,
+        label=f"전략 {name}",
+        rules=_TALIB_RULES,
+        timeframe="1d",
+        symbols=("AAPL",),
+        cash=D("100000"),
+        stop_pct=D("0.05"),
+        created_at=NOW,
+        backtest={"digest": "abc123", "fills": 10},
+    )
+    save_preset(preset, tmp_path / "presets")
+    return preset
+
+
+def test_TA_Lib_요구_프리셋은_요약에_표시된다(tmp_path: Path):
+    """사람이 시작 버튼을 누르기 전에 '이 그룹은 TA-Lib 이 필요하다'를 볼 수 있어야 한다."""
+    pytest.importorskip("talib", reason="TA-Lib is an optional extra")
+
+    make_talib_preset(tmp_path)
+    summary = run_check(tmp_path)
+    assert summary["requires_talib"] == ["p1"]
+
+
+def test_TA_Lib_이_없으면_그_그룹은_시작되지_않는다(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """★ 게이트 8. 없으면 세션 프로세스가 장중에 죽는다 — 시작 전에 막는다.
+
+    프리셋을 만들 때는 TA-Lib 이 있었어도, 나중에 다른 기계에서 그룹을 시작할 때
+    없을 수 있다. 그때 조용히 시작해서 첫 봉에 죽는 것이 가장 나쁜 결과다.
+    """
+    import qus.groups as groups_mod
+
+    make_talib_preset(tmp_path)
+    monkeypatch.setattr(groups_mod, "talib_installed", lambda: False)
+    with pytest.raises(ConfigError, match="TA-Lib"):
+        run_check(tmp_path)
+
+
+def test_TA_Lib_을_안_쓰는_그룹은_미설치여도_돈다(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """기존 13개 지표로 만든 전략은 TA-Lib 없이 그대로 돈다 (D-010 의 약속)."""
+    import qus.groups as groups_mod
+
+    make_preset(tmp_path)
+    monkeypatch.setattr(groups_mod, "talib_installed", lambda: False)
+    summary = run_check(tmp_path)
+    assert summary["requires_talib"] == []
+
+
+def test_talib_installed_는_실제_import_를_시도한다():
+    """`find_spec` 이 아니라 import 다 — TA-Lib 은 C 라이브러리 로드까지 성공해야 한다."""
+    from qus.groups import talib_installed
+
+    expected = True
+    try:
+        import talib  # noqa: F401
+    except ImportError:
+        expected = False
+    assert talib_installed() is expected

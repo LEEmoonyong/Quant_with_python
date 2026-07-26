@@ -291,6 +291,35 @@ def parse_operand(raw: Mapping[str, object], *, talib: TalibFunctionSet | None =
     return Operand(kind="indicator", name=name, args=args)
 
 
+def raw_uses_talib(raw: Mapping[str, object]) -> bool:
+    """규칙 dict 에 `kind="talib"` 피연산자가 하나라도 있는지. **검증하지 않는다.**
+
+    `parse_rules` 를 쓰지 않는 이유: 이 질문의 목적은 "이 프리셋을 돌리려면
+    TA-Lib 이 필요한가"이고, 규칙의 유효성은 프리셋을 만들 때 이미 검증됐다
+    (`create_preset` 이 백테스트까지 돌린다). 여기서 다시 파싱하면 **파싱 실패가
+    'TA-Lib 필요 여부'와 뒤섞인다** — 손으로 고친 YAML 하나가 그룹 시작 버튼을
+    통째로 죽이게 된다.
+
+    그래서 모양이 이상해도 예외를 내지 않고, 확인할 수 없으면 `False` 다.
+    잘못된 규칙은 전략을 만드는 시점에 `parse_rules` 가 다시 거부한다.
+    """
+    for key in ("entry", "exit"):
+        conditions = raw.get(key)
+        if not isinstance(conditions, Sequence) or isinstance(conditions, str):
+            continue
+        for condition in conditions:
+            if not isinstance(condition, Mapping):
+                continue
+            for side in ("left", "right"):
+                operand = condition.get(side)
+                if not isinstance(operand, Mapping):
+                    continue
+                kind = operand.get("kind")
+                if isinstance(kind, str) and kind.strip().lower() == "talib":
+                    return True
+    return False
+
+
 def parse_condition(
     raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None
 ) -> Condition:

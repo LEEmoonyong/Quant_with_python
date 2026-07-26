@@ -488,9 +488,13 @@ async function loadGroups(env) {
       const c = await api("/api/groups/check", {method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({name: b.dataset.checkGroup})});
+      // TA-Lib 을 요구하는 프리셋이 있으면 그것도 알려준다 (게이트 8).
+      // 여기까지 왔다면 설치는 확인된 상태다 — 다른 기계로 옮길 때 필요한 정보다.
+      const needs = (c.requires_talib && c.requires_talib.length)
+        ? `\nTA-Lib 필요: ${c.requires_talib.join(", ")}` : "";
       alert(`돌릴 수 있다\n\n환경: ${c.env}\n실전: ${c.is_live}\n` +
             `티커: ${c.symbols.join(", ")}\n거래소: ${JSON.stringify(c.exchanges)}\n` +
-            `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}`);
+            `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}` + needs);
     } catch (err) { alert("돌릴 수 없다\\n\\n" + err.message); }
   });
 
