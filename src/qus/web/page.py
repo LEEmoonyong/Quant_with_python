@@ -354,14 +354,21 @@ function wireOrderForm(env) {
           <div>지정가</div><div>$${esc(p.limit_price)}</div>
           <div>주문금액</div><div>$${esc(p.notional)} (한도 $${esc(p.max_order_notional_usd)})</div>
         </div>
-        <div class="sub">보내려면 아래 문구를 정확히 입력한다:
+        <div class="sub">보내려면 아래 문구를 <b>직접 입력</b>한다:
           <b>${esc(p.confirm_phrase)}</b></div>
-        <input data-phrase="${env}" size="24" placeholder="${esc(p.confirm_phrase)}">
-        <button data-send="${env}">주문 전송</button>
+        <input data-phrase="${env}" size="24" placeholder="여기에 위 문구를 입력">
+        <button data-send="${env}" disabled>주문 전송</button>
         <span data-sent="${env}"></span>
       </div>`;
-      box.querySelector(`[data-send="${env}"]`).onclick = async () => {
-        const typed = box.querySelector(`[data-phrase="${env}"]`).value;
+      // 문구가 정확히 일치할 때만 버튼을 연다. **편의일 뿐 방어선이 아니다** —
+      // 서버(trading.py)가 같은 검사를 다시 하며, 그쪽이 진짜 게이트다.
+      const phraseInput = box.querySelector(`[data-phrase="${env}"]`);
+      const sendBtn = box.querySelector(`[data-send="${env}"]`);
+      phraseInput.oninput = () => {
+        sendBtn.disabled = phraseInput.value.trim() !== p.confirm_phrase;
+      };
+      sendBtn.onclick = async () => {
+        const typed = phraseInput.value;
         const sent = box.querySelector(`[data-sent="${env}"]`);
         sent.textContent = " 전송 중…";
         try {
