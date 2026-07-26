@@ -55,8 +55,8 @@ PAGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <h1>qus dashboard</h1>
-<div class="sub">로컬 전용(127.0.0.1). 전략 자동매매 세션은 CLI 로만 시작한다
-  (<code>python -m qus.cli paper</code>).</div>
+<div class="sub">로컬 전용(127.0.0.1). 자동매매는 <b>그룹</b> 단위로 시작한다 —
+  실전/모의 탭에서. 게이트를 통과하지 못하면 시작되지 않는다.</div>
 
 <div id="banner" class="banner">로딩 중…</div>
 
@@ -478,7 +478,7 @@ async function loadGroups(env) {
       alert(`돌릴 수 있다\n\n환경: ${c.env}\n실전: ${c.is_live}\n` +
             `티커: ${c.symbols.join(", ")}\n거래소: ${JSON.stringify(c.exchanges)}\n` +
             `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}`);
-    } catch (err) { alert("돌릴 수 없다\n\n" + err.message); }
+    } catch (err) { alert("돌릴 수 없다\\n\\n" + err.message); }
   });
 
   groupsBox.querySelectorAll("[data-start-group]").forEach(b => b.onclick = async () => {
@@ -492,7 +492,7 @@ async function loadGroups(env) {
       loadGroups(env);
     } catch (err) {
       b.disabled = false; b.textContent = "시작";
-      alert("시작할 수 없다\n\n" + err.message);
+      alert("시작할 수 없다\\n\\n" + err.message);
     }
   });
 
@@ -512,24 +512,27 @@ async function wireGroupForm(env) {
   form.dataset.wired = "1";
 
   const presets = await api("/api/presets");
-  form.presets.innerHTML = presets.map(p =>
+  form.elements["presets"].innerHTML = presets.map(p =>
     `<option value="${esc(p.name)}"${p.validated ? "" : " disabled"}>` +
     `${esc(p.label)}${p.validated ? "" : " (미검증)"}</option>`).join("");
-  fillTfSelect(form.timeframe, "1d");
+  fillTfSelect(form.elements["timeframe"], "1d");
 
   form.onsubmit = async (e) => {
     e.preventDefault();
     const status = $(env).querySelector("[data-group-status]");
     status.textContent = " 저장 중…";
     try {
+      // form.name 은 **폼의 name 속성**이지 이름이 "name" 인 입력칸이 아니다.
+      // elements[...] 로 명시해야 입력값을 얻는다 (form.label 도 마찬가지).
+      const f = (n) => form.elements[n].value;
       await api("/api/groups/save", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
-          name: form.name.value, label: form.label.value, env,
-          presets: [...form.presets.selectedOptions].map(o => o.value),
-          symbols: form.symbols.value.split(",").map(s => s.trim()).filter(Boolean),
-          order_type: form.order_type.value, timeframe: form.timeframe.value,
-          cash: form.cash.value, start: form.start.value, end: form.end.value,
+          name: f("name"), label: f("label"), env,
+          presets: [...form.elements["presets"].selectedOptions].map(o => o.value),
+          symbols: f("symbols").split(",").map(s => s.trim()).filter(Boolean),
+          order_type: f("order_type"), timeframe: f("timeframe"),
+          cash: f("cash"), start: f("start"), end: f("end"),
         })});
       status.innerHTML = ' <span class="ok">저장됨</span>';
       loadGroups(env);

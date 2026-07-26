@@ -466,15 +466,41 @@ def post(url: str, body: dict) -> object:
         return json.loads(res.read().decode("utf-8"))
 
 
+def test_JS_문자열에_생짜_개행이_없다():
+    """★ 실측 버그: 파이썬이 `\\n` 을 해석해 JS 문자열 안에 진짜 개행을 넣었다.
+
+    `alert("실패\\n\\n" + e)` 가 파이썬 문자열이라 개행 두 개로 바뀌었고, JS 는
+    따옴표 문자열 안의 생짜 개행을 문법 오류로 본다. **스크립트 전체가 파싱에
+    실패해 탭 버튼조차 동작하지 않았다** — 한 글자가 화면을 통째로 죽인 것이다.
+
+    따옴표(`"` / `'`) 개수가 홀수인 줄을 찾아 잡는다. 백틱 템플릿 리터럴은
+    여러 줄이 정상이므로 검사하지 않는다.
+    """
+    from qus.web.page import PAGE_HTML
+
+    js = PAGE_HTML.split("<script>")[1].split("</script>")[0]
+    offenders: list[str] = []
+    for lineno, line in enumerate(js.split("\n"), 1):
+        # 정규식 리터럴이 있는 줄은 따옴표 세는 것이 의미 없다(esc 함수).
+        if "replace(/" in line or "{c}" in line or '"&"' in line:
+            continue
+        for quote in ('"', "'"):
+            count = line.count(quote) - line.count("\\" + quote)
+            if count % 2:
+                offenders.append(f"{lineno}: {line.strip()[:70]}")
+                break
+    assert not offenders, "따옴표가 닫히지 않은 줄(=JS 문법 오류):\n" + "\n".join(offenders)
+
+
 def test_HTML_페이지가_뜬다(dashboard: DashboardServer):
     with running(dashboard) as base, urlopen(f"{base}/", timeout=10) as res:  # noqa: S310
         html = res.read().decode("utf-8")
     assert "qus dashboard" in html
     # 요청된 탭이 전부 있어야 한다
-    for tab in ("live", "paper", "chart", "backtest", "data", "catalog", "reports"):
+    for tab in ("live", "paper", "chart", "builder", "backtest", "data", "catalog", "reports"):
         assert f'data-tab="{tab}"' in html, f"{tab} 탭이 없다"
-    # 세션은 여전히 CLI 전용임을 화면이 말해야 한다
-    assert "CLI 로만 시작한다" in html
+    # 자동매매는 그룹 단위이며 게이트가 있다는 것을 화면이 말해야 한다
+    assert "게이트를 통과하지 못하면 시작되지 않는다" in html
 
 
 def test_읽기_API_들이_전부_응답한다(dashboard: DashboardServer):
