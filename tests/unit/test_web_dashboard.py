@@ -6,7 +6,9 @@
 """
 
 import json
+import socket
 import threading
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -188,6 +190,39 @@ def test_유일한_POST_는_백테스트다(dashboard: DashboardServer, tmp_path
         with pytest.raises(HTTPError) as exc:
             post(f"{base}/api/orders", {})
         assert exc.value.code == 404
+
+
+def test_없는_POST_경로도_요청_본문을_끝까지_읽는다(dashboard: DashboardServer):
+    """★ 실측 버그: 404 를 보내면서 본문을 읽지 않아 클라이언트가 404 를 못 받았다.
+
+    `do_POST` 가 없는 경로에서 본문을 읽지 않고 응답 후 연결을 닫으면, 아직 본문을
+    보내는 중인 클라이언트는 404 대신 RST(`WinError 10053`)를 받는다. 전체 테스트를
+    돌릴 때 `test_POST_경로가_허용목록_밖으로_늘지_않던다` 가 간헐적으로
+    `ConnectionAbortedError` 로 죽던 원인이 이것이다 — 단독 실행에서는 타이밍이
+    맞아 통과하므로 오래 숨어 있었다.
+
+    **경합을 결정론적으로 만든다:** 헤더만 보내고 잠깐 기다린 뒤 본문을 보낸다.
+    본문을 안 읽는 서버는 그 대기 중에 이미 응답하고 닫으므로, 뒤늦은 본문 전송이
+    반드시 실패한다. 본문을 읽는 서버는 본문을 기다리다 받고 404 를 정상 응답한다.
+    """
+    body = b"x" * 4096
+    with running(dashboard) as base:
+        host, port = base.removeprefix("http://").split(":")
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            sock.sendall(
+                b"POST /api/orders HTTP/1.0\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+            )
+            # 서버가 본문을 기다리지 않는다면 이 사이에 응답하고 닫는다.
+            time.sleep(0.3)
+            sock.sendall(body)
+
+            received = b""
+            while chunk := sock.recv(4096):
+                received += chunk
+
+    assert received.startswith(b"HTTP/1.0 404"), received[:80]
 
 
 def test_설정_응답에_비밀_원문이_없다(dashboard: DashboardServer):

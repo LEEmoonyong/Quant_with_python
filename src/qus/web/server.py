@@ -60,6 +60,9 @@ DEFAULT_PORT = 8765
 #: 리포트 HTML 최대 크기. 그 이상이면 브라우저가 어차피 버거워한다.
 _MAX_REPORT_BYTES = 64 * 1024 * 1024
 
+#: 없는 경로로 온 POST 의 본문을 버리기 위해 읽어 줄 최대 바이트 (`_drain_body`).
+MAX_DRAIN_BYTES = 4 * 1024 * 1024
+
 #: 허용된 쓰기 경로. **여기 있는 것만 POST 를 받는다.**
 #: `/api/order/submit` 이 포함돼 있으므로 이 목록은 곧 "무엇이 매매를 시작할 수
 #: 있는가"의 답이다. 늘릴 때 반드시 그 질문을 먼저 할 것.
@@ -520,6 +523,9 @@ class _Handler(BaseHTTPRequestHandler):
         #   /api/order/preview  주문을 내지 않고 게이트만 확인
         #   /api/order/submit   ★ 실제 주문 제출 (게이트는 trading.py 가 강제)
         if route not in POST_ROUTES:
+            # 응답하기 전에 본문을 읽어 버린다. 읽지 않고 닫으면 아직 본문을 보내는
+            # 중인 클라이언트가 404 대신 연결 끊김을 받는다 (`_drain_body` 참고).
+            self._drain_body()
             self._error(404, f"없는 경로다: {route}")
             return
         try:
@@ -556,6 +562,28 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 — 요청 실패가 서버를 죽이면 안 된다
             log.warning("dashboard POST failed", route=route, error=str(exc))
             self._error(500, f"{type(exc).__name__}: {exc}")
+
+    def _drain_body(self) -> None:
+        """요청 본문을 읽어서 버린다. **응답 전에 불러야 한다.**
+
+        ★ 실측 버그: 본문을 읽지 않고 응답하고 연결을 닫으면, 아직 본문을 보내는
+        중인 클라이언트가 응답 대신 RST 를 받는다(`WinError 10053`). 브라우저에는
+        404 가 아니라 네트워크 오류로 보이고, 테스트에서는 전체 실행 시에만
+        `ConnectionAbortedError` 로 간헐 실패하는 형태로 나타났다. 이 서버는
+        HTTP/1.0(응답 후 즉시 닫음)이라 이 경합이 항상 열려 있다.
+
+        길이 상한을 두는 이유: `Content-Length` 를 크게 적어 보내면 그만큼 읽느라
+        핸들러 스레드가 붙잡힌다. 로컬 전용 화면이라 공격 표면은 아니지만, 상한이
+        없으면 오타 하나로 서버가 멈춘 것처럼 보인다. 상한을 넘으면 읽기를 포기한다
+        — 그 경우 연결이 끊기는 것은 정상적인 결과다.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            # 헤더가 숫자가 아니면 본문 길이를 알 수 없다. 읽지 않고 넘어간다.
+            return
+        if 0 < length <= MAX_DRAIN_BYTES:
+            self.rfile.read(length)
 
     def _read_json(self) -> dict[str, Any]:
         from qus.core.errors import ConfigError
