@@ -176,14 +176,63 @@ abstract.Function("CCI").info
 - 지표를 추가해도 **전략은 저절로 생기지 않는다.** 사용자가 이 점을 여러 번
   물었다 — 화면 문구에서 "지표"와 "전략"을 분명히 구분할 것
 
-## 5. 열린 결정 (착수 전 사용자에게 물을 것)
+## 5. 열린 결정 — **닫혔다 (2026-07-26, 사용자 확정)**
 
-1. **Math Transform/Operators(26개)를 노출할지** — ACOS·CEIL 등. 목록만
-   길어질 수 있다
-2. **기존 13개와 이름이 겹칠 때** — `rsi`(parity 보장) vs `RSI`(TA-Lib 전용).
-   대문자/소문자로 구분되지만 헷갈린다. 접두사(`ta.RSI`)를 붙일지
-3. **`matype` 파라미터** — BBANDS·STOCH 등이 받는 이동평균 종류(0~8).
-   숫자로 노출할지, 이름(SMA/EMA/WMA...)으로 바꿔 보여줄지
+1. **Math Transform/Operators 노출** → **전부 노출하고 그룹으로 필터한다.**
+   그룹 이름으로 자르면 `MAX`/`MIN`/`SUM`/`MINMAX`(돈치안 채널 재료, `(close,
+   timeperiod)` 를 받는다)까지 같이 날아간다. 이상한 건 `ADD`/`DIV`/`MULT`/`SUB`
+   넷뿐이고 그것도 입력이 `high`/`low` 로 고정된 것이지 무해하다. 목록 길이는
+   화면 문제이므로 `info()["group"]` 을 실어 보내 UI 가 분류한다.
+2. **이름 규칙** → **TA-Lib 이름 그대로** (`RSI`, `MACD.macdsignal`).
+   `Operand.kind` 가 `"indicator"`/`"talib"` 로 이미 갈리므로 프리셋에서 애매해질
+   자리가 없다. `ta.` 접두사를 붙이면 `.` 이 네임스페이스와 출력 성분 두 의미를
+   갖게 되어 파서와 UI 가 둘 다 나눠 읽어야 한다.
+3. **`matype`** → **저장은 정수, 메타데이터에 이름표 동봉.**
+   `info()["param_enums"]["matype"]` 이 `{"value","short","label"}` 리스트를 준다
+   (`{"value":1,"short":"EMA","label":"Exponential Moving Average"}`). 저장 형식은
+   TA-Lib 계약 그대로고, 친절함은 ③단계의 화면에만 둔다.
+
+### 추가로 확정된 것 — `MAVP` 제외
+
+패턴 61개를 빼면 100개인데 그중 `MAVP` 는 **OHLCV 에 없는 `periods` 계열**을
+입력으로 요구한다(실측: `input_arrays parameter missing required data key:
+periods`). 봉마다 다른 기간 배열을 만들 수 없으므로 제네릭 호출로는 부를 수 없다.
+→ **노출은 99개.** 161 - 61 - 1 = 99.
+
+---
+
+## 5-1. 진행 상황
+
+### ① `TalibFunctionSet` 포트 + 구현 — **완료** (2026-07-26)
+
+- `src/qus/core/ports.py` 의 `TalibFunctionSet(Protocol)` — `CandlestickSet` 바로 아래.
+  메서드 4개: `names()` / `info(name)` / `lookback(name, args)` / `call(...)`.
+  `lookback` 을 ①에 포함시켰다 — ②의 워밍업 계산이 이걸 쓰는데, 포트를 나중에
+  늘리면 `docs/ARCHITECTURE.md` §4 를 두 번 고쳐야 한다
+- `src/qus/adapters/indicators/talib_functions.py` 의 `TalibFunctions` — 지표 공식이
+  한 줄도 없다. 전부 `talib.abstract` 메타데이터로 돈다
+- `docs/ARCHITECTURE.md` §4 에 시그니처 추가 (`CandlestickSet` 이 문서에서 빠져
+  있던 것도 같이 채웠다)
+- 테스트 40개 (`tests/unit/test_talib_functions.py`) + `test_ports.py` 에 포트 2개 등록
+
+**검증된 사실 (실측):**
+- `lookback` 이 우리가 손으로 유도해 둔 값과 일치 — RSI(14)=14, ADX(14)=27,
+  MACD(12,26,9)=33, CCI(14)=13, OBV=0. 테스트로 고정해 뒀다
+- 99개 전부 기본 인자로 돌고, 출력 개수·길이가 메타데이터와 일치한다
+- `RSI` 를 `NumpyIndicators.rsi` 와 대조해 1e-9 이내 일치 — 제네릭 경로가 "그럴듯한
+  다른 계열"을 돌려주지 않는지 확인하는 지점이다 (`IndicatorSet` 은 건드리지 않았다)
+
+**함정 3개 (구현에 주석으로 남겼다):**
+| 함정 | 내용 |
+|---|---|
+| 반환 형태 | 단일 출력은 `ndarray`, 다중 출력은 `list[ndarray]` 로 온다. 포트는 항상 `list[list[float]]` 로 감싼다 — 호출부가 함수마다 분기하면 출력이 1→2개로 바뀔 때 조용히 어긋난다 |
+| int 파라미터 | `set_parameters(timeperiod=14.0)` 은 `TypeError` 다. JSON 왕복의 `14.0` 은 받고 `14.7` 은 **거부한다**(절삭하면 넣은 값과 도는 값이 달라진다) |
+| 범위 위반 | `RSI(timeperiod=1)` 은 `set_parameters` 를 **통과하고** `lookback` 이 `-1` 이 되며, 실패는 호출 시점에 raw `Exception` 으로 터진다. 음수 lookback 을 거부하고 예외를 `ValidationError` 로 변환한다 |
+
+**②를 시작할 때 알아야 할 것:** `Operand.kind = "talib"`, `name` 은 `CCI` 또는
+`MACD.macdsignal`. 워밍업은 `ta.lookback(name, args) + 2`(교차 판정용 `+2` 규약 유지).
+`StrategyContext` 에 `talib_functions: TalibFunctionSet | None` + `require_talib()` 가
+아직 **없다** — ②에서 추가한다.
 
 ## 6. 참고 위치
 

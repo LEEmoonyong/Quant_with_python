@@ -308,6 +308,38 @@ class IndicatorSet(Protocol):
     def macd(self, values: Sequence[Decimal], fast: int, slow: int,
              signal: int) -> tuple[list[float], list[float], list[float]]: ...
 
+class CandlestickSet(Protocol):
+    """캔들패턴 인식 — 선택 포트(D-015). numpy 짝이 없어 TA-Lib 이 있을 때만 주입된다.
+    출력 규약이 IndicatorSet 과 다르다: 봉별 정수 ±100/±200/0 이고 워밍업은 NaN 이 아니라 0."""
+    def names(self) -> list[str]: ...
+    def pattern(self, name: str, open_: Sequence[Decimal], high: Sequence[Decimal],
+                low: Sequence[Decimal], close: Sequence[Decimal]) -> list[int]: ...
+
+class TalibFunctionSet(Protocol):
+    """TA-Lib 비패턴 함수 99개 — 선택 포트. CandlestickSet 과 같은 성격이다.
+
+    IndicatorSet 과 달리 numpy 짝이 없다. 즉 이 포트로 만든 전략은 TA-Lib 을
+    요구하며, IndicatorSet 의 1e-9 일치 보증은 기존 13개에만 해당한다.
+
+    메서드가 지표마다 하나가 아니라 제네릭 4개인 이유: talib.abstract 가
+    입력 계열·파라미터·기본값·출력 개수를 전부 알려주므로 99개를 손으로 적을
+    필요가 없다. 새 TA-Lib 버전이 함수를 추가하면 코드 수정 없이 따라온다.
+    """
+    def names(self) -> list[str]:
+        """호출 가능한 함수 이름(대문자, 정렬). Pattern Recognition 61개는 빠진다
+        (CandlestickSet 담당). MAVP 도 빠진다 — OHLCV 에 없는 periods 계열을 요구한다."""
+    def info(self, name: str) -> dict[str, Any]:
+        """그룹·입력 계열·파라미터 기본값·출력명. 화면의 인자 칸을 자동 생성하는 근거다."""
+    def lookback(self, name: str, args: Mapping[str, float]) -> int:
+        """첫 유효값 직전까지 필요한 봉 수. TA-Lib 이 직접 알려주는 값을 그대로 쓴다 —
+        지표별로 손으로 적으면 99개 중 어딘가가 틀린다."""
+    def call(self, name: str, *, open_: Sequence[Decimal], high: Sequence[Decimal],
+             low: Sequence[Decimal], close: Sequence[Decimal], volume: Sequence[Decimal],
+             args: Mapping[str, float]) -> list[list[float]]:
+        """출력명 순서대로 계열들을 돌려준다. 단일 출력도 리스트 1개로 감싼다 —
+        호출부가 함수마다 반환 형태를 분기하지 않게 하려는 규약이다.
+        길이는 입력과 같고 워밍업은 NaN 이다(IndicatorSet 과 같은 규약)."""
+
 class MarketCalendar(Protocol):
     """미국 주식 거래 캘린더. 휴장일·조기폐장·서머타임을 아는 유일한 존재(D-002).
     core/clock.py 는 캘린더 데이터를 갖지 않는다 — 순수 시간 계산만 한다."""

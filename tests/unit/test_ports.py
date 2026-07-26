@@ -19,6 +19,8 @@ PORTS = [
     ports.BarRepository,
     ports.StateStore,
     ports.IndicatorSet,
+    ports.CandlestickSet,
+    ports.TalibFunctionSet,
     ports.MarketCalendar,
 ]
 

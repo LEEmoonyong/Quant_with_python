@@ -7,10 +7,10 @@
 상속으로 코드를 재사용하는 도메인 베이스 클래스(`Strategy`)만 ABC 를 쓴다 (D-003).
 """
 
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from qus.core.models import Bar, Fill, Order, Position, Tick, Timeframe
 
@@ -260,6 +260,83 @@ class CandlestickSet(Protocol):
         close: Sequence[Decimal],
     ) -> list[int]:
         """패턴 하나를 인식해 봉별 점수를 돌려준다. 모르는 이름이면 예외."""
+        ...
+
+
+@runtime_checkable
+class TalibFunctionSet(Protocol):
+    """TA-Lib 비패턴 함수 전체 — **선택 포트** (`CandlestickSet` 과 같은 성격).
+
+    `IndicatorSet` 과 나란히 두지 않고 별도로 두는 이유는 D-015 와 정확히 같다:
+    **numpy 짝이 없다.** `IndicatorSet` 의 13개는 두 구현이 1e-9 로 일치해서
+    `indicators.impl` 을 바꿔도 백테스트가 갈리지 않는데(D-010), 여기 함수들은
+    그 보증을 줄 수 없다. `IndicatorSet` 에 섞어 넣으면 "기본 구현(numpy)만으로
+    전체가 동작한다"는 약속이 이 부분에서만 조용히 깨진다.
+
+    결과: **이 포트로 만든 전략만** `uv sync --extra talib` 를 요구한다.
+    `StrategyContext.talib_functions` 는 `TalibFunctionSet | None` 이다.
+
+    ## 왜 지표별 메서드가 아니라 제네릭 4개인가
+
+    `talib.abstract` 가 함수마다 입력 계열·파라미터·기본값·출력 개수·그룹을 전부
+    알려준다. 99개를 손으로 적어 두면 그중 어딘가는 틀리고, 새 TA-Lib 버전이
+    함수를 추가해도 따라오지 못한다. 메타데이터를 그대로 흘려보내는 쪽이
+    **적게 틀린다.** 화면의 인자 입력칸도 같은 메타데이터로 자동 생성된다.
+
+    ## 출력 규약
+
+    `IndicatorSet` 과 같다 — 입력과 **길이가 같고 워밍업 구간은 NaN** 이다.
+    (`CandlestickSet` 만 0 을 쓴다. 그쪽은 TA-Lib 의 `CDL*` 이 정수를 내기 때문이다.)
+    """
+
+    def names(self) -> list[str]:
+        """호출 가능한 함수 이름 목록 (대문자, 정렬됨).
+
+        **Pattern Recognition 61개는 빠진다** — `CandlestickSet` 이 이미 담당하며,
+        같은 함수가 두 곳에서 나오면 어느 쪽을 쓸지 알 수 없게 된다.
+        """
+        ...
+
+    # `dict[str, Any]` 인 이유: TA-Lib 메타데이터의 값 타입이 키마다 다르다
+    # (문자열·정수·부동소수·리스트가 섞인다). 좁히려면 키별 TypedDict 를 99개
+    # 함수에 맞춰 유지해야 하는데, 그건 이 포트가 피하려는 바로 그 일이다.
+    def info(self, name: str) -> dict[str, Any]:
+        """함수 메타데이터. 모르는 이름이면 예외.
+
+        화면이 인자 칸을 자동 생성하는 근거이므로 JSON 으로 그대로 나갈 수 있는
+        평범한 dict/list 여야 한다.
+        """
+        ...
+
+    def lookback(self, name: str, args: Mapping[str, float]) -> int:
+        """첫 유효값이 나오기까지 버려지는 봉 수.
+
+        **TA-Lib 이 알려주는 값을 그대로 쓴다.** 지표별로 손으로 유도해 적으면
+        99개 중 어딘가가 틀리고, 틀린 워밍업은 "지표가 아직 NaN 인 구간에서 신호를
+        내는 전략"으로 조용히 둔갑한다.
+        """
+        ...
+
+    def call(
+        self,
+        name: str,
+        *,
+        open_: Sequence[Decimal],
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        volume: Sequence[Decimal],
+        args: Mapping[str, float],
+    ) -> list[list[float]]:
+        """함수를 호출해 **출력명 순서대로** 계열들을 돌려준다.
+
+        단일 출력 함수도 리스트 1개로 감싼다. 호출부가 함수마다 반환 형태를
+        분기하지 않게 하려는 규약이다 — 분기가 생기면 출력이 1개에서 2개로 바뀌는
+        함수를 만났을 때 조용히 어긋난다.
+
+        OHLCV 다섯 계열을 항상 받는다. 함수가 실제로 무엇을 쓰는지는 구현이
+        메타데이터를 보고 고르며, 호출부는 알 필요가 없다.
+        """
         ...
 
 
