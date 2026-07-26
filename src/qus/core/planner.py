@@ -20,6 +20,7 @@ ARCHITECTURE §8 의 대칭성은 "백테스트와 라이브가 같은 코드를
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
@@ -102,6 +103,12 @@ class SymbolPlan:
     entry: ScaleRule = field(default_factory=ScaleRule)
     exit: ScaleRule = field(default_factory=ScaleRule)
 
+    window_end: date | None = None
+    """이 종목의 매매 종료일. `None` 이면 기간 제한이 없다(그룹 없이 도는 백테스트)."""
+
+    exit_on_window_end: bool = True
+    """종료일에 남은 보유를 전량 청산할지. 끄면 사람이 직접 판다."""
+
 
 @dataclass(slots=True)
 class _ScaleState:
@@ -124,6 +131,11 @@ class _ScaleState:
 
 #: 설정이 없는 심볼이 쓰는 빈 계획. 매번 만들지 않는다.
 _NO_PLAN = SymbolPlan()
+
+#: 종료일 청산 신호의 사유. **플래너가 만들고 플래너가 알아본다** — 이 사유가 붙은
+#: 매도는 분할하지 않고 전량 나간다. 문자열 비교지만 만드는 곳과 읽는 곳이 같은
+#: 모듈이라 어긋날 수 없고, 리포트에 그대로 실려 "왜 팔았나"의 답이 된다.
+WINDOW_EXIT_REASON = "window_end: 매매 기간 종료로 전량 청산"
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,8 +209,10 @@ class SignalPlanner:
                     rule="no_position",
                     detail="보유가 없어 매도 신호를 주문으로 만들지 않는다",
                 )
-            if plan.exit.count <= 1:
-                return position.qty  # 분할 없음 — 예전 동작 그대로 전량
+            if plan.exit.count <= 1 or signal.reason == WINDOW_EXIT_REASON:
+                # 분할 없음(예전 동작) 또는 기간 종료 청산 — 어느 쪽이든 전량이다.
+                # 기간이 끝났는데 3분의 1만 팔고 남기면 그건 청산이 아니다.
+                return position.qty
             return self._scaled_exit(signal.symbol, plan, position.qty, bar, ctx)
 
         if plan.entry.count > 1:
@@ -215,6 +229,38 @@ class SignalPlanner:
                 ),
             )
         return qty
+
+    # -- 매매 기간 --------------------------------------------------------
+    def apply_window(self, bar: Bar, ctx: StrategyContext, signals: list[Signal]) -> list[Signal]:
+        """전략이 낸 신호에 티커 매매 기간을 적용한다.
+
+        종료일부터는:
+        1. **새 진입을 막는다.** 오늘 사서 곧 파는 것은 비용만 든다. 청산을 끈
+           티커에도 적용된다 — 기간이 끝났는데 새로 사는 것은 어느 설정에서도
+           말이 안 된다
+        2. 보유가 있으면 **전략 신호를 청산 신호로 갈아끼운다.** 전략이 낸 매도를
+           그대로 두면 분할 매도로 쪼개져 잔량이 남는다
+
+        ★ 체결 시점: 이 신호는 다른 신호와 같은 모델을 탄다(봉 t 신호 → 봉 t+1
+        시가, D-008). 즉 **종료일 봉에서 낸 청산은 다음 세션 시가에 체결된다.**
+        봉 단위 실행에서 "폐장 직전 체결"을 만들려면 장중 시각 기반 주문 경로가
+        따로 있어야 하며, 그건 이 계층의 일이 아니다.
+        """
+        plan = self._plans.get(bar.symbol, _NO_PLAN)
+        if plan.window_end is None or bar.ts.date() < plan.window_end:
+            return signals
+
+        position = ctx.position_of(bar.symbol)
+        if plan.exit_on_window_end and position is not None and position.qty > 0:
+            return [
+                Signal(
+                    symbol=bar.symbol,
+                    side=Side.SELL,
+                    strength=1.0,
+                    reason=WINDOW_EXIT_REASON,
+                )
+            ]
+        return [s for s in signals if s.side is not Side.BUY]
 
     # -- 분할 ------------------------------------------------------------
     def _scaled_entry(

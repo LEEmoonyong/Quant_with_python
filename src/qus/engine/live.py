@@ -255,7 +255,9 @@ class LiveEngine:
         # 4. 신호 → 주문
         if len(history) >= warmup:
             ctx = self._context(bar, history, marks)
-            signals = self._strategy.on_bar(bar, ctx)
+            # 매매 기간이 끝난 티커는 청산 신호로 갈아끼워진다.
+            # BacktestEngine 과 **같은 자리**다 (대칭성, ARCHITECTURE §8).
+            signals = self._planner.apply_window(bar, ctx, self._strategy.on_bar(bar, ctx))
             for signal in signals:
                 planned = self._planner.plan(signal, bar, ctx, self._seq)
                 if isinstance(planned, PlanRejected):

@@ -173,6 +173,8 @@ class TickerConfig:
             order_type=ORDER_TYPES[self.order_type],
             entry=self.entry.to_rule(),
             exit=self.exit.scale.to_rule(),
+            window_end=self.end,
+            exit_on_window_end=self.exit.end_of_window,
         )
 
     def to_dict(self) -> dict[str, Any]:

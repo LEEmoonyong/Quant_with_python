@@ -177,7 +177,9 @@ class BacktestEngine:
             if len(history) >= warmup:
                 ctx = self._context(bar, history, portfolio, marks)
                 # 5. 마감된 봉에서만 신호를 낸다 (Strategy ABC 가 is_final 을 강제한다)
-                signals = self._strategy.on_bar(bar, ctx)
+                #    매매 기간이 끝난 티커는 여기서 청산 신호로 갈아끼워진다.
+                #    LiveEngine 과 **같은 자리**여야 두 경로가 같은 날 청산한다.
+                signals = self._planner.apply_window(bar, ctx, self._strategy.on_bar(bar, ctx))
                 # 6. 사이징 → 주문. 체결은 다음 봉이다
                 for signal in signals:
                     planned = self._planner.plan(signal, bar, ctx, seq)
