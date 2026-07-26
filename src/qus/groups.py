@@ -39,6 +39,7 @@ import yaml
 
 from qus.core.errors import ConfigError
 from qus.core.models import OrderType, Timeframe
+from qus.core.planner import ScaleRule, SymbolPlan
 
 logger = structlog.get_logger(__name__)
 
@@ -108,6 +109,11 @@ class ScaleSpec:
     step_pct: Decimal = Decimal(0)
     """`drawdown` 일 때 회차 간 간격(%). `signal` 이면 0 이어야 한다."""
 
+    def to_rule(self) -> ScaleRule:
+        """core 의 실행용 규약으로. 설정 DTO 와 실행 타입을 분리해 둔다 —
+        YAML 표현(문자열 Decimal 등)이 core 로 새어 들어가지 않게."""
+        return ScaleRule(count=self.count, trigger=self.trigger, step_pct=self.step_pct)
+
     def to_dict(self) -> dict[str, Any]:
         return {"count": self.count, "trigger": self.trigger, "step_pct": str(self.step_pct)}
 
@@ -159,6 +165,15 @@ class TickerConfig:
 
     def window_contains(self, day: date) -> bool:
         return self.start <= day <= self.end
+
+    def to_plan(self) -> SymbolPlan:
+        """플래너가 쓰는 실행 설정으로 변환한다."""
+        return SymbolPlan(
+            weight_pct=self.weight_pct,
+            order_type=ORDER_TYPES[self.order_type],
+            entry=self.entry.to_rule(),
+            exit=self.exit.scale.to_rule(),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -237,6 +252,10 @@ class Group:
                 f"그룹 단위로 물을 수 없으므로 tickers 를 직접 읽을 것"
             )
         return str(next(iter(values)))
+
+    def symbol_plans(self) -> dict[str, SymbolPlan]:
+        """심볼 → 실행 설정. 엔진이 그대로 플래너에 넘긴다."""
+        return {t.symbol: t.to_plan() for t in self.tickers}
 
     def window_contains(self, day: date) -> bool:
         """티커 **하나라도** 이 날 거래하면 True. 그룹을 띄울 이유가 있다는 뜻이다."""

@@ -86,9 +86,19 @@ class ScaleRule:
 
 
 @dataclass(frozen=True, slots=True)
-class SymbolScale:
-    """심볼 하나의 매수·매도 분할 규약."""
+class SymbolPlan:
+    """심볼 하나의 실행 설정. **비어 있는 값은 엔진 기본값을 쓴다.**
 
+    비율·주문유형·분할을 한 객체에 모은 이유: 맵을 셋으로 나누면 심볼 하나를
+    이해하려고 세 곳을 봐야 하고, 배선에서 하나를 빠뜨려도 조용히 기본값으로 돈다.
+
+    `weight_pct` 의 분모는 **포트폴리오 자산**(`ctx.equity_usd`)이다. 그룹으로
+    돌리면 그 값이 곧 그룹에 배정한 `cash` 에서 출발하므로, 사용자가 말한
+    "이 전략에서 쓸 수 있는 자본에서의 비율"과 같다.
+    """
+
+    weight_pct: Decimal | None = None
+    order_type: OrderType | None = None
     entry: ScaleRule = field(default_factory=ScaleRule)
     exit: ScaleRule = field(default_factory=ScaleRule)
 
@@ -112,8 +122,8 @@ class _ScaleState:
     """직전 매도 체결가."""
 
 
-#: 분할을 설정하지 않은 심볼이 쓰는 규약. 매번 만들지 않는다.
-_NO_SCALE = SymbolScale()
+#: 설정이 없는 심볼이 쓰는 빈 계획. 매번 만들지 않는다.
+_NO_PLAN = SymbolPlan()
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +148,7 @@ class SignalPlanner:
         risk: RiskChecker | None = None,
         lot: Decimal = Decimal(1),
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
-        scales: Mapping[str, SymbolScale] | None = None,
+        plans: Mapping[str, SymbolPlan] | None = None,
     ) -> None:
         self._target_weight_pct = target_weight_pct
         self._risk = risk
@@ -146,8 +156,8 @@ class SignalPlanner:
         # 기본이 MARKETABLE_LIMIT 인 이유: KIS 는 미국 주식에 일반 시장가를 주지
         # 않는다 (KIS_NOTES §12). 즉시 체결을 노리는 지정가가 그 대체재다.
         self._order_type = order_type
-        # 심볼별 분할 규약. 없는 심볼은 분할하지 않는다(= 예전 동작).
-        self._scales: dict[str, SymbolScale] = dict(scales or {})
+        # 심볼별 실행 설정. 없는 심볼은 엔진 기본값으로 돈다(= 예전 동작).
+        self._plans: dict[str, SymbolPlan] = dict(plans or {})
         self._states: dict[str, _ScaleState] = {}
 
     def plan(
@@ -172,14 +182,14 @@ class SignalPlanner:
             symbol=signal.symbol,
             side=signal.side,
             qty=qty,
-            type=self._order_type,
+            type=self._order_type_of(signal.symbol),
             created_at=bar.ts,
             limit_price=bar.close,
         )
 
     # ------------------------------------------------------------------
     def _quantity(self, signal: Signal, bar: Bar, ctx: StrategyContext) -> Decimal | PlanRejected:
-        scale = self._scales.get(signal.symbol, _NO_SCALE)
+        plan = self._plans.get(signal.symbol, _NO_PLAN)
         if signal.side is Side.SELL:
             position = ctx.position_of(signal.symbol)
             if position is None or position.qty <= 0:
@@ -187,19 +197,20 @@ class SignalPlanner:
                     rule="no_position",
                     detail="보유가 없어 매도 신호를 주문으로 만들지 않는다",
                 )
-            if scale.exit.count <= 1:
+            if plan.exit.count <= 1:
                 return position.qty  # 분할 없음 — 예전 동작 그대로 전량
-            return self._scaled_exit(signal.symbol, scale.exit, position.qty, bar, ctx)
+            return self._scaled_exit(signal.symbol, plan, position.qty, bar, ctx)
 
-        if scale.entry.count > 1:
-            return self._scaled_entry(signal.symbol, scale.entry, bar, ctx)
+        if plan.entry.count > 1:
+            return self._scaled_entry(signal.symbol, plan, bar, ctx)
 
-        qty = size_by_weight(self._target_weight_pct, ctx.equity_usd, bar.close, lot=self._lot)
+        weight = self._weight_of(signal.symbol)
+        qty = size_by_weight(weight, ctx.equity_usd, bar.close, lot=self._lot)
         if qty <= 0:
             return PlanRejected(
                 rule="qty_zero",
                 detail=(
-                    f"자산 {ctx.equity_usd} 로 비중 {self._target_weight_pct}% 를 "
+                    f"자산 {ctx.equity_usd} 로 비중 {weight}% 를 "
                     f"가격 {bar.close} 에서 채우면 한 단위 미만이다"
                 ),
             )
@@ -207,7 +218,7 @@ class SignalPlanner:
 
     # -- 분할 ------------------------------------------------------------
     def _scaled_entry(
-        self, symbol: str, rule: ScaleRule, bar: Bar, ctx: StrategyContext
+        self, symbol: str, plan: SymbolPlan, bar: Bar, ctx: StrategyContext
     ) -> Decimal | PlanRejected:
         """분할 매수 한 회차.
 
@@ -215,7 +226,9 @@ class SignalPlanner:
         목표만큼 들고 있으면 더 사지 않는다(분할 없는 경로와 다른 지점이며,
         그래서 분할을 설정한 심볼에만 적용한다).
         """
-        target = size_by_weight(self._target_weight_pct, ctx.equity_usd, bar.close, lot=self._lot)
+        rule = plan.entry
+        weight = self._weight_of(symbol)
+        target = size_by_weight(weight, ctx.equity_usd, bar.close, lot=self._lot)
         position = ctx.position_of(symbol)
         held = position.qty if position is not None else Decimal(0)
 
@@ -231,24 +244,25 @@ class SignalPlanner:
         if held > 0 and (wait := self._wait_for_drawdown(symbol, rule, ref, bar)) is not None:
             return wait
 
-        tranche = self._tranche(rule, ctx, bar)
+        tranche = self._tranche(symbol, rule, ctx, bar)
         if tranche <= 0:
             return PlanRejected(
                 rule="qty_zero",
                 detail=(
-                    f"{symbol}: 비중 {self._target_weight_pct}% 를 {rule.count} 회로 나누면 "
+                    f"{symbol}: 비중 {weight}% 를 {rule.count} 회로 나누면 "
                     f"가격 {bar.close} 에서 한 단위 미만이다"
                 ),
             )
         return min(tranche, remaining)
 
     def _scaled_exit(
-        self, symbol: str, rule: ScaleRule, held: Decimal, bar: Bar, ctx: StrategyContext
+        self, symbol: str, plan: SymbolPlan, held: Decimal, bar: Bar, ctx: StrategyContext
     ) -> Decimal | PlanRejected:
         """분할 매도 한 회차. 남은 수량이 한 회차보다 적으면 **전부** 판다.
 
         자투리를 남기지 않는 이유: 못 파는 잔량이 남으면 그건 청산이 아니다.
         """
+        rule = plan.exit
         state = self._states.get(symbol)
         ref = state.exit_ref if state is not None else None
         if (
@@ -257,19 +271,29 @@ class SignalPlanner:
         ):
             return wait
 
-        tranche = self._tranche(rule, ctx, bar)
+        tranche = self._tranche(symbol, rule, ctx, bar)
         if tranche <= 0 or held <= tranche:
             return held
         return tranche
 
-    def _tranche(self, rule: ScaleRule, ctx: StrategyContext, bar: Bar) -> Decimal:
+    def _weight_of(self, symbol: str) -> Decimal:
+        """이 심볼의 목표 비중(%). 티커 설정이 없으면 엔진 기본값."""
+        weight = self._plans.get(symbol, _NO_PLAN).weight_pct
+        return self._target_weight_pct if weight is None else weight
+
+    def _order_type_of(self, symbol: str) -> OrderType:
+        """이 심볼의 주문유형. 티커 설정이 없으면 엔진 기본값."""
+        order_type = self._plans.get(symbol, _NO_PLAN).order_type
+        return self._order_type if order_type is None else order_type
+
+    def _tranche(self, symbol: str, rule: ScaleRule, ctx: StrategyContext, bar: Bar) -> Decimal:
         """한 회차 수량 = 비중을 회차 수로 나눈 것.
 
         `size_by_weight` 를 그대로 쓰므로 lot 내림과 Decimal 경계가 한 곳에 남는다
         (D-007). 비중을 나눈 뒤 수량으로 바꾸지, 수량을 나누지 않는다 — 나중에
         나누면 lot 반올림이 회차마다 다르게 튄다.
         """
-        share = self._target_weight_pct / Decimal(rule.count)
+        share = self._weight_of(symbol) / Decimal(rule.count)
         return size_by_weight(share, ctx.equity_usd, bar.close, lot=self._lot)
 
     def _wait_for_drawdown(

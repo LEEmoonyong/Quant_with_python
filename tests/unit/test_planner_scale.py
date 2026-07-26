@@ -18,7 +18,7 @@ import pytest
 
 from qus.adapters.indicators.numpy_set import NumpyIndicators
 from qus.core.models import Bar, Fill, Position, Side, Signal, Timeframe
-from qus.core.planner import PlanRejected, ScaleRule, SignalPlanner, SymbolScale
+from qus.core.planner import PlanRejected, ScaleRule, SignalPlanner, SymbolPlan
 from qus.core.strategy.context import StrategyContext
 
 D = Decimal
@@ -77,8 +77,8 @@ def fill(side: Side, qty: str, price: str) -> Fill:
 
 def planner(**scale: object) -> SignalPlanner:
     """비율 30% 짜리 플래너. 목표 수량은 100달러 주가에서 300주다."""
-    scales = {"AAPL": SymbolScale(**scale)} if scale else None
-    return SignalPlanner(target_weight_pct=D("30"), scales=scales)  # type: ignore[arg-type]
+    plans = {"AAPL": SymbolPlan(**scale)} if scale else None
+    return SignalPlanner(target_weight_pct=D("30"), plans=plans)  # type: ignore[arg-type]
 
 
 def qty_of(result: object) -> Decimal:

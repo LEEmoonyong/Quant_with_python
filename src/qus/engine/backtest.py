@@ -36,7 +36,7 @@
 """
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -46,7 +46,7 @@ from qus.adapters.broker.sim_broker import SimBroker
 from qus.core.clock import ensure_utc
 from qus.core.errors import EngineError
 from qus.core.models import Bar, Fill, Order, OrderType, Timeframe
-from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner
+from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner, SymbolPlan
 from qus.core.portfolio import Portfolio
 from qus.core.ports import CandlestickSet, IndicatorSet, TalibFunctionSet
 from qus.core.strategy.base import Strategy
@@ -80,6 +80,7 @@ class BacktestEngine:
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
+        plans: Mapping[str, SymbolPlan] | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise EngineError(f"initial_cash 는 Decimal 이어야 한다: {initial_cash!r}")
@@ -92,8 +93,12 @@ class BacktestEngine:
         self._initial_cash = initial_cash
         # 신호->주문 변환은 LiveEngine 과 **같은 클래스**를 쓴다. 두 엔진에 따로
         # 두면 대칭성 테스트가 같은 것의 두 구현을 비교하게 된다 (ARCHITECTURE §8).
+        # 심볼별 실행 설정(비율·주문유형·분할). 없는 심볼은 위의 기본값으로 돈다.
         self._planner = SignalPlanner(
-            target_weight_pct=target_weight_pct, risk=risk, order_type=order_type
+            target_weight_pct=target_weight_pct,
+            risk=risk,
+            order_type=order_type,
+            plans=plans,
         )
         self._risk = risk
         # 캔들패턴은 numpy 짝이 없는 선택 포트다. 없으면 None 이고, 필요한 전략이

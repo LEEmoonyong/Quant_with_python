@@ -805,8 +805,11 @@ def _resolve_paper_strategy(
     args.symbols = list(group.symbols)
     args.tf = Timeframe(group.timeframe)
     args.cash = group.cash
-    # 주문유형도 그룹이 정한다. 이걸 넘기지 않으면 화면에서 LIMIT 을 골라도
-    # 플래너 기본값(MARKETABLE_LIMIT)으로 나간다 — 설정이 조용히 무시된다.
+    # 티커별 실행 설정(비율·주문유형·분할)을 세션까지 들고 간다. 이걸 넘기지 않으면
+    # 화면에서 정한 값이 조용히 무시되고 엔진 기본값으로 돈다.
+    args.symbol_plans = group.symbol_plans()
+    # 그룹 단위 주문유형은 티커가 전부 같을 때의 대표값이다(게이트가 강제한다).
+    # 티커별 값이 플래너에서 다시 덮으므로 여기서는 기본값 역할만 한다.
     args.order_type = ORDER_TYPES[group.order_type]
 
     strategies = []
@@ -944,6 +947,7 @@ def _build_paper(
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
         order_type=getattr(args, "order_type", OrderType.MARKETABLE_LIMIT),
+        plans=getattr(args, "symbol_plans", None),
     )
 
     execution = settings.get("execution")
