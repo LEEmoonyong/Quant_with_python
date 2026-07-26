@@ -110,8 +110,9 @@ PAGE_HTML = """<!DOCTYPE html>
     </form>
   </details>
 
-  <h2>전략</h2>
-  <div class="sub">그룹에 넣을 수 있는 전략 목록. 만들기는 "전략 만들기" 탭에서.</div>
+  <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
+  <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
+    <b>백테스트를 통과한 것만</b> 그룹에 넣을 수 있다.</div>
   <div id="live-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="live-orders"></div>
   <h2>체결 기록</h2><div id="live-fills"></div>
@@ -155,8 +156,9 @@ PAGE_HTML = """<!DOCTYPE html>
     </form>
   </details>
 
-  <h2>전략</h2>
-  <div class="sub">그룹에 넣을 수 있는 전략 목록. 만들기는 "전략 만들기" 탭에서.</div>
+  <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
+  <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
+    <b>백테스트를 통과한 것만</b> 그룹에 넣을 수 있다.</div>
   <div id="paper-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="paper-orders"></div>
   <h2>체결 기록</h2><div id="paper-fills"></div>
@@ -403,11 +405,19 @@ async function loadTradeTab(env) {
 
   await loadGroups(env);
 
-  const s = await api("/api/strategies");
-  $(`${env}-strategies`).innerHTML = table(s, [
-    {label: "이름", key: "name"},
-    {label: "파라미터", get: r => r.error ? "ERROR: " + r.error
-       : (r.params || []).map(p => `${p.name}=${p.default}`).join(", ")}]);
+  // ★ 코드 전략 목록이 아니라 **내가 만든 프리셋**을 보여준다.
+  //   그룹에 넣을 수 있는 것은 프리셋이지 코드 클래스가 아니다.
+  const presets = await api("/api/presets");
+  $(`${env}-strategies`).innerHTML = presets.length
+    ? table(presets, [
+        {label: "ID", key: "name"}, {label: "이름", key: "label"},
+        {label: "TF", key: "timeframe"},
+        {label: "검증", get: p => p.validated ? "OK" : "미검증 — 그룹에 못 넣음"},
+        {label: "수익률", num: true,
+         get: p => p.backtest ? p.backtest.total_return_pct + "%" : "—"},
+        {label: "규칙", get: p => describeRules(p.rules)}])
+    : `<div class="sub">아직 만든 전략이 없다.
+        <b>"전략 만들기"</b> 탭에서 지표를 조합해 만든다.</div>`;
 
   const o = await api("/api/orders");
   const cols = [
