@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from math import isnan
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 
 from qus.core.errors import StrategyError
 from qus.core.models import Bar, Fill, Side, Signal, Timeframe
@@ -142,6 +142,24 @@ def _resolve_params(
 # on_bar 가드
 # ----------------------------------------------------------------------
 _OnBar = Callable[["Strategy", Bar, StrategyContext], list[Signal]]
+
+#: 하위 클래스의 `on_bar` 를 그 클래스 타입 그대로 돌려주기 위한 것.
+_S = TypeVar("_S", bound="Strategy")
+_OnBarOf = Callable[[_S, Bar, StrategyContext], list[Signal]]
+
+
+def self_guarded(fn: _OnBarOf[_S]) -> _OnBarOf[_S]:
+    """ "이 `on_bar` 는 가드를 스스로 한다" 는 표시.
+
+    베이스의 가드는 `self.timeframe` / `self.warmup_bars` **하나**를 본다. 심볼마다
+    그 값이 다른 전략(`RoutedStrategy`)은 그 가드를 쓸 수 없다 — 워밍업이 긴 종목
+    때문에 짧은 종목이 계속 기다리게 된다.
+
+    표시만 하고 감싸지 않는다. **가드를 없애는 것이 아니라 옮기는 것**이므로,
+    이 표시를 붙인 전략은 미마감 봉·TF 불일치·워밍업을 직접 검사해야 한다.
+    """
+    setattr(fn, _GUARD_FLAG, True)
+    return fn
 
 
 def _guarded(fn: _OnBar) -> _OnBar:
