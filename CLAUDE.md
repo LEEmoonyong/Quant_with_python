@@ -111,4 +111,9 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 **Phase 5 진입 전 `docs/PHASE5_PRECHECK.md` 의 검증 항목을 실제로 통과해야 한다**
 (§C 의 거래소 매핑·WS 상한은 코드 완료, §B-2 의 `HDFSCNT0` `LAST` 형식은 실전 전 필수).
 
-**다음 작업**: `docs/TALIB_FULL_HANDOFF.md` — TA-Lib 161함수를 별도 포트로 노출(옵션 B).
+**TA-Lib 전 함수 노출 완료 (옵션 B ①~④, 테스트 1620개).** `TalibFunctionSet` 포트로
+비패턴 **99함수**(161 - 패턴 61 - `MAVP` 1)를 노출하고 전략 빌더에서 조합한다 (D-017).
+`talib.abstract` 메타데이터로 돌아 어댑터에 지표 공식이 없고, 워밍업은 `lookback` 을
+그대로 쓴다. **`IndicatorSet`(13개)의 1e-9 보증은 그 13개에 한정**되며 `kind="talib"` 을
+쓴 전략은 TA-Lib 필수다. 그룹 게이트가 **8개**로 늘었다(8번: 프리셋이 TA-Lib 을
+요구하는데 설치돼 있는가).
