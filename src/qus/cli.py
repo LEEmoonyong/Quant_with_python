@@ -523,6 +523,9 @@ _STRATEGIES: dict[str, tuple[str, str]] = {
     # 캔들패턴 전략은 TA-Lib 이 있어야 한다 (D-015). 없으면 실행 시
     # `ctx.require_candles()` 가 시끄럽게 실패한다 — 조용히 신호를 안 내지 않는다.
     "candle_reversal": ("qus.core.strategy.candle_reversal", "CandleReversal"),
+    # 조건 조합 전략. 파이썬 코드가 아니라 **설정**으로 만들어진다 — 대시보드의
+    # 전략 빌더가 만든 규칙이 이 클래스로 들어온다.
+    "rule": ("qus.core.strategy.rules", "RuleStrategy"),
 }
 
 

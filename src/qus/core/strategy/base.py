@@ -103,6 +103,11 @@ def _coerce(spec: ParamSpec, raw: object) -> object:
     elif kind is str:
         if isinstance(raw, str):
             return raw
+    elif kind is dict:
+        # 중첩 설정을 받는 파라미터(예: RuleStrategy 의 `rules`). 얕은 복사를 해
+        # 호출부가 나중에 원본을 바꿔도 전략이 영향을 받지 않게 한다.
+        if isinstance(raw, Mapping):
+            return dict(raw)
     else:  # pragma: no cover - ParamSpec 을 잘못 선언한 경우
         raise StrategyError(f"지원하지 않는 파라미터 타입이다: {spec.name}={kind!r}")
 
