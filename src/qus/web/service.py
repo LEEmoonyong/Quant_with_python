@@ -515,16 +515,29 @@ def list_groups(directory: str | Path, *, preset_dir: str | Path) -> list[dict[s
     out: list[dict[str, Any]] = []
     for g in load_all(directory):
         issues: list[str] = []
-        for name in g.presets:
-            try:
-                preset = load_preset(name, preset_dir)
-                if preset.backtest is None:
-                    issues.append(f"{name}: 미검증")
-                elif preset.timeframe != g.timeframe:
-                    issues.append(f"{name}: TF 불일치({preset.timeframe})")
-            except ConfigError:
-                issues.append(f"{name}: 없음")
-        out.append({**g.to_dict(), "issues": issues})
+        # TF 비교는 **티커별**이다. 그룹 단위로 물으면 TF 가 섞인 그룹에서 터진다.
+        for ticker in g.tickers:
+            for name in ticker.presets:
+                try:
+                    preset = load_preset(name, preset_dir)
+                    if preset.backtest is None:
+                        issues.append(f"{name}: 미검증")
+                    elif preset.timeframe != ticker.timeframe:
+                        issues.append(f"{ticker.symbol}/{name}: TF 불일치({preset.timeframe})")
+                except ConfigError:
+                    issues.append(f"{name}: 없음")
+        out.append(
+            {
+                **g.to_dict(),
+                # 화면 표 한 줄에 쓰는 파생값. `tickers` 가 진실이고 이건 요약이다.
+                "presets": list(g.presets),
+                "symbols": list(g.symbols),
+                "start": g.start.isoformat(),
+                "end": g.end.isoformat(),
+                "timeframes": sorted({t.timeframe for t in g.tickers}),
+                "issues": sorted(set(issues)),
+            }
+        )
     return out
 
 

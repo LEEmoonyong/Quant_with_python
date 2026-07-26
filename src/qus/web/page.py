@@ -12,7 +12,45 @@
 (`[tool.hatch.build]`)까지 건드려야 한다. 화면 한 장에 그만한 값이 없다.
 """
 
-PAGE_HTML = """<!DOCTYPE html>
+#: 그룹 만들기/수정 폼. **실전·모의 두 탭이 같은 것을 쓴다** — 두 벌로 두면
+#: 한쪽만 고쳐져 탭에 따라 다른 설정을 저장하게 된다.
+#:
+#: 위쪽은 그룹 **기본값**이고, 티커 행이 그것을 덮는다. 티커마다 다르게 하고 싶은
+#: 것만 행에서 채우면 된다.
+GROUP_FORM = """  <details><summary>그룹 만들기 / 수정</summary>
+    <form data-group-form>
+      <label>ID <input name="name" placeholder="my-group" size="14"></label>
+      <label>이름 <input name="label" placeholder="내 그룹" size="14"></label>
+      <label>자본 <input name="cash" value="100000" size="9"></label>
+      <div class="sub">자본은 <b>비율(%)의 분모</b>다 — 티커 비율은 이 금액 기준이다.</div>
+
+      <fieldset><legend>기본값 (티커가 비워 두면 이 값)</legend>
+        <label>주문유형 <select name="order_type">
+          <option value="LIMIT">지정가</option>
+          <option value="MARKETABLE_LIMIT">즉시체결형</option>
+        </select></label>
+        <label>TF <select name="timeframe"></select></label>
+        <label>시작 <input name="start" type="date"></label>
+        <label>종료 <input name="end" type="date"></label>
+        <label>비율% <input name="weight_pct" value="20" size="4"></label>
+        <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
+      </fieldset>
+
+      <fieldset><legend>티커별 설정</legend>
+        <div data-tickers></div>
+        <button type="button" data-add-ticker>+ 티커 추가</button>
+        <div class="sub">비워 둔 칸은 위의 기본값을 쓴다.
+          분할 매수/매도는 <b>신호 재발생</b> 또는 <b>추가 하락</b>으로 회차를 나눈다.
+          매도 조건을 <b>전부 끄면 저장되지 않는다</b> — 들어간 뒤 나올 방법이 없다.</div>
+      </fieldset>
+
+      <button type="submit">저장</button>
+      <span data-group-status></span>
+    </form>
+  </details>"""
+
+
+_PAGE_TEMPLATE = """<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -89,26 +127,7 @@ PAGE_HTML = """<!DOCTYPE html>
     <b>한 번에 하나만</b> 돈다 (한 계좌 = 한 세션).</div>
   <div data-session-box></div>
   <div data-groups></div>
-  <details><summary>그룹 만들기 / 수정</summary>
-    <form data-group-form>
-      <label>ID <input name="name" placeholder="my-group" size="14"></label>
-      <label>이름 <input name="label" placeholder="내 그룹" size="14"></label>
-      <label>전략 <select name="presets" multiple size="3"></select></label>
-      <label>티커(쉼표) <input name="symbols" placeholder="AAPL,MSFT" size="18"></label>
-      <br>
-      <label>주문유형 <select name="order_type">
-        <option value="LIMIT">지정가</option>
-        <option value="MARKETABLE_LIMIT">즉시체결형</option>
-      </select></label>
-      <label>TF <select name="timeframe"></select></label>
-      <label>자본 <input name="cash" value="100000" size="9"></label>
-      <label>시작 <input name="start" type="date"></label>
-      <label>종료 <input name="end" type="date"></label>
-      <button type="submit">저장</button>
-      <span data-group-status></span>
-      <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
-    </form>
-  </details>
+{GROUP_FORM}
 
   <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
   <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
@@ -135,26 +154,7 @@ PAGE_HTML = """<!DOCTYPE html>
     <b>한 번에 하나만</b> 돈다 (한 계좌 = 한 세션).</div>
   <div data-session-box></div>
   <div data-groups></div>
-  <details><summary>그룹 만들기 / 수정</summary>
-    <form data-group-form>
-      <label>ID <input name="name" placeholder="my-group" size="14"></label>
-      <label>이름 <input name="label" placeholder="내 그룹" size="14"></label>
-      <label>전략 <select name="presets" multiple size="3"></select></label>
-      <label>티커(쉼표) <input name="symbols" placeholder="AAPL,MSFT" size="18"></label>
-      <br>
-      <label>주문유형 <select name="order_type">
-        <option value="LIMIT">지정가</option>
-        <option value="MARKETABLE_LIMIT">즉시체결형</option>
-      </select></label>
-      <label>TF <select name="timeframe"></select></label>
-      <label>자본 <input name="cash" value="100000" size="9"></label>
-      <label>시작 <input name="start" type="date"></label>
-      <label>종료 <input name="end" type="date"></label>
-      <button type="submit">저장</button>
-      <span data-group-status></span>
-      <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
-    </form>
-  </details>
+{GROUP_FORM}
 
   <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
   <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
@@ -467,21 +467,29 @@ async function loadGroups(env) {
 
   const groups = (await api("/api/groups")).filter(g => g.env === env);
   groupsBox.innerHTML = groups.length ? `<table><thead><tr>
-    <th>ID</th><th>이름</th><th>전략</th><th>티커</th><th>주문</th>
+    <th>ID</th><th>이름</th><th>전략</th><th>티커</th><th>TF</th>
     <th>기간</th><th>상태</th><th></th></tr></thead><tbody>` +
     groups.map(g => `<tr>
       <td><b>${esc(g.name)}</b></td><td>${esc(g.label)}</td>
-      <td>${esc(g.presets.join(" "))}</td><td>${esc(g.symbols.join(" "))}</td>
-      <td>${g.order_type === "LIMIT" ? "지정가" : "즉시체결"}</td>
+      <td>${esc(g.presets.join(" "))}</td>
+      <td>${g.tickers.map(t => esc(t.symbol) + " " + t.weight_pct + "%").join("<br>")}</td>
+      <td>${esc(g.timeframes.join(" "))}</td>
       <td>${esc(g.start)}${g.start === g.end ? " (하루)" : " ~ " + esc(g.end)}</td>
       <td>${g.issues.length ? `<span class="bad">${esc(g.issues.join(", "))}</span>`
                             : '<span class="ok">준비됨</span>'}</td>
       <td><button data-check-group="${esc(g.name)}">확인</button>
           <button data-start-group="${esc(g.name)}"
             ${st.running || g.issues.length ? "disabled" : ""}>시작</button>
+          <button data-edit-group="${esc(g.name)}">수정</button>
           <button data-del-group="${esc(g.name)}">삭제</button></td>
     </tr>`).join("") + "</tbody></table>"
     : '<div class="sub">이 환경의 그룹이 없다.</div>';
+
+  groupsBox.querySelectorAll("[data-edit-group]").forEach(b => b.onclick = () => {
+    const g = groups.find(x => x.name === b.dataset.editGroup);
+    const form = sec.querySelector("[data-group-form]");
+    if (g && form.loadGroup) form.loadGroup(g);
+  });
 
   groupsBox.querySelectorAll("[data-check-group]").forEach(b => b.onclick = async () => {
     try {
@@ -529,10 +537,29 @@ async function wireGroupForm(env) {
   form.dataset.wired = "1";
 
   const presets = await api("/api/presets");
-  form.elements["presets"].innerHTML = presets.map(p =>
-    `<option value="${esc(p.name)}"${p.validated ? "" : " disabled"}>` +
-    `${esc(p.label)}${p.validated ? "" : " (미검증)"}</option>`).join("");
   fillTfSelect(form.elements["timeframe"], "1d");
+  form.dataset.presets = JSON.stringify(presets);
+
+  form.querySelector("[data-add-ticker]").onclick = () => addTickerRow(form, presets);
+  addTickerRow(form, presets);   // 티커 없는 그룹은 저장되지 않는다 — 한 줄은 띄워 둔다
+
+  // 기존 그룹을 폼에 불러오기. 수정이 "지우고 다시 쓰기"가 되면 티커별 설정을
+  // 매번 전부 다시 입력해야 한다.
+  form.loadGroup = (g) => {
+    form.elements["name"].value = g.name || "";
+    form.elements["label"].value = g.label || "";
+    form.elements["cash"].value = g.cash || "100000";
+    const tickers = g.tickers || [];
+    if (tickers.length) {
+      form.elements["timeframe"].value = tickers[0].timeframe || "1d";
+      form.elements["order_type"].value = tickers[0].order_type || "LIMIT";
+      form.elements["start"].value = tickers[0].start || "";
+      form.elements["end"].value = tickers[0].end || "";
+    }
+    form.querySelector("[data-tickers]").innerHTML = "";
+    (tickers.length ? tickers : [null]).forEach(t => addTickerRow(form, presets, t));
+    form.closest("details").open = true;
+  };
 
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -545,11 +572,12 @@ async function wireGroupForm(env) {
       await api("/api/groups/save", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
-          name: f("name"), label: f("label"), env,
-          presets: [...form.elements["presets"].selectedOptions].map(o => o.value),
-          symbols: f("symbols").split(",").map(s => s.trim()).filter(Boolean),
-          order_type: f("order_type"), timeframe: f("timeframe"),
-          cash: f("cash"), start: f("start"), end: f("end"),
+          name: f("name"), label: f("label"), env, cash: f("cash"),
+          defaults: {
+            order_type: f("order_type"), timeframe: f("timeframe"),
+            start: f("start"), end: f("end"), weight_pct: f("weight_pct"),
+          },
+          tickers: readTickers(form),
         })});
       status.innerHTML = ' <span class="ok">저장됨</span>';
       loadGroups(env);
@@ -557,6 +585,105 @@ async function wireGroupForm(env) {
       status.innerHTML = ` <span class="err">${esc(err.message)}</span>`;
     }
   };
+}
+
+// -- 티커별 설정 행 ---------------------------------------------------
+// 비워 둔 칸은 서버에서 그룹 defaults 로 채워진다. 그래서 placeholder 가 "기본"이다.
+function tickerRow(presets) {
+  const opts = presets.map(p =>
+    `<option value="${esc(p.name)}">${esc(p.label || p.name)}</option>`).join("");
+  const scale = (kind) => `<label>${kind === "entry" ? "매수" : "매도"} 회차
+      <input data-t="${kind}_count" value="1" size="2"></label>
+    <label>트리거 <select data-t="${kind}_trigger">
+      <option value="signal">신호 재발생</option>
+      <option value="drawdown">추가 하락</option>
+    </select></label>
+    <label>간격% <input data-t="${kind}_step" value="0" size="3"></label>`;
+  return `<div class="box" data-ticker>
+    <label>티커 <input data-t="symbol" size="7" placeholder="AAPL"></label>
+    <label>전략 <select data-t="presets" multiple size="2">${opts}</select></label>
+    <label>비율% <input data-t="weight_pct" size="4" placeholder="기본"></label>
+    <label>TF <select data-t="timeframe"><option value="">기본</option></select></label>
+    <label>주문유형 <select data-t="order_type">
+      <option value="">기본</option>
+      <option value="LIMIT">지정가</option>
+      <option value="MARKETABLE_LIMIT">즉시체결형</option>
+    </select></label>
+    <label>시작 <input data-t="start" type="date"></label>
+    <label>종료 <input data-t="end" type="date"></label>
+    <button type="button" data-del-ticker>삭제</button>
+    <div class="sub">${scale("entry")}</div>
+    <div class="sub">${scale("exit")}</div>
+    <div class="sub">매도 조건
+      <label><input type="checkbox" data-t="stop" checked> 손절</label>
+      <label><input type="checkbox" data-t="strategy" checked> 전략</label>
+      <label><input type="checkbox" data-t="end_of_window" checked> 종료일 청산</label>
+    </div>
+  </div>`;
+}
+
+function addTickerRow(form, presets, values) {
+  const box = form.querySelector("[data-tickers]");
+  box.insertAdjacentHTML("beforeend", tickerRow(presets));
+  const row = box.lastElementChild;
+  fillTfSelect(row.querySelector('[data-t="timeframe"]'), "");
+  row.querySelector('[data-t="timeframe"]').insertAdjacentHTML("afterbegin",
+    '<option value="">기본</option>');
+  row.querySelector('[data-t="timeframe"]').value = "";
+  row.querySelector("[data-del-ticker]").onclick = () => row.remove();
+  if (values) fillTickerRow(row, values);
+  return row;
+}
+
+function fillTickerRow(row, t) {
+  const set = (key, value) => {
+    const el = row.querySelector(`[data-t="${key}"]`);
+    if (el && value !== undefined && value !== null) el.value = value;
+  };
+  set("symbol", t.symbol);
+  set("weight_pct", t.weight_pct);
+  set("timeframe", t.timeframe);
+  set("order_type", t.order_type);
+  set("start", t.start);
+  set("end", t.end);
+  const sel = row.querySelector('[data-t="presets"]');
+  [...sel.options].forEach(o => { o.selected = (t.presets || []).includes(o.value); });
+  const entry = t.entry || {}, exit = t.exit || {};
+  set("entry_count", entry.count); set("entry_trigger", entry.trigger);
+  set("entry_step", entry.step_pct);
+  set("exit_count", exit.count); set("exit_trigger", exit.trigger);
+  set("exit_step", exit.step_pct);
+  ["stop", "strategy", "end_of_window"].forEach(k => {
+    const el = row.querySelector(`[data-t="${k}"]`);
+    if (el && exit[k] !== undefined) el.checked = !!exit[k];
+  });
+}
+
+function readTickers(form) {
+  return [...form.querySelectorAll("[data-ticker]")].map(row => {
+    const v = (key) => {
+      const el = row.querySelector(`[data-t="${key}"]`);
+      return el ? el.value.trim() : "";
+    };
+    const on = (key) => row.querySelector(`[data-t="${key}"]`).checked;
+    const scale = (kind) => ({
+      count: Number(v(kind + "_count") || 1),
+      trigger: v(kind + "_trigger") || "signal",
+      step_pct: v(kind + "_step") || "0",
+    });
+    const t = {
+      symbol: v("symbol"),
+      presets: [...row.querySelector('[data-t="presets"]').selectedOptions].map(o => o.value),
+      entry: scale("entry"),
+      exit: {...scale("exit"), stop: on("stop"), strategy: on("strategy"),
+             end_of_window: on("end_of_window")},
+    };
+    // 빈 칸은 아예 보내지 않는다 — 서버가 defaults 로 채운다.
+    ["weight_pct", "timeframe", "order_type", "start", "end"].forEach(k => {
+      if (v(k)) t[k] = v(k);
+    });
+    return t;
+  }).filter(t => t.symbol);
 }
 
 // -- 주문: 미리보기 → 확인 문구 → 전송 --------------------------------
@@ -1118,3 +1245,8 @@ setInterval(() => loadOverview().catch(() => {}), 15000);
 </body>
 </html>
 """
+
+
+#: `.format()` 이 아니라 `replace` 로 끼운다 — 본문의 JS 가 `${...}` 템플릿 리터럴과
+#: `{c}` 같은 중괄호를 잔뜩 쓰므로 포맷 문자열로 다루면 전부 깨진다.
+PAGE_HTML = _PAGE_TEMPLATE.replace("{GROUP_FORM}", GROUP_FORM)

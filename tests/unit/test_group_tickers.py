@@ -469,3 +469,58 @@ def test_요약에_티커_설정이_실린다(tmp_path: Path):
     assert t["symbol"] == "AAPL"
     assert t["entry"] == {"count": 3, "trigger": "drawdown", "step_pct": "3"}
     assert t["exit"]["end_of_window"] is True
+
+
+# ----------------------------------------------------------------------
+# 화면 (옵션: 그룹 만들기/수정)
+# ----------------------------------------------------------------------
+def test_폼이_한_벌만_있다():
+    """★ 실전·모의 탭이 같은 폼을 쓴다. 두 벌이면 한쪽만 고쳐져 탭마다 다르게 저장된다."""
+    from qus.web.page import GROUP_FORM, PAGE_HTML
+
+    # 탭 두 개에 삽입된다(JS 셀렉터에도 나오므로 개수 자체는 더 많다).
+    assert PAGE_HTML.count("<form data-group-form>") == 2
+    assert "{GROUP_FORM}" not in PAGE_HTML  # 치환이 실제로 됐다
+    assert "data-tickers" in GROUP_FORM
+
+
+def test_화면에_티커별_칸이_있다():
+    from qus.web.page import PAGE_HTML
+
+    # 분할 칸은 매수/매도를 한 틀로 만들므로 `${kind}_count` 로 조립된다.
+    assert 'data-t="${kind}_count"' in PAGE_HTML
+    assert 'data-t="${kind}_trigger"' in PAGE_HTML
+    assert 'data-t="${kind}_step"' in PAGE_HTML
+    for field in (
+        'data-t="symbol"',
+        'data-t="weight_pct"',
+        'data-t="timeframe"',
+        'data-t="order_type"',
+        'data-t="stop"',
+        'data-t="strategy"',
+        'data-t="end_of_window"',
+    ):
+        assert field in PAGE_HTML, field
+
+
+def test_화면이_새_스키마로_저장한다():
+    """옛 payload(symbols/presets 평면)를 보내면 티커별 설정이 전부 사라진다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "tickers: readTickers(form)" in PAGE_HTML
+    assert "defaults: {" in PAGE_HTML
+
+
+def test_수정_버튼이_있다():
+    """수정이 '지우고 다시 쓰기'가 되면 티커별 설정을 매번 다시 입력해야 한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "data-edit-group" in PAGE_HTML
+    assert "form.loadGroup" in PAGE_HTML
+
+
+def test_비율의_분모를_화면이_말한다():
+    """무엇에 대한 %인지 모르면 사용자가 계좌 전체로 오해한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "비율(%)의 분모" in PAGE_HTML
