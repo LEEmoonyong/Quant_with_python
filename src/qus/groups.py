@@ -28,7 +28,7 @@
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -38,7 +38,7 @@ import structlog
 import yaml
 
 from qus.core.errors import ConfigError
-from qus.core.models import OrderType
+from qus.core.models import OrderType, Timeframe
 
 logger = structlog.get_logger(__name__)
 
@@ -91,48 +91,329 @@ def _parse_date(raw: str, field: str) -> date:
         raise ConfigError(f"{field} 날짜 형식이 아니다: {raw!r} (YYYY-MM-DD)") from None
 
 
+#: 분할 매수/매도의 트리거.
+#:
+#: - `signal`  — 전략이 같은 방향 신호를 **다시** 낼 때 다음 회차를 낸다
+#: - `drawdown`— 직전 회차 체결가에서 `step_pct` 만큼 더 불리해지면 다음 회차를 낸다
+#:               (매수는 하락, 매도는 상승)
+SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown"})
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleSpec:
+    """분할 규약. `count == 1` 이면 분할하지 않는다(기존 동작)."""
+
+    count: int = 1
+    trigger: str = "signal"
+    step_pct: Decimal = Decimal(0)
+    """`drawdown` 일 때 회차 간 간격(%). `signal` 이면 0 이어야 한다."""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"count": self.count, "trigger": self.trigger, "step_pct": str(self.step_pct)}
+
+
+@dataclass(frozen=True, slots=True)
+class ExitSpec:
+    """무엇으로 파는가. **셋 다 끄면 들어가서 못 나온다** — 그래서 거부한다."""
+
+    stop: bool = True
+    """손절 (프리셋의 `stop_pct`)."""
+
+    strategy: bool = True
+    """전략의 청산 조건."""
+
+    end_of_window: bool = True
+    """티커 종료일 폐장 전 전량 청산."""
+
+    scale: ScaleSpec = field(default_factory=ScaleSpec)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stop": self.stop,
+            "strategy": self.strategy,
+            "end_of_window": self.end_of_window,
+            **self.scale.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TickerConfig:
+    """티커 하나의 실행 설정. 그룹의 `defaults` 를 덮어쓴 결과다."""
+
+    symbol: str
+    presets: tuple[str, ...]
+    timeframe: str
+    order_type: str
+    start: date
+    end: date
+    weight_pct: Decimal
+    """이 종목이 쓸 수 있는 **그룹 자본(`cash`)의 최대 비율(%)**.
+
+    분모가 계정 전재가 아니라 그룹 cash 인 이유: 그룹을 여럿 돌리면 서로의 분모를
+    부풀려 각자 자기 몫보다 크게 산다. `risk.max_position_pct` 를 넘는 값은
+    게이트가 거부한다(축소가 아니라 거부 — D-006).
+    """
+
+    entry: ScaleSpec = field(default_factory=ScaleSpec)
+    exit: ExitSpec = field(default_factory=ExitSpec)
+
+    def window_contains(self, day: date) -> bool:
+        return self.start <= day <= self.end
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "presets": list(self.presets),
+            "timeframe": self.timeframe,
+            "order_type": self.order_type,
+            "start": self.start.isoformat(),
+            "end": self.end.isoformat(),
+            "weight_pct": str(self.weight_pct),  # 돈이 되는 숫자는 문자열 (D-007)
+            "entry": self.entry.to_dict(),
+            "exit": self.exit.to_dict(),
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class Group:
-    """자동매매 그룹 하나."""
+    """자동매매 그룹 하나. 실행 설정은 **티커별**로 들어 있다."""
 
     name: str
     label: str
     env: str
-    presets: tuple[str, ...]
-    symbols: tuple[str, ...]
-    order_type: str
     cash: Decimal
-    timeframe: str
-    start: date
-    end: date
+    """이 그룹에 배정한 자본. 티커 `weight_pct` 의 **분모**다."""
+
+    tickers: tuple[TickerConfig, ...]
     created_at: datetime
     enabled: bool = True
+
+    # -- 파생 속성 ------------------------------------------------------
+    # 기존 호출부(게이트·CLI·화면)가 그룹 단위로 묻던 것들. 티커별 설정에서
+    # 계산해 돌려주므로 진실의 원천은 언제나 `tickers` 하나다.
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        return tuple(t.symbol for t in self.tickers)
+
+    @property
+    def presets(self) -> tuple[str, ...]:
+        """모든 티커가 쓰는 프리셋의 합집합. 순서는 처음 나온 순."""
+        seen: dict[str, None] = {}
+        for ticker in self.tickers:
+            for name in ticker.presets:
+                seen.setdefault(name, None)
+        return tuple(seen)
+
+    @property
+    def start(self) -> date:
+        """가장 이른 시작일. 그룹 전체가 언제부터 도는지."""
+        return min(t.start for t in self.tickers)
+
+    @property
+    def end(self) -> date:
+        """가장 늦은 종료일."""
+        return max(t.end for t in self.tickers)
+
+    @property
+    def timeframe(self) -> str:
+        """단일 TF 그룹의 TF.
+
+        **티커마다 다르면 시끄럽게 실패한다.** 대표값을 지어내면 세션이 그 TF 로
+        돌면서 다른 TF 의 종목에 엉뚱한 봉을 먹인다. 다중 TF 를 다루는 호출부는
+        `tickers` 를 직접 읽어야 한다.
+        """
+        return self._uniform("timeframe", "TF")
+
+    @property
+    def order_type(self) -> str:
+        """단일 주문유형 그룹의 유형. 섞여 있으면 실패한다(`timeframe` 과 같은 이유)."""
+        return self._uniform("order_type", "주문유형")
+
+    def _uniform(self, attr: str, label: str) -> str:
+        values = {getattr(t, attr) for t in self.tickers}
+        if len(values) > 1:
+            raise ConfigError(
+                f"{self.name}: 티커마다 {label} 이 다르다({sorted(values)}). "
+                f"그룹 단위로 물을 수 없으므로 tickers 를 직접 읽을 것"
+            )
+        return str(next(iter(values)))
+
+    def window_contains(self, day: date) -> bool:
+        """티커 **하나라도** 이 날 거래하면 True. 그룹을 띄울 이유가 있다는 뜻이다."""
+        return any(t.window_contains(day) for t in self.tickers)
+
+    def is_single_day(self) -> bool:
+        return self.start == self.end
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "label": self.label,
             "env": self.env,
-            "presets": list(self.presets),
-            "symbols": list(self.symbols),
-            "order_type": self.order_type,
             "cash": str(self.cash),  # 돈은 문자열 (D-007)
-            "timeframe": self.timeframe,
-            "start": self.start.isoformat(),
-            "end": self.end.isoformat(),
+            "tickers": [t.to_dict() for t in self.tickers],
             "created_at": self.created_at.isoformat(),
             "enabled": self.enabled,
         }
 
-    def window_contains(self, day: date) -> bool:
-        return self.start <= day <= self.end
 
-    def is_single_day(self) -> bool:
-        return self.start == self.end
+#: 티커 설정을 못 받았을 때 쓰는 코드 기본값. 그룹 `defaults` 가 이걸 덮고,
+#: 티커가 다시 그걸 덮는다.
+_TICKER_FALLBACK: dict[str, Any] = {
+    "order_type": "LIMIT",
+    "weight_pct": "20",
+}
+
+
+def _money(raw: object, field_name: str) -> Decimal:
+    try:
+        return Decimal(str(raw).strip())
+    except Exception as exc:  # noqa: BLE001 - Decimal 예외 종류가 여럿
+        raise ConfigError(f"{field_name} 가 숫자가 아니다: {raw!r}") from exc
+
+
+def _check_timeframe(raw: object) -> str:
+    """TF 문자열 검증. `Timeframe` 이 아는 값만 통과한다."""
+    text = str(raw).strip()
+    if not text:
+        raise ConfigError("timeframe 은 필수다")
+    try:
+        Timeframe(text)
+    except ValueError:
+        valid = ", ".join(t.value for t in Timeframe)
+        raise ConfigError(f"알 수 없는 timeframe 이다: {text!r} (가능: {valid})") from None
+    return text
+
+
+def _check_order_type(raw: object) -> str:
+    text = str(raw).strip().upper()
+    if text not in ORDER_TYPES:
+        raise ConfigError(
+            f"주문 유형은 {' 또는 '.join(ORDER_TYPES)} 여야 한다: {text!r}. "
+            "시장가는 KIS 가 제공하지 않는다 (KIS_NOTES §12)"
+        )
+    return text
+
+
+def _build_scale(raw: object, where: str) -> ScaleSpec:
+    """분할 규약 하나. 조용히 무시되는 값을 만들지 않는다."""
+    data = raw if isinstance(raw, dict) else {}
+
+    try:
+        count = int(data.get("count", 1))
+    except (TypeError, ValueError):
+        raise ConfigError(f"{where}.count 는 정수여야 한다: {data.get('count')!r}") from None
+    if count < 1:
+        raise ConfigError(f"{where}.count 는 1 이상이어야 한다: {count}")
+
+    trigger = str(data.get("trigger", "signal")).strip().lower()
+    if trigger not in SCALE_TRIGGERS:
+        raise ConfigError(
+            f"{where}.trigger 는 {' 또는 '.join(sorted(SCALE_TRIGGERS))} 여야 한다: {trigger!r}"
+        )
+
+    step_pct = _money(data.get("step_pct", "0"), f"{where}.step_pct")
+    if step_pct < 0:
+        raise ConfigError(f"{where}.step_pct 는 음수일 수 없다: {step_pct}")
+
+    # ★ 두 방향 모두 막는다.
+    #
+    # `drawdown` 인데 간격이 0 이면 2회차가 영원히 오지 않거나(또는 즉시 와서)
+    # 사용자가 의도한 "더 떨어지면 더 산다"가 아니게 된다.
+    # `signal` 인데 간격을 줬으면 그 값은 쓰이지 않는다 — 설정했는데 안 먹는
+    # 상태를 만들지 않는다.
+    if trigger == "drawdown" and count > 1 and step_pct <= 0:
+        raise ConfigError(
+            f"{where}: trigger=drawdown 이면 step_pct 가 0보다 커야 한다 "
+            "(간격이 없으면 다음 회차 조건이 성립하지 않는다)"
+        )
+    if trigger == "signal" and step_pct != 0:
+        raise ConfigError(
+            f"{where}: trigger=signal 은 step_pct 를 쓰지 않는다 (준 값이 무시된다): {step_pct}"
+        )
+    return ScaleSpec(count=count, trigger=trigger, step_pct=step_pct)
+
+
+def _build_exit(raw: object, where: str) -> ExitSpec:
+    data = raw if isinstance(raw, dict) else {}
+    spec = ExitSpec(
+        stop=bool(data.get("stop", True)),
+        strategy=bool(data.get("strategy", True)),
+        end_of_window=bool(data.get("end_of_window", True)),
+        scale=_build_scale(data, f"{where}.exit"),
+    )
+    if not (spec.stop or spec.strategy or spec.end_of_window):
+        raise ConfigError(
+            f"{where}: 매도 조건이 하나도 없다. 손절·전략·종료일 중 최소 하나는 켜야 한다 "
+            "(전부 끄면 들어간 뒤 나올 방법이 없다)"
+        )
+    return spec
+
+
+def _build_ticker(raw: object, defaults: dict[str, Any], index: int) -> TickerConfig:
+    """티커 하나. `defaults` 를 덮어쓴 결과를 검증한다."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"tickers[{index}] 는 객체여야 한다: {raw!r}")
+
+    symbol = str(raw.get("symbol", "")).strip().upper()
+    if not symbol:
+        raise ConfigError(f"tickers[{index}] 에 symbol 이 없다")
+    where = f"tickers[{symbol}]"
+
+    def pick(key: str) -> Any:
+        value = raw.get(key)
+        return defaults.get(key) if value in (None, "") else value
+
+    presets = [str(p).strip() for p in (raw.get("presets") or defaults.get("presets") or [])]
+    presets = [p for p in presets if p]
+    if not presets:
+        raise ConfigError(f"{where}: 전략(presets)이 최소 하나는 있어야 한다")
+
+    start = _parse_date(pick("start") or "", f"{where}.start")
+    end = _parse_date(pick("end") or "", f"{where}.end")
+    if end < start:
+        raise ConfigError(f"{where}: end 가 start 보다 이르다: {start} ~ {end}")
+
+    weight_pct = _money(pick("weight_pct"), f"{where}.weight_pct")
+    if not Decimal(0) < weight_pct <= Decimal(100):
+        raise ConfigError(f"{where}: weight_pct 는 0 초과 100 이하여야 한다: {weight_pct}")
+
+    return TickerConfig(
+        symbol=symbol,
+        presets=tuple(dict.fromkeys(presets)),
+        timeframe=_check_timeframe(pick("timeframe")),
+        order_type=_check_order_type(pick("order_type")),
+        start=start,
+        end=end,
+        weight_pct=weight_pct,
+        entry=_build_scale(raw.get("entry") or defaults.get("entry"), f"{where}.entry"),
+        exit=_build_exit(raw.get("exit") or defaults.get("exit"), where),
+    )
+
+
+def _legacy_tickers(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """기존 형식(그룹 수준 `symbols` + `presets`)을 티커 목록으로 펼친다.
+
+    이미 저장된 그룹 파일이 있다. 형식이 바뀌었다고 못 읽게 되면 사용자는 자기
+    그룹이 왜 사라졌는지 알 수 없다 — `list_groups` 가 깨진 파일을 조용히 건너뛰기
+    때문에 더 그렇다.
+    """
+    symbols = [str(s).strip().upper() for s in (body.get("symbols") or []) if str(s).strip()]
+    if not symbols:
+        raise ConfigError("티커(tickers)가 최소 하나는 있어야 한다")
+    presets = [str(p).strip() for p in (body.get("presets") or []) if str(p).strip()]
+    if not presets:
+        raise ConfigError("전략(presets)이 최소 하나는 있어야 한다")
+    # 중복은 조용히 제거한다 — 같은 종목을 두 번 넣어도 두 배로 사지 않게.
+    return [{"symbol": s, "presets": list(presets)} for s in dict.fromkeys(symbols)]
 
 
 def build(body: dict[str, Any], *, now: datetime) -> Group:
-    """요청 본문 → 검증된 `Group`. 형식 오류는 여기서 전부 걸러낸다."""
+    """요청 본문 → 검증된 `Group`. 형식 오류는 여기서 전부 걸러낸다.
+
+    **기존 형식도 받는다**: `tickers` 가 없으면 그룹 수준 `symbols`/`presets` 를
+    펼치고, 그룹 수준 `timeframe`/`order_type`/`start`/`end` 를 defaults 로 쓴다.
+    """
     name = validate_name(str(body.get("name", "")))
     label = str(body.get("label") or name).strip()
 
@@ -140,50 +421,38 @@ def build(body: dict[str, Any], *, now: datetime) -> Group:
     if env not in ("paper", "live"):
         raise ConfigError(f"env 는 paper 또는 live 여야 한다: {env!r}")
 
-    presets = [str(p).strip() for p in (body.get("presets") or []) if str(p).strip()]
-    if not presets:
-        raise ConfigError("전략(presets)이 최소 하나는 있어야 한다")
-
-    symbols = [str(s).strip().upper() for s in (body.get("symbols") or []) if str(s).strip()]
-    if not symbols:
-        raise ConfigError("티커(symbols)가 최소 하나는 있어야 한다")
-    # 중복은 조용히 제거한다 — 같은 종목을 두 번 넣어도 두 배로 사지 않게.
-    symbols = list(dict.fromkeys(symbols))
-
-    order_type = str(body.get("order_type", "LIMIT")).strip().upper()
-    if order_type not in ORDER_TYPES:
-        raise ConfigError(
-            f"주문 유형은 {' 또는 '.join(ORDER_TYPES)} 여야 한다: {order_type!r}. "
-            "시장가는 KIS 가 제공하지 않는다 (KIS_NOTES §12)"
-        )
-
-    try:
-        cash = Decimal(str(body.get("cash", "100000")).strip())
-    except Exception as exc:  # noqa: BLE001 - Decimal 예외 종류가 여럿
-        raise ConfigError(f"cash 가 숫자가 아니다: {body.get('cash')!r}") from exc
+    cash = _money(body.get("cash", "100000"), "cash")
     if cash <= 0:
         raise ConfigError(f"cash 는 0보다 커야 한다: {cash}")
 
-    timeframe = str(body.get("timeframe", "")).strip()
-    if not timeframe:
-        raise ConfigError("timeframe 은 필수다")
+    # defaults 우선순위: 코드 기본값 < 그룹 수준 옛 필드 < defaults 블록.
+    # 옛 필드를 먼저 깔아 두면 기존 파일이 그대로 동작한다.
+    defaults: dict[str, Any] = dict(_TICKER_FALLBACK)
+    for key in ("timeframe", "order_type", "start", "end", "presets"):
+        if body.get(key) not in (None, "", []):
+            defaults[key] = body[key]
+    block = body.get("defaults")
+    if isinstance(block, dict):
+        defaults.update({k: v for k, v in block.items() if v not in (None, "")})
 
-    start = _parse_date(body.get("start", ""), "start")
-    end = _parse_date(body.get("end", ""), "end")
-    if end < start:
-        raise ConfigError(f"end 가 start 보다 이르다: {start} ~ {end}")
+    raw_tickers = body.get("tickers")
+    if raw_tickers is None:
+        raw_tickers = _legacy_tickers(body)
+    if not isinstance(raw_tickers, list) or not raw_tickers:
+        raise ConfigError("티커(tickers)가 최소 하나는 있어야 한다")
+
+    tickers = [_build_ticker(raw, defaults, i) for i, raw in enumerate(raw_tickers)]
+    seen = [t.symbol for t in tickers]
+    duplicated = sorted({s for s in seen if seen.count(s) > 1})
+    if duplicated:
+        raise ConfigError(f"티커가 중복됐다: {duplicated} (한 종목은 한 번만 설정한다)")
 
     return Group(
         name=name,
         label=label,
         env=env,
-        presets=tuple(presets),
-        symbols=tuple(symbols),
-        order_type=order_type,
         cash=cash,
-        timeframe=timeframe,
-        start=start,
-        end=end,
+        tickers=tuple(tickers),
         created_at=now,
         enabled=bool(body.get("enabled", True)),
     )
@@ -302,29 +571,49 @@ def check_runnable(
         raise ConfigError(f"오늘({today})은 매매 기간 밖이다: {group.start} ~ {group.end}")
 
     # 5. 프리셋 검증 — ★ 백테스트 안 된 전략이 자동으로 주문을 내면 안 된다
+    #    TF 비교는 **티커별**로 한다. 전략은 자기 TF 가 아닌 봉이 오면 예외이므로
+    #    (`Strategy.ensure_tradable`), 여기서 안 막으면 장중에 세션이 죽는다.
     checked: list[dict[str, Any]] = []
     requires_talib: list[str] = []
-    for name in group.presets:
-        preset = load_preset(name, preset_dir)  # 없으면 ConfigError
-        if preset.backtest is None:
-            raise ConfigError(
-                f"검증되지 않은 전략이다: {name}. 백테스트를 통과한 프리셋만 "
-                "자동매매에 넣을 수 있다"
-            )
-        if preset.timeframe != group.timeframe:
-            raise ConfigError(
-                f"{name} 의 타임프레임({preset.timeframe})이 그룹({group.timeframe})과 다르다"
-            )
-        if raw_uses_talib(preset.rules):
-            requires_talib.append(name)
-        checked.append(
-            {
-                "name": name,
-                "label": preset.label,
-                "digest": preset.backtest.get("digest"),
-                "requires_talib": name in requires_talib,
-            }
-        )
+    max_position_pct = getattr(secrets, "max_position_pct", None)
+    for ticker in group.tickers:
+        for name in ticker.presets:
+            preset = load_preset(name, preset_dir)  # 없으면 ConfigError
+            if preset.backtest is None:
+                raise ConfigError(
+                    f"검증되지 않은 전략이다: {name}. 백테스트를 통과한 프리셋만 "
+                    "자동매매에 넣을 수 있다"
+                )
+            if preset.timeframe != ticker.timeframe:
+                raise ConfigError(
+                    f"{ticker.symbol}: {name} 의 타임프레임({preset.timeframe})이 "
+                    f"티커 설정({ticker.timeframe})과 다르다"
+                )
+            if raw_uses_talib(preset.rules) and name not in requires_talib:
+                requires_talib.append(name)
+            if not any(c["name"] == name for c in checked):
+                checked.append(
+                    {
+                        "name": name,
+                        "label": preset.label,
+                        "digest": preset.backtest.get("digest"),
+                        "requires_talib": name in requires_talib,
+                    }
+                )
+
+    # 5-b. 티커 비율이 리스크 한도를 넘지 않는가 — **축소가 아니라 거부** (D-006)
+    #
+    # 합계는 보지 않는다. 동시에 다 들고 있어야 하는 것이 아니고, 총노출은
+    # `risk.max_gross_exposure_pct` 가 주문 시점에 이미 강제한다. 여기서 또 막으면
+    # 같은 규칙이 두 곳에 생겨 서로 다른 답을 낼 수 있다.
+    if max_position_pct is not None:
+        for ticker in group.tickers:
+            if ticker.weight_pct > max_position_pct:
+                raise ConfigError(
+                    f"{ticker.symbol}: 비율 {ticker.weight_pct}% 가 종목당 한도 "
+                    f"{max_position_pct}% 를 넘는다 (config/settings.yaml 의 "
+                    "risk.max_position_pct). 설정이 안전장치를 덮지 않는다"
+                )
 
     # 6. 거래소 해석 (④-a)
     exchanges: dict[str, str] = {}
@@ -346,6 +635,21 @@ def check_runnable(
             "설치할 것"
         )
 
+    # 9. 아직 지원하지 않는 조합 — ★ 임시 게이트
+    #
+    # 스키마는 티커별 TF·주문유형을 담을 수 있지만 세션은 아직 TF 하나로 돈다
+    # (`BarSource.start(symbols, tf)`). 지금 통과시키면 다른 TF 의 종목에 엉뚱한
+    # 봉이 흘러들어가 `Strategy.ensure_tradable` 이 장중에 예외를 낸다.
+    # 엔진이 (심볼, TF, 전략) N쌍을 다루게 되면 이 게이트를 지운다.
+    for attr, label in (("timeframe", "TF"), ("order_type", "주문유형")):
+        values = sorted({getattr(t, attr) for t in group.tickers})
+        if len(values) > 1:
+            raise ConfigError(
+                f"티커마다 {label} 이 다른 그룹은 아직 실행할 수 없다: {values}. "
+                f"지금은 그룹 하나가 {label} 하나로 돈다 — {label} 이 다른 종목은 "
+                "그룹을 나눌 것"
+            )
+
     return {
         "name": group.name,
         "env": group.env,
@@ -353,6 +657,7 @@ def check_runnable(
         "presets": checked,
         "requires_talib": requires_talib,
         "symbols": list(group.symbols),
+        "tickers": [t.to_dict() for t in group.tickers],
         "exchanges": exchanges,
         "order_type": group.order_type,
         "timeframe": group.timeframe,

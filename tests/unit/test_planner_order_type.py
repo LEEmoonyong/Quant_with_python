@@ -186,7 +186,8 @@ def test_그룹_경로가_args_에_주문유형을_실어_준다(tmp_path, monke
     from qus.adapters.kis.codec import UsExchange
     from qus.cli import _resolve_paper_strategy
     from qus.config import Secrets
-    from qus.groups import Group, save
+    from qus.groups import build as build_group
+    from qus.groups import save
     from qus.presets import Preset
     from qus.presets import save as save_preset
 
@@ -217,18 +218,22 @@ def test_그룹_경로가_args_에_주문유형을_실어_준다(tmp_path, monke
         tmp_path / "config" / "strategies",
     )
     save(
-        Group(
-            name="g1",
-            label="그룹",
-            env="paper",
-            presets=("p1",),
-            symbols=("AAPL",),
-            order_type="LIMIT",  # ← 기본값이 아닌 쪽을 고른다
-            cash=D("100000"),
-            timeframe="1d",
-            start=today,
-            end=today,
-            created_at=now,
+        build_group(
+            {
+                "name": "g1",
+                "label": "그룹",
+                "env": "paper",
+                "cash": "100000",
+                "defaults": {
+                    "timeframe": "1d",
+                    "start": today.isoformat(),
+                    "end": today.isoformat(),
+                    # ← 기본값이 아닌 쪽을 고른다
+                    "order_type": "LIMIT",
+                },
+                "tickers": [{"symbol": "AAPL", "presets": ["p1"]}],
+            },
+            now=now,
         ),
         tmp_path / "config" / "groups",
     )
