@@ -130,7 +130,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 </nav>
 
 <!-- 실전 / 모의 : 구조가 같아 같은 렌더러를 쓴다 -->
-<section id="live">
+<!-- ★ `class="on"` 은 위 nav 의 `data-tab="live"` 버튼과 짝이다. 없으면 아무 탭도
+     누르지 않은 첫 화면에서 모든 섹션이 `display:none` 이라 본문이 통째로 빈다
+     (`on` 을 붙이는 곳이 nav 클릭 핸들러뿐이다). -->
+<section id="live" class="on">
   <div id="live-gate"></div>
   <div class="cols">
     <div>

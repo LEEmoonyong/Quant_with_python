@@ -1094,3 +1094,28 @@ def test_표시_헬퍼가_실제로_동작한다():
     assert done.returncode == 0, done.stderr
     got = json.loads(done.stdout)
     assert got == [[c[1], c[2]] for c in cases]
+
+
+def test_첫_화면에_탭_하나가_이미_열려_있다():
+    """★ 실측 버그 ★ 페이지를 열면 nav 만 보이고 본문이 통째로 비어 있었다.
+
+    CSS 가 `section { display: none } section.on { display: block }` 인데 `on` 을
+    붙이는 곳이 nav 클릭 핸들러뿐이라, **아무 탭도 누르지 않은 첫 화면**에는
+    아무 섹션도 열리지 않았다. 버튼만 선택된 것처럼 보여서 "화면이 고장났나"가
+    된다 (계좌·게이트 전부 안 보인다).
+
+    선택된 버튼과 열린 섹션은 **같은 탭**이어야 한다.
+    """
+    import re
+
+    from qus.web.page import PAGE_HTML
+
+    buttons = re.findall(r'<button data-tab="(\w+)"([^>]*)>', PAGE_HTML)
+    on_tabs = [tab for tab, attrs in buttons if 'class="on"' in attrs]
+    assert on_tabs == ["live"], f"처음 선택된 탭이 하나가 아니다: {on_tabs}"
+
+    sections = re.findall(r'<section id="(\w+)"([^>]*)>', PAGE_HTML)
+    open_sections = [sid for sid, attrs in sections if 'class="on"' in attrs]
+    assert open_sections == on_tabs, (
+        f"선택된 버튼({on_tabs})과 열린 섹션({open_sections})이 다르다 — 첫 화면이 빈다"
+    )
