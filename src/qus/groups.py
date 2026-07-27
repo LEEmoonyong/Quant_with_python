@@ -94,10 +94,17 @@ def _parse_date(raw: str, field: str) -> date:
 
 #: 분할 매수/매도의 트리거.
 #:
-#: - `signal`  — 전략이 같은 방향 신호를 **다시** 낼 때 다음 회차를 낸다
-#: - `drawdown`— 직전 회차 체결가에서 `step_pct` 만큼 더 불리해지면 다음 회차를 낸다
-#:               (매수는 하락, 매도는 상승)
-SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown"})
+#: - `signal`   — 전략이 같은 방향 신호를 **다시** 낼 때 다음 회차를 낸다
+#: - `drawdown` — 직전 회차 체결가에서 `step_pct` 만큼 **더 떨어지면**
+#: - `rise`     — 직전 회차 체결가에서 `step_pct` 만큼 **더 오르면**
+#:
+#: 방향은 매수·매도와 무관하게 트리거가 정한다. 네 조합이 전부 뜻이 있다 —
+#: 매수+하락은 물타기, 매수+상승은 불타기, 매도+하락은 손실 축소,
+#: 매도+상승은 이익 실현이다 (`qus.core.planner.ScaleRule` 표).
+SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown", "rise"})
+
+#: `step_pct` 가 필요한 트리거. `signal` 만 예외다.
+PRICE_TRIGGERS: frozenset[str] = frozenset({"drawdown", "rise"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,9 +350,9 @@ def _build_scale(raw: object, where: str) -> ScaleSpec:
     # 사용자가 의도한 "더 떨어지면 더 산다"가 아니게 된다.
     # `signal` 인데 간격을 줬으면 그 값은 쓰이지 않는다 — 설정했는데 안 먹는
     # 상태를 만들지 않는다.
-    if trigger == "drawdown" and count > 1 and step_pct <= 0:
+    if trigger in PRICE_TRIGGERS and count > 1 and step_pct <= 0:
         raise ConfigError(
-            f"{where}: trigger=drawdown 이면 step_pct 가 0보다 커야 한다 "
+            f"{where}: trigger={trigger} 이면 step_pct 가 0보다 커야 한다 "
             "(간격이 없으면 다음 회차 조건이 성립하지 않는다)"
         )
     if trigger == "signal" and step_pct != 0:

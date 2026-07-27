@@ -66,7 +66,14 @@ class RiskChecker(Protocol):
 
 
 #: 분할 트리거. 그룹 설정(`qus.groups.ScaleSpec`)이 이 값을 그대로 쓴다.
-SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown"})
+#:
+#: - `signal`   — 전략이 같은 방향 신호를 다시 낼 때
+#: - `drawdown` — 직전 회차 체결가에서 `step_pct` 만큼 **더 떨어지면**
+#: - `rise`     — 직전 회차 체결가에서 `step_pct` 만큼 **더 오르면**
+SCALE_TRIGGERS: frozenset[str] = frozenset({"signal", "drawdown", "rise"})
+
+#: 가격 기준 트리거들(`step_pct` 가 필요한 것). `signal` 만 예외다.
+PRICE_TRIGGERS: frozenset[str] = frozenset({"drawdown", "rise"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,9 +83,16 @@ class ScaleRule:
     `count == 1` 이면 분할하지 않으며, 플래너는 **예전 경로를 그대로 탄다.**
     이미 돌려 둔 백테스트 결과가 바뀌지 않게 하려는 것이다.
 
-    `drawdown` 의 기준은 **직전 회차 체결가**다(평단이 아니다). 사용자가 정한
-    "가격이 X% 더 떨어질 때마다"가 그 뜻이고, 매수·매도 **둘 다 하락 기준**이다 —
-    매도는 내려갈수록 덜어내는 사다리가 된다.
+    가격 기준 트리거(`drawdown`/`rise`)의 기준은 **직전 회차 체결가**다(평단이
+    아니다). 평단을 쓰면 회차를 거듭할수록 기준이 따라 움직여 간격이 뭉개지고,
+    매도 쪽에서는 평단이 아예 변하지 않아 남은 회차가 연속 봉에서 전부 터진다.
+
+    방향은 매수·매도와 무관하게 **트리거가 정한다.** 네 조합이 전부 뜻이 있다:
+
+    | | `drawdown` (더 떨어지면) | `rise` (더 오르면) |
+    |---|---|---|
+    | 매수 | 물타기 — 싸질수록 더 산다 | 불타기 — 오를수록 더 산다 |
+    | 매도 | 손실 축소 — 내려갈수록 덜어낸다 | 이익 실현 — 오를수록 덜어낸다 |
     """
 
     count: int = 1
@@ -287,7 +301,7 @@ class SignalPlanner:
 
         state = self._states.get(symbol)
         ref = state.entry_ref if state is not None else None
-        if held > 0 and (wait := self._wait_for_drawdown(symbol, rule, ref, bar)) is not None:
+        if held > 0 and (wait := self._wait_for_move(symbol, rule, ref, bar)) is not None:
             return wait
 
         tranche = self._tranche(symbol, rule, ctx, bar)
@@ -311,10 +325,7 @@ class SignalPlanner:
         rule = plan.exit
         state = self._states.get(symbol)
         ref = state.exit_ref if state is not None else None
-        if (
-            ref is not None
-            and (wait := self._wait_for_drawdown(symbol, rule, ref, bar)) is not None
-        ):
+        if ref is not None and (wait := self._wait_for_move(symbol, rule, ref, bar)) is not None:
             return wait
 
         tranche = self._tranche(symbol, rule, ctx, bar)
@@ -342,26 +353,32 @@ class SignalPlanner:
         share = self._weight_of(symbol) / Decimal(rule.count)
         return size_by_weight(share, ctx.equity_usd, bar.close, lot=self._lot)
 
-    def _wait_for_drawdown(
+    def _wait_for_move(
         self, symbol: str, rule: ScaleRule, ref: Decimal | None, bar: Bar
     ) -> PlanRejected | None:
-        """`drawdown` 트리거가 아직 안 찼으면 거부 사유를, 찼으면 `None`.
+        """가격 기준 트리거가 아직 안 찼으면 거부 사유를, 찼으면 `None`.
 
-        기준은 **직전 회차 체결가**이며 매수·매도 모두 하락 방향이다.
+        기준은 **직전 회차 체결가**이고 방향은 트리거가 정한다(`ScaleRule` 표).
         기준가가 없으면(첫 회차) 기다리지 않는다 — 비교할 대상이 없다.
         """
-        if rule.trigger != "drawdown" or ref is None:
+        if rule.trigger not in PRICE_TRIGGERS or ref is None:
             return None
-        threshold = ref * (Decimal(100) - rule.step_pct) / Decimal(100)
-        if bar.close > threshold:
-            return PlanRejected(
-                rule="scale_wait",
-                detail=(
-                    f"{symbol}: 다음 회차는 {threshold} 이하에서 (직전 체결 {ref}, "
-                    f"-{rule.step_pct}%). 현재 {bar.close}"
-                ),
-            )
-        return None
+
+        if rule.trigger == "drawdown":
+            threshold = ref * (Decimal(100) - rule.step_pct) / Decimal(100)
+            reached = bar.close <= threshold
+            how = f"{threshold} 이하 (직전 체결 {ref}, -{rule.step_pct}%)"
+        else:
+            threshold = ref * (Decimal(100) + rule.step_pct) / Decimal(100)
+            reached = bar.close >= threshold
+            how = f"{threshold} 이상 (직전 체결 {ref}, +{rule.step_pct}%)"
+
+        if reached:
+            return None
+        return PlanRejected(
+            rule="scale_wait",
+            detail=f"{symbol}: 다음 회차는 {how}. 현재 {bar.close}",
+        )
 
     def on_fill(self, fill: Fill) -> None:
         """체결을 반영해 회차 기준가를 갱신한다. **두 엔진이 같은 자리에서 부른다.**

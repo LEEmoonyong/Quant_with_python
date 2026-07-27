@@ -40,7 +40,9 @@ GROUP_FORM = """  <details><summary>그룹 만들기 / 수정</summary>
         <div data-tickers></div>
         <button type="button" data-add-ticker>+ 티커 추가</button>
         <div class="sub">비워 둔 칸은 위의 기본값을 쓴다.
-          분할 매수/매도는 <b>신호 재발생</b> 또는 <b>추가 하락</b>으로 회차를 나눈다.
+          분할 매수/매도는 <b>신호 재발생</b>·<b>추가 하락</b>·<b>추가 상승</b>으로
+          회차를 나눈다 (매수+하락=물타기, 매수+상승=불타기,
+          매도+하락=손실 축소, 매도+상승=이익 실현).
           매도 조건을 <b>전부 끄면 저장되지 않는다</b> — 들어간 뒤 나올 방법이 없다.</div>
       </fieldset>
 
@@ -589,7 +591,12 @@ async function wireGroupForm(env) {
 
 // -- 티커별 설정 행 ---------------------------------------------------
 // 비워 둔 칸은 서버에서 그룹 defaults 로 채워진다. 그래서 placeholder 가 "기본"이다.
+//: datalist 는 id 로 연결되므로 행마다 고유해야 한다. 같은 id 를 쓰면 모든 행이
+//: 첫 행의 후보를 보게 된다.
+let TICKER_LIST_SEQ = 0;
+
 function tickerRow(presets) {
+  const listId = `tsym-${++TICKER_LIST_SEQ}`;
   const opts = presets.map(p =>
     `<option value="${esc(p.name)}">${esc(p.label || p.name)}</option>`).join("");
   const scale = (kind) => `<label>${kind === "entry" ? "매수" : "매도"} 회차
@@ -597,10 +604,13 @@ function tickerRow(presets) {
     <label>트리거 <select data-t="${kind}_trigger">
       <option value="signal">신호 재발생</option>
       <option value="drawdown">추가 하락</option>
+      <option value="rise">추가 상승</option>
     </select></label>
     <label>간격% <input data-t="${kind}_step" value="0" size="3"></label>`;
   return `<div class="box" data-ticker>
-    <label>티커 <input data-t="symbol" size="7" placeholder="AAPL"></label>
+    <label>티커 <input data-t="symbol" size="9" placeholder="AAPL"
+      autocomplete="off" list="${listId}"></label>
+    <datalist id="${listId}"></datalist>
     <label>전략 <select data-t="presets" multiple size="2">${opts}</select></label>
     <label>비율% <input data-t="weight_pct" size="4" placeholder="기본"></label>
     <label>TF <select data-t="timeframe"><option value="">기본</option></select></label>
@@ -622,6 +632,34 @@ function tickerRow(presets) {
   </div>`;
 }
 
+// 심볼 자동완성. 기존 "전략·거래소" 탭의 검색 API 를 그대로 쓴다 — 검색 규칙이
+// 두 벌이 되면 한쪽에서 찾은 종목이 다른 쪽에서 안 나온다.
+//
+// 주문 불가 종목(예: ARCA)도 **숨기지 않고 이유를 붙여** 보여준다. 검색해도 안
+// 나오면 사용자는 "왜 없지"에서 멈추지만, 이유가 보이면 거기서 끝난다.
+function wireSymbolSuggest(input, list) {
+  let timer = null;
+  let last = "";
+  input.oninput = () => {
+    const q = input.value.trim();
+    if (timer) clearTimeout(timer);
+    if (q.length < 1 || q === last) return;
+    // 한 글자마다 부르면 yfinance 로 요청이 쏟아진다. 입력이 멎으면 부른다.
+    timer = setTimeout(async () => {
+      last = q;
+      try {
+        const rows = await api("/api/symbols/search?q=" + encodeURIComponent(q));
+        list.innerHTML = rows.map(r => {
+          const note = r.supported ? (r.name || "") : `${r.name || ""} — 주문 불가: ${r.reason}`;
+          return `<option value="${esc(r.symbol)}">${esc(note)}</option>`;
+        }).join("");
+      } catch (err) {
+        list.innerHTML = "";   // 검색 실패가 입력을 막지 않는다
+      }
+    }, 250);
+  };
+}
+
 function addTickerRow(form, presets, values) {
   const box = form.querySelector("[data-tickers]");
   box.insertAdjacentHTML("beforeend", tickerRow(presets));
@@ -631,6 +669,7 @@ function addTickerRow(form, presets, values) {
     '<option value="">기본</option>');
   row.querySelector('[data-t="timeframe"]').value = "";
   row.querySelector("[data-del-ticker]").onclick = () => row.remove();
+  wireSymbolSuggest(row.querySelector('[data-t="symbol"]'), row.querySelector("datalist"));
   if (values) fillTickerRow(row, values);
   return row;
 }

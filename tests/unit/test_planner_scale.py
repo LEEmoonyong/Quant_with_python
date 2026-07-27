@@ -244,3 +244,49 @@ def test_두_엔진이_플래너에_체결을_알린다():
 def test_on_fill_은_모르는_심볼에도_안전하다(side):
     """다른 심볼의 체결이 흘러들어와도 터지지 않는다."""
     planner().on_fill(fill(side, "10", "100"))
+
+
+# ----------------------------------------------------------------------
+# 추가 상승 트리거 (`rise`)
+# ----------------------------------------------------------------------
+def test_상승_트리거는_오를_때_다음_회차를_산다():
+    """불타기(피라미딩). 하락 트리거의 거울이다."""
+    p = planner(entry=ScaleRule(count=3, trigger="rise", step_pct=D("5")))
+    p.on_fill(fill(Side.BUY, "100", "100"))
+    assert qty_of(p.plan(buy(), bar("105"), ctx(held="100"), 2)) > 0
+
+
+def test_상승_트리거는_덜_올랐으면_기다린다():
+    p = planner(entry=ScaleRule(count=3, trigger="rise", step_pct=D("5")))
+    p.on_fill(fill(Side.BUY, "100", "100"))
+    result = p.plan(buy(), bar("103"), ctx(held="100"), 2)  # +3% 뿐
+    assert isinstance(result, PlanRejected)
+    assert result.rule == "scale_wait"
+
+
+def test_상승_트리거는_떨어지면_기다린다():
+    """★ 방향이 반대다. 하락 트리거와 같은 코드를 쓰면 여기서 갈린다."""
+    p = planner(entry=ScaleRule(count=3, trigger="rise", step_pct=D("5")))
+    p.on_fill(fill(Side.BUY, "100", "100"))
+    assert isinstance(p.plan(buy(), bar("90"), ctx(held="100"), 2), PlanRejected)
+
+
+def test_하락_트리거는_올라가면_기다린다():
+    p = planner(entry=ScaleRule(count=3, trigger="drawdown", step_pct=D("5")))
+    p.on_fill(fill(Side.BUY, "100", "100"))
+    assert isinstance(p.plan(buy(), bar("110"), ctx(held="100"), 2), PlanRejected)
+
+
+def test_상승_트리거로_분할_매도한다():
+    """이익 실현 사다리 — 오를수록 덜어낸다."""
+    p = planner(exit=ScaleRule(count=3, trigger="rise", step_pct=D("5")))
+    assert qty_of(p.plan(sell(), bar("100"), ctx(held="300"), 1)) == D("100")  # 첫 회차
+    p.on_fill(fill(Side.SELL, "100", "100"))
+    assert isinstance(p.plan(sell(), bar("102"), ctx(held="200"), 2), PlanRejected)
+    assert qty_of(p.plan(sell(), bar("105"), ctx(held="200"), 2)) > 0
+
+
+def test_첫_회차는_상승_없이도_나간다():
+    """기준 가격이 없으면 비교할 대상이 없다 — 하락 트리거와 같은 규약."""
+    p = planner(entry=ScaleRule(count=3, trigger="rise", step_pct=D("5")))
+    assert qty_of(p.plan(buy(), bar("100"), ctx(), 1)) == D("100")

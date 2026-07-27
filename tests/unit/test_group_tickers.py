@@ -525,3 +525,74 @@ def test_TF_가_섞인_그룹도_이제_실행할_수_있다(tmp_path: Path):
     summary = gate(tmp_path, g)
     assert summary["timeframes"] == ["1d", "5m"]
     assert set(summary["order_types"]) == {"LIMIT"}
+
+
+def test_상승_트리거를_설정할_수_있다():
+    g = make(
+        tickers=[
+            {
+                "symbol": "AAPL",
+                "presets": ["p1"],
+                "entry": {"count": 3, "trigger": "rise", "step_pct": "4"},
+                "exit": {"count": 2, "trigger": "rise", "step_pct": "6"},
+            }
+        ]
+    )
+    t = g.tickers[0]
+    assert (t.entry.trigger, t.entry.step_pct) == ("rise", D("4"))
+    assert (t.exit.scale.trigger, t.exit.scale.step_pct) == ("rise", D("6"))
+
+
+def test_상승_트리거도_간격이_필요하다():
+    """`drawdown` 과 같은 이유 — 간격이 0이면 다음 회차 조건이 성립하지 않는다."""
+    with pytest.raises(ConfigError, match="step_pct"):
+        make(
+            tickers=[
+                {"symbol": "AAPL", "presets": ["p1"], "entry": {"count": 3, "trigger": "rise"}}
+            ]
+        )
+
+
+def test_상승_트리거가_SymbolPlan_까지_간다():
+    g = make(
+        tickers=[
+            {
+                "symbol": "AAPL",
+                "presets": ["p1"],
+                "entry": {"count": 2, "trigger": "rise", "step_pct": "5"},
+            }
+        ]
+    )
+    assert g.symbol_plans()["AAPL"].entry.trigger == "rise"
+
+
+def test_화면에_추가_상승_선택지가_있다():
+    from qus.web.page import PAGE_HTML
+
+    assert 'value="rise"' in PAGE_HTML
+    assert "추가 상승" in PAGE_HTML
+
+
+def test_티커_입력칸에_자동완성이_붙는다():
+    """★ 심볼을 외워서 치게 하지 않는다. 검색은 기존 API 를 그대로 쓴다 —
+    규칙이 두 벌이 되면 한쪽에서 찾은 종목이 다른 쪽에서 안 나온다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'list="${listId}"' in PAGE_HTML
+    assert "<datalist" in PAGE_HTML
+    assert "wireSymbolSuggest(" in PAGE_HTML
+    assert "/api/symbols/search?q=" in PAGE_HTML
+
+
+def test_자동완성은_행마다_고유한_목록을_쓴다():
+    """같은 id 를 쓰면 모든 행이 첫 행의 후보를 보게 된다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "TICKER_LIST_SEQ" in PAGE_HTML
+
+
+def test_자동완성이_주문_불가_사유를_보여준다():
+    """숨기면 '왜 안 나오지'에서 멈춘다 (`search_symbols` 와 같은 판단)."""
+    from qus.web.page import PAGE_HTML
+
+    assert "주문 불가" in PAGE_HTML
