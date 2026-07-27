@@ -688,3 +688,123 @@ def test_JS_가_실제로_파싱된다():
             timeout=60,
         )
     assert done.returncode == 0, f"JS 문법 오류:\n{done.stderr}"
+
+
+# ----------------------------------------------------------------------
+# 봉 받기 (화면에서 새 종목을 쓸 수 있게)
+# ----------------------------------------------------------------------
+class FakeVendor:
+    """봉을 만들어 주는 가짜 벤더. 네트워크 없이 수집 경로를 검증한다."""
+
+    name = "fake"
+
+    def __init__(self, count: int = 5) -> None:
+        self.count = count
+        self.calls: list[tuple] = []
+
+    def supports(self, tf) -> bool:  # noqa: ANN001
+        return True
+
+    async def fetch(self, symbol, tf, start, end):  # noqa: ANN001, ANN201
+        self.calls.append((symbol, tf, start, end))
+        return [
+            Bar(
+                symbol=symbol,
+                ts=start + _days(i),
+                tf=tf,
+                open=D("100"),
+                high=D("101"),
+                low=D("99"),
+                close=D("100"),
+                volume=D("1000"),
+            )
+            for i in range(self.count)
+        ]
+
+
+class RecordingRepo(FakeRepo):
+    def __init__(self) -> None:
+        super().__init__([])
+        self.upserted: list = []
+
+    def last_ts(self, symbol: str, tf: Timeframe):  # noqa: ANN201
+        return None
+
+    def upsert(self, bars, source: str) -> int:  # noqa: ANN001
+        self.upserted = list(bars)
+        return len(self.upserted)
+
+
+def test_봉을_받아_저장한다():
+    repo, vendor = RecordingRepo(), FakeVendor(count=7)
+    out = service.sync_bars(
+        "tsla", Timeframe.D1, repo=repo, vendor=vendor, now=NOW, from_date="2026-01-01"
+    )
+    assert out["symbol"] == "TSLA"  # 대문자로 정규화
+    assert (out["fetched"], out["stored"]) == (7, 7)
+    assert len(repo.upserted) == 7
+
+
+def test_진행_중인_봉은_받지_않는다():
+    """★ 미확정 봉이 저장되면 그 봉으로 지표가 계산되고 다음 실행에서 값이 달라진다."""
+    repo, vendor = RecordingRepo(), FakeVendor()
+    service.sync_bars(
+        "AAPL", Timeframe.D1, repo=repo, vendor=vendor, now=NOW, from_date="2026-01-01"
+    )
+    _, _, _, end = vendor.calls[0]
+    assert end <= NOW
+    assert end.hour == 0 and end.minute == 0  # 일봉 경계로 잘렸다
+
+
+def test_이어받기는_마지막_봉_다음부터():
+    """매번 10년치를 다시 받지 않는다."""
+
+    class HasBars(RecordingRepo):
+        def last_ts(self, symbol: str, tf: Timeframe):  # noqa: ANN201
+            return datetime(2026, 7, 20, tzinfo=UTC)
+
+    repo, vendor = HasBars(), FakeVendor()
+    service.sync_bars("AAPL", Timeframe.D1, repo=repo, vendor=vendor, now=NOW)
+    start = vendor.calls[0][2]
+    assert start == datetime(2026, 7, 21, tzinfo=UTC)
+
+
+def test_이미_최신이면_받지_않는다():
+    class UpToDate(RecordingRepo):
+        def last_ts(self, symbol: str, tf: Timeframe):  # noqa: ANN201
+            return NOW
+
+    repo, vendor = UpToDate(), FakeVendor()
+    out = service.sync_bars("AAPL", Timeframe.D1, repo=repo, vendor=vendor, now=NOW)
+    assert out["fetched"] == 0
+    assert vendor.calls == []
+
+
+def test_빈_심볼은_거부된다():
+    with pytest.raises(ConfigError):
+        service.sync_bars("  ", Timeframe.D1, repo=RecordingRepo(), vendor=FakeVendor(), now=NOW)
+
+
+def test_수집_경로가_POST_목록에_있다():
+    """주문과 무관하다 — 시세를 읽어 로컬 파일에 쓸 뿐이다."""
+    from qus.web.server import POST_ROUTES
+
+    assert "/api/data/sync" in POST_ROUTES
+
+
+def test_화면에_봉_받기_폼과_자동완성이_있다():
+    """★ 고를 수 있는데 안 되는 것이 가장 나쁘다 — 받는 방법이 화면에 있어야 한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'id="dl-form"' in PAGE_HTML
+    assert "/api/data/sync" in PAGE_HTML
+    # 심볼 입력칸 네 곳에 자동완성이 붙는다
+    for target in ('$("ch-symbol")', '$("bt-symbol")', '$("bd-symbols")', '$("dl-symbol")'):
+        assert f"attachSuggest({target}" in PAGE_HTML, target
+
+
+def test_쉼표_목록은_앞_조각을_보존한다():
+    """★ datalist 는 값을 통째로 바꾼다. 그대로 두면 고르는 순간 앞 종목이 날아간다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'lastIndexOf(",")' in PAGE_HTML

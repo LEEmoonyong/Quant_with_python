@@ -20,6 +20,7 @@ GET  /api/fills         체결 기록
 GET  /api/reports       리포트 목록
 GET  /api/symbols/search?q=  Yahoo 심볼 검색 + 거래소 자동 확인
 POST /api/symbols/add   확인된 심볼을 config/exchanges.yaml 에 등록
+POST /api/data/sync     벤더에서 봉을 받아 로컬 저장소에 넣는다 (주문과 무관)
 POST /api/backtest      백테스트 실행
 POST /api/order/preview 주문을 내지 않고 게이트만 확인
 POST /api/order/submit  ★ 실제 주문 제출
@@ -80,6 +81,9 @@ POST_ROUTES = frozenset(
         # ★ 자동매매 세션을 띄운다. 게이트는 groups.check_runnable 이 강제한다.
         "/api/groups/start",
         "/api/groups/stop",
+        # 시세를 받아 로컬 파일에 쓴다. 브로커를 부르지 않으며 계좌를 바꾸지 않는다
+        # — "이게 매매를 시작할 수 있나"의 답이 '아니오'라서 여기 있다.
+        "/api/data/sync",
     }
 )
 
@@ -109,6 +113,7 @@ class DashboardServer:
         broker_factory: Any = None,  # noqa: ANN401 - () -> ContextManager[BrokerPort]
         resolve_exchange: Any = None,  # noqa: ANN401 - Callable[[str], UsExchange]
         max_order_notional_usd: Decimal | None = None,
+        vendor_factory: Any = None,  # noqa: ANN401 - Callable[[Timeframe], BarVendor]
         now: Any = None,  # noqa: ANN401 - Callable[[], datetime]. 테스트가 시간을 고정한다
     ) -> None:
         self.secrets = secrets
@@ -129,6 +134,7 @@ class DashboardServer:
         self._broker_lock = threading.Lock()
         self._resolve_exchange = resolve_exchange
         self._max_order_notional_usd = max_order_notional_usd
+        self._vendor_factory = vendor_factory
         self.now = now or (lambda: datetime.now(UTC))
 
     # ------------------------------------------------------------------
@@ -276,6 +282,48 @@ class DashboardServer:
                 broker=broker,
                 now=self.now(),
             )
+
+    def sync_bars(self, body: dict[str, Any]) -> dict[str, Any]:
+        """봉 수집. 화면에서 고른 종목을 차트·백테스트가 쓸 수 있게 한다.
+
+        저장소를 **매번 새로 열고 닫는다** — 대시보드가 DuckDB 락을 붙잡고 있으면
+        같은 파일을 쓰는 세션 프로세스와 충돌한다(`repo_factory` 가 있는 이유).
+        """
+        symbol = str(body.get("symbol", ""))
+        from qus.core.errors import ConfigError
+
+        raw_tf = str(body.get("tf", "1d")).strip()
+        try:
+            tf = Timeframe(raw_tf)
+        except ValueError:
+            valid = ", ".join(t.value for t in Timeframe)
+            raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
+        repo = self._repo_factory()
+        try:
+            return service.sync_bars(
+                symbol,
+                tf,
+                repo=repo,
+                vendor=self._vendor_of(tf),
+                now=self.now(),
+                from_date=str(body.get("from") or ""),
+            )
+        finally:
+            close = getattr(repo, "close", None)
+            if callable(close):
+                close()
+
+    def _vendor_of(self, tf: Timeframe) -> object:
+        """타임프레임에 맞는 벤더. 주입이 없으면 CLI 와 **같은 설정**으로 만든다.
+
+        벤더 선택 규칙을 두 벌로 두지 않는다 — 화면이 Alpaca 로 일봉을 받으면
+        2020년 이후만 오고(D-011), CLI 로 받은 것과 다른 데이터가 섞인다.
+        """
+        if self._vendor_factory is not None:
+            return self._vendor_factory(tf)
+        from qus.cli import _create_vendor, _vendor_name
+
+        return _create_vendor(_vendor_name(self.settings, tf), self.secrets)
 
     def lookup(self) -> object:
         """심볼 조회기. 주입이 없으면 기본 yfinance 구현을 늦게 만든다.
@@ -539,6 +587,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # 브로커가 async 라 이 요청에서만 이벤트 루프를 띄운다.
                 # 핸들러는 요청당 한 스레드라 루프가 겹치지 않는다.
                 self._json(asyncio.run(self.dash.order_submit(body)))
+            elif route == "/api/data/sync":
+                self._json(self.dash.sync_bars(body))
             elif route == "/api/presets/create":
                 self._json(self.dash.create_preset(body))
             elif route == "/api/presets/delete":

@@ -7,6 +7,7 @@
 리포트 HTML 을 쓰는 것이 전부다 (주문 경로는 어디에도 없다 — 패키지 docstring).
 """
 
+import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -174,6 +175,96 @@ def exchanges(path: str | Path) -> dict[str, Any]:
         "total": len(mapping),
         "by_exchange": {k: sorted(v) for k, v in sorted(by_exchange.items())},
     }
+
+
+def sync_bars(
+    symbol: str,
+    tf: Timeframe,
+    *,
+    repo: object,
+    vendor: object,
+    now: datetime,
+    from_date: str = "",
+) -> dict[str, Any]:
+    """벤더에서 봉을 받아 로컬 저장소에 넣는다 — `cli data sync` 의 화면판.
+
+    ## 왜 화면에 필요한가
+
+    차트·백테스트는 **저장된 봉만** 쓴다(네트워크를 타지 않는 것이 설계다).
+    그래서 수집을 CLI 로만 할 수 있으면, 화면에서 종목을 고를 수 있게 해 놔도
+    AAPL 말고는 전부 빈 화면이 된다. 고를 수 있는데 안 되는 것이 가장 나쁘다.
+
+    ## 진행 중인 봉은 받지 않는다
+
+    `end` 를 **현재 봉의 시작**으로 자른다. 미확정 봉이 저장되면 그 봉으로 지표가
+    계산되고(리페인팅), 다음 실행에서 값이 달라진다 (CLAUDE.md 규칙 5, D-008).
+
+    ## 주문과 무관하다
+
+    시세를 읽어 로컬 파일에 쓸 뿐이다. 브로커를 부르지 않으며 계좌 상태를 바꾸지
+    않는다 — POST 목록에 추가할 때 던져야 하는 질문("이게 매매를 시작할 수 있나")의
+    답이 '아니오'인 이유다.
+    """
+    from qus.core.clock import ensure_utc, floor_to_timeframe
+
+    ticker = symbol.strip().upper()
+    if not ticker:
+        raise ConfigError("심볼이 비어 있다")
+
+    end = floor_to_timeframe(ensure_utc(now), tf)
+    start = _sync_start(repo, ticker, tf, from_date, end)
+    if start >= end:
+        return {
+            "symbol": ticker,
+            "tf": tf.value,
+            "fetched": 0,
+            "stored": 0,
+            "note": "이미 최신이다",
+        }
+
+    bars = asyncio.run(vendor.fetch(ticker, tf, start, end))  # type: ignore[attr-defined]
+    stored = repo.upsert(bars, vendor.name)  # type: ignore[attr-defined]
+    log.info(
+        "dashboard data sync",
+        symbol=ticker,
+        tf=tf.value,
+        vendor=vendor.name,  # type: ignore[attr-defined]
+        fetched=len(bars),
+        stored=stored,
+    )
+    return {
+        "symbol": ticker,
+        "tf": tf.value,
+        "vendor": vendor.name,  # type: ignore[attr-defined]
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "fetched": len(bars),
+        "stored": stored,
+    }
+
+
+def _sync_start(
+    repo: object, symbol: str, tf: Timeframe, from_date: str, end: datetime
+) -> datetime:
+    """수집 시작 시각. 사용자가 준 날짜 > 마지막 저장 봉 다음 > 기본 구간.
+
+    마지막 저장 봉 **다음**부터 받는 이유는 증분 수집이기 때문이다. 같은 봉을 다시
+    받아도 `upsert` 가 덮어쓰므로 틀리지는 않지만, 매번 10년치를 받을 이유가 없다.
+    """
+    from datetime import timedelta
+
+    if from_date.strip():
+        try:
+            return datetime.strptime(from_date.strip(), "%Y-%m-%d").replace(tzinfo=UTC)
+        except ValueError:
+            raise ConfigError(f"from 날짜 형식이 아니다: {from_date!r} (YYYY-MM-DD)") from None
+
+    last: datetime | None = repo.last_ts(symbol, tf)  # type: ignore[attr-defined]
+    if last is not None:
+        return last + timedelta(seconds=tf.seconds())
+    # 처음 받는 종목: 일봉은 넉넉히, 분봉은 무료 티어가 주는 만큼만.
+    days = 3650 if not tf.is_intraday() else 30
+    return end - timedelta(days=days)
 
 
 def search_symbols(lookup: object, query: str) -> list[dict[str, Any]]:

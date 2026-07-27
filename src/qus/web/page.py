@@ -250,8 +250,20 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 </section>
 
 <section id="data">
+  <h2>봉 받기</h2>
+  <div class="sub">차트와 백테스트는 <b>저장된 봉만</b> 쓴다(네트워크를 타지 않는 것이
+    설계다). 새 종목을 보려면 여기서 먼저 받아야 한다.</div>
+  <form id="dl-form">
+    <label>심볼 <input id="dl-symbol" placeholder="TSLA" size="10"></label>
+    <label>TF <select id="dl-tf"></select></label>
+    <label>from <input id="dl-from" placeholder="YYYY-MM-DD (비우면 이어받기)" size="22"></label>
+    <button type="submit">받기</button>
+    <span id="dl-status"></span>
+  </form>
+  <div id="dl-result"></div>
+
   <h2>저장된 봉</h2>
-  <div class="sub">data/parquet 를 훑는다. 없으면 <code>data sync</code> 로 수집.</div>
+  <div class="sub">data/parquet 를 훑는다.</div>
   <div id="stored"></div>
   <h2>시장</h2><div id="market" class="kv"></div>
   <h2>유효 설정 (비밀 마스킹)</h2><div id="config" class="kv"></div>
@@ -637,11 +649,25 @@ function tickerRow(presets) {
 //
 // 주문 불가 종목(예: ARCA)도 **숨기지 않고 이유를 붙여** 보여준다. 검색해도 안
 // 나오면 사용자는 "왜 없지"에서 멈추지만, 이유가 보이면 거기서 끝난다.
-function wireSymbolSuggest(input, list) {
+// 입력칸 하나에 자동완성을 붙인다. datalist 가 없으면 만들어 끼운다.
+// `multi` 는 쉼표 목록용 — 마지막 조각으로 검색하고, 고른 값을 그 조각만 바꾼다.
+function attachSuggest(input, multi) {
+  if (!input || input.dataset.suggest) return;
+  input.dataset.suggest = "1";
+  input.setAttribute("autocomplete", "off");
+  const list = document.createElement("datalist");
+  list.id = `sug-${++TICKER_LIST_SEQ}`;
+  input.setAttribute("list", list.id);
+  input.after(list);
+  wireSymbolSuggest(input, list, multi);
+}
+
+function wireSymbolSuggest(input, list, multi) {
   let timer = null;
   let last = "";
+  const tail = () => input.value.split(",").pop().trim();
   input.oninput = () => {
-    const q = input.value.trim();
+    const q = multi ? tail() : input.value.trim();
     if (timer) clearTimeout(timer);
     if (q.length < 1 || q === last) return;
     // 한 글자마다 부르면 yfinance 로 요청이 쏟아진다. 입력이 멎으면 부른다.
@@ -649,9 +675,12 @@ function wireSymbolSuggest(input, list) {
       last = q;
       try {
         const rows = await api("/api/symbols/search?q=" + encodeURIComponent(q));
+        // 쉼표 목록이면 앞 조각을 붙여 둔다 — datalist 는 값을 통째로 바꾸므로
+        // 이렇게 해야 고른 순간 앞서 적은 종목이 날아가지 않는다.
+        const head = multi ? input.value.slice(0, input.value.lastIndexOf(",") + 1) : "";
         list.innerHTML = rows.map(r => {
           const note = r.supported ? (r.name || "") : `${r.name || ""} — 주문 불가: ${r.reason}`;
-          return `<option value="${esc(r.symbol)}">${esc(note)}</option>`;
+          return `<option value="${esc(head + r.symbol)}">${esc(note)}</option>`;
         }).join("");
       } catch (err) {
         list.innerHTML = "";   // 검색 실패가 입력을 막지 않는다
@@ -669,7 +698,7 @@ function addTickerRow(form, presets, values) {
     '<option value="">기본</option>');
   row.querySelector('[data-t="timeframe"]').value = "";
   row.querySelector("[data-del-ticker]").onclick = () => row.remove();
-  wireSymbolSuggest(row.querySelector('[data-t="symbol"]'), row.querySelector("datalist"));
+  wireSymbolSuggest(row.querySelector('[data-t="symbol"]'), row.querySelector("datalist"), false);
   if (values) fillTickerRow(row, values);
   return row;
 }
@@ -1031,6 +1060,7 @@ function addCond(kind) {
 }
 
 async function loadBuilder() {
+  attachSuggest($("bd-symbols"), true);
   if (!RULE_META) {
     RULE_META = await api("/api/rules/meta");
     fillTfSelect($("bd-tf"), "1d");
@@ -1107,7 +1137,33 @@ function describeRules(rules) {
 }
 
 // -- 백테스트 ---------------------------------------------------------
+$("dl-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const status = $("dl-status"), out = $("dl-result");
+  const symbol = $("dl-symbol").value.trim();
+  if (!symbol) { status.innerHTML = ' <span class="err">심볼을 입력할 것</span>'; return; }
+  status.textContent = " 받는 중… (종목·기간에 따라 수십 초)";
+  out.innerHTML = "";
+  try {
+    const r = await api("/api/data/sync", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({symbol, tf: $("dl-tf").value, from: $("dl-from").value}),
+    });
+    status.innerHTML = ' <span class="ok">완료</span>';
+    out.innerHTML = `<div class="box"><b>${esc(r.symbol)}</b> ${esc(r.tf)} —
+      받은 봉 ${r.fetched}, 저장 ${r.stored}
+      ${r.note ? "(" + esc(r.note) + ")" : ""}
+      ${r.vendor ? '<div class="sub">벤더 ' + esc(r.vendor) + ' · ' +
+        esc(String(r.start).slice(0, 10)) + ' ~ ' + esc(String(r.end).slice(0, 10)) + '</div>' : ''}
+      </div>`;
+    loadData();
+  } catch (err) {
+    status.innerHTML = ` <span class="err">${esc(err.message)}</span>`;
+  }
+};
+
 async function loadBacktest() {
+  attachSuggest($("bt-symbol"), false);
   const list = await api("/api/strategies");
   const sel = $("bt-strategy");
   if (!sel.options.length) {
@@ -1170,6 +1226,9 @@ $("bt-form").onsubmit = async (e) => {
 
 // -- 데이터 -----------------------------------------------------------
 async function loadData() {
+  // 받기 폼 배선 — 탭에 처음 들어올 때 한 번만.
+  if (!$("dl-tf").options.length) fillTfSelect($("dl-tf"), "1d");
+  attachSuggest($("dl-symbol"), false);
   const d = await api("/api/data");
   $("stored").innerHTML = table(d, [
     {label: "심볼", key: "symbol"}, {label: "TF", key: "timeframe"},
@@ -1265,7 +1324,10 @@ async function loadReports() {
 
 const LOADERS = {
   live: () => loadTradeTab("live"), paper: () => loadTradeTab("paper"),
-  chart: async () => { if (!$("ch-tf").options.length) fillTfSelect($("ch-tf"), "1d"); },
+  chart: async () => {
+    if (!$("ch-tf").options.length) fillTfSelect($("ch-tf"), "1d");
+    attachSuggest($("ch-symbol"), false);
+  },
   builder: loadBuilder,
   backtest: loadBacktest, data: loadData, catalog: loadCatalog, reports: loadReports,
 };
