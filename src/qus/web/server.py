@@ -236,6 +236,7 @@ class DashboardServer:
                 report_dir=self.report_dir,
                 directory=self.preset_dir,
                 now=self.now(),
+                data_dir=self.secrets.data_dir,
             )
 
     def order_preview(self, body: dict[str, Any]) -> dict[str, Any]:

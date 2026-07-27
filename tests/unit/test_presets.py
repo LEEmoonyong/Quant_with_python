@@ -215,10 +215,11 @@ def test_규칙이_틀리면_저장되지_않는다(tmp_path: Path):
     assert not (tmp_path / "presets" / "my-cross.yaml").exists()
 
 
+# `symbols: []` 는 더 이상 오류가 아니다 — 서버가 저장된 봉에서 검증용으로 고른다
+# (`test_심볼_없이도_만들어진다`).
 @pytest.mark.parametrize(
     ("over", "msg"),
     [
-        ({"symbols": []}, "symbols"),
         ({"timeframe": "99x"}, "타임프레임"),
         ({"stop_pct": "0"}, "stop_pct"),
         ({"stop_pct": "1"}, "stop_pct"),
@@ -296,3 +297,75 @@ def test_다중_출력을_성분_없이_쓰면_저장되지_않는다(tmp_path: 
     with pytest.raises(StrategyError, match="출력"):
         create(tmp_path, name="ambiguous", rules=_talib_rules("MACD"))
     assert not (tmp_path / "presets" / "ambiguous.yaml").exists()
+
+
+# ----------------------------------------------------------------------
+# 심볼을 묻지 않는다 (검증에만 쓴다)
+# ----------------------------------------------------------------------
+def test_심볼_없이도_만들어진다(tmp_path: Path, monkeypatch):
+    """★ 전략은 "무엇을 살까"가 아니라 "어떤 조건에서 살까"다.
+
+    실제 매매 종목은 그룹의 티커가 정한다 (D-018). 프리셋의 심볼은 **검증
+    백테스트에만** 쓰이므로 화면에서 물을 이유가 없다.
+    """
+    monkeypatch.setattr(service, "stored_data", lambda d: [{"symbol": "AAPL", "timeframe": "1d"}])
+    body = {k: v for k, v in BODY.items() if k != "symbols"}
+    out = service.create_preset(
+        body,
+        repo=FakeRepo(make_bars()),
+        settings=SETTINGS,
+        report_dir=tmp_path / "reports",
+        directory=tmp_path / "presets",
+        now=NOW,
+        data_dir=tmp_path,
+    )
+    assert out["backtest"]["symbol"] == "AAPL"
+    assert (tmp_path / "presets" / "my-cross.yaml").exists()
+
+
+def test_검증_심볼은_사전순_첫_번째다(tmp_path: Path, monkeypatch):
+    """결정적이어야 한다 — 같은 규칙을 두 번 만들면 같은 심볼로 검증돼야
+    `digest` 를 비교할 수 있다."""
+    monkeypatch.setattr(
+        service,
+        "stored_data",
+        lambda d: [
+            {"symbol": "TSLA", "timeframe": "1d"},
+            {"symbol": "AAPL", "timeframe": "1d"},
+            {"symbol": "ZZZZ", "timeframe": "5m"},  # TF 가 다르면 후보가 아니다
+        ],
+    )
+    body = {k: v for k, v in BODY.items() if k != "symbols"}
+    out = service.create_preset(
+        body,
+        repo=FakeRepo(make_bars()),
+        settings=SETTINGS,
+        report_dir=tmp_path / "reports",
+        directory=tmp_path / "presets",
+        now=NOW,
+        data_dir=tmp_path,
+    )
+    assert out["backtest"]["symbol"] == "AAPL"
+
+
+def test_저장된_봉이_하나도_없으면_거부된다(tmp_path: Path, monkeypatch):
+    """★ 검증 없이 저장하면 그 프리셋이 그룹에 들어가 실계좌로 가는 경로가 열린다."""
+    monkeypatch.setattr(service, "stored_data", lambda d: [])
+    body = {k: v for k, v in BODY.items() if k != "symbols"}
+    with pytest.raises(ConfigError, match="저장된 종목이 하나도 없다"):
+        service.create_preset(
+            body,
+            repo=FakeRepo(make_bars()),
+            settings=SETTINGS,
+            report_dir=tmp_path / "reports",
+            directory=tmp_path / "presets",
+            now=NOW,
+            data_dir=tmp_path,
+        )
+    assert not (tmp_path / "presets" / "my-cross.yaml").exists()
+
+
+def test_화면에_심볼_입력칸이_없다():
+    from qus.web.page import PAGE_HTML
+
+    assert "bd-symbols" not in PAGE_HTML

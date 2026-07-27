@@ -820,8 +820,9 @@ def test_화면에_봉_받기_폼과_자동완성이_있다():
 
     assert 'id="dl-form"' in PAGE_HTML
     assert "/api/data/sync" in PAGE_HTML
-    # 심볼 입력칸 네 곳에 자동완성이 붙는다
-    for target in ('$("ch-symbol")', '$("bt-symbol")', '$("bd-symbols")', '$("dl-symbol")'):
+    # 심볼 입력칸 세 곳에 자동완성이 붙는다.
+    # 전략 만들기는 심볼을 아예 묻지 않으므로 여기 없다 (`test_화면에_심볼_입력칸이_없다`).
+    for target in ('$("ch-symbol")', '$("bt-symbol")', '$("dl-symbol")'):
         assert f"attachSuggest({target}" in PAGE_HTML, target
 
 

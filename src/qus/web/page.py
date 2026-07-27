@@ -192,8 +192,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     <b>전략이 저절로 생기지는 않는다</b> — 조건을 조립하는 것이 전략을 만드는 일이다.</div>
 
   <div class="box">
-    <h3>1. 대상 · 봉 · 자본 · 기간</h3>
-    <label>심볼(쉼표) <input id="bd-symbols" value="AAPL" size="20"></label>
+    <h3>1. 봉 · 자본 · 기간</h3>
+    <div class="sub">심볼은 묻지 않는다 — 전략은 <b>"무엇을 살까"가 아니라
+      "어떤 조건에서 살까"</b>다. 실제 매매 종목은 모의/실전 탭의 그룹에서 정한다.
+      저장을 위한 검증 백테스트는 저장된 봉이 있는 종목으로 자동 실행된다.</div>
     <label>TF <select id="bd-tf"></select></label>
     <label>자본 <input id="bd-cash" value="100000" size="9"></label>
     <label>손절% <input id="bd-stop" value="0.05" size="5"></label>
@@ -1119,7 +1121,6 @@ function addCond(kind) {
 }
 
 async function loadBuilder() {
-  attachSuggest($("bd-symbols"), true);
   if (!RULE_META) {
     RULE_META = await api("/api/rules/meta");
     fillTfSelect($("bd-tf"), "1d");
@@ -1140,7 +1141,7 @@ async function createPreset() {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
         name: $("bd-name").value, label: $("bd-label").value,
-        symbols: $("bd-symbols").value.split(",").map(s => s.trim()).filter(Boolean),
+        // symbols 를 보내지 않는다 — 서버가 저장된 봉에서 검증용으로 하나 고른다.
         timeframe: $("bd-tf").value, cash: $("bd-cash").value,
         stop_pct: $("bd-stop").value,
         start: $("bd-from").value, end: $("bd-to").value,
@@ -1149,7 +1150,9 @@ async function createPreset() {
     const b = r.backtest;
     const pct = (x) => (x * 100).toFixed(2) + "%";
     $("bd-status").innerHTML = ' <span class="ok">생성됨</span>';
-    $("bd-result").innerHTML = `<div class="box"><b>백테스트 결과</b><div class="kv">
+    $("bd-result").innerHTML = `<div class="box"><b>백테스트 결과</b>
+      <div class="sub">검증에 쓴 종목: ${esc(b.symbol)} (실제 매매 종목은 그룹이 정한다)</div>
+      <div class="kv">
       <div>구간</div><div>${esc(b.start)} ~ ${esc(b.end)} (${esc(b.bars)}봉)</div>
       <div>수익률</div><div>${esc(b.total_return_pct)}%</div>
       <div>체결 / 거부</div><div>${esc(b.fills)} / ${esc(b.rejections)}</div>

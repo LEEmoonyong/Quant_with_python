@@ -177,6 +177,26 @@ def exchanges(path: str | Path) -> dict[str, Any]:
     }
 
 
+def _validation_symbol(data_dir: str | Path, tf: Timeframe) -> str:
+    """검증 백테스트에 쓸 심볼. 저장된 봉이 있는 것 중 **사전순 첫 번째**.
+
+    사전순인 이유는 결정적이어야 하기 때문이다 — 같은 규칙으로 두 번 만들면 같은
+    심볼로 검증돼야 `digest` 를 비교할 수 있다.
+
+    하나도 없으면 거부한다. 검증 없이 저장하면 그 프리셋이 그룹에 들어가 실계좌로
+    가는 경로가 열린다.
+    """
+    candidates = sorted(
+        str(row["symbol"]) for row in stored_data(data_dir) if row["timeframe"] == tf.value
+    )
+    if not candidates:
+        raise ConfigError(
+            f"{tf.value} 봉이 저장된 종목이 하나도 없다. "
+            "데이터 탭에서 먼저 봉을 받을 것 — 백테스트를 통과해야 전략이 저장된다"
+        )
+    return candidates[0]
+
+
 def sync_bars(
     symbol: str,
     tf: Timeframe,
@@ -751,6 +771,7 @@ def create_preset(
     report_dir: str | Path,
     directory: str | Path,
     now: datetime,
+    data_dir: str | Path = "data",
 ) -> dict[str, Any]:
     """전략 프리셋을 만든다. **백테스트를 통과해야 저장된다.**
 
@@ -770,19 +791,21 @@ def create_preset(
     # TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 여기서 검증된다(없으면 구조만).
     parse_rules(raw_rules, talib=optional_talib())
 
-    symbols = body.get("symbols") or []
-    if not isinstance(symbols, list) or not symbols:
-        raise ConfigError("symbols 는 비어 있지 않은 배열이어야 한다")
-    tickers = tuple(str(s).strip().upper() for s in symbols if str(s).strip())
-    if not tickers:
-        raise ConfigError("유효한 심볼이 없다")
-
     raw_tf = str(body.get("timeframe", "")).strip()
     try:
         tf = Timeframe(raw_tf)
     except ValueError:
         valid = ", ".join(t.value for t in Timeframe)
         raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
+
+    # ★ 심볼은 **검증에만** 쓴다.
+    #
+    # 프리셋은 "무엇을 살까"가 아니라 "어떤 조건에서 살까"다. 실제 매매 대상은
+    # 그룹의 티커가 정한다 (D-018 이후 `tickers[].presets` 가 심볼↔전략을 잇는다).
+    # 그래서 화면에서 심볼을 묻지 않고, 저장된 봉에서 하나 골라 백테스트를 돌린다.
+    # **"백테스트를 통과해야 저장"이라는 규약은 그대로 지킨다.**
+    given = [str(s).strip().upper() for s in (body.get("symbols") or []) if str(s).strip()]
+    tickers = tuple(given) if given else (_validation_symbol(data_dir, tf),)
 
     cash = _money(body.get("cash", "100000"), "cash")
     stop_pct = _money(body.get("stop_pct", "0.05"), "stop_pct")
@@ -841,7 +864,13 @@ def create_preset(
     )
     path = save(preset, directory)
     log.info("preset created", name=name, symbols=list(tickers), digest=result["digest"])
-    return {"saved": str(path), "preset": name, "backtest": result}
+    # 검증에 쓴 심볼을 응답에 싣는다 — 화면이 "이 종목으로 검증했다"를 보여준다.
+    # 사용자가 고르지 않았으므로 무엇으로 돌았는지는 알려 줘야 한다.
+    return {
+        "saved": str(path),
+        "preset": name,
+        "backtest": {**result, "symbol": tickers[0]},
+    }
 
 
 def delete_preset(name: str, directory: str | Path) -> dict[str, Any]:
