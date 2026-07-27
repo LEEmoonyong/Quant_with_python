@@ -303,8 +303,46 @@ async function api(path, opts) {
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { throw new Error(text.slice(0, 500)); }
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    // 서버가 붙인 표식을 예외에 옮겨 싣는다. 호출부가 **오류 문구를 파싱하지
+    // 않게** 하려는 것이다 — 문구를 고치면 파싱하던 쪽이 조용히 깨진다.
+    const err = new Error(data.error || res.statusText);
+    err.code = data.code;
+    err.symbol = data.symbol;
+    err.tf = data.tf;
+    throw err;
+  }
   return data;
+}
+
+// "저장된 봉이 없다" 면 그 자리에서 받을 수 있게 한다. 화면에서 종목을 고르게
+// 해 놓고 해결책은 터미널에 있다고 말하면 사용자는 화면을 떠나야 한다.
+function noBarsBox(err, onDone) {
+  if (err.code !== "no_bars") return null;
+  const box = document.createElement("div");
+  box.className = "box";
+  box.innerHTML = `<span class="err">${esc(err.message)}</span>
+    <div class="sub">차트·백테스트는 저장된 봉만 쓴다. 지금 받을 수 있다.</div>
+    <button type="button">${esc(err.symbol)} ${esc(err.tf)} 봉 받기</button>
+    <span data-fetch-status></span>`;
+  const btn = box.querySelector("button");
+  const status = box.querySelector("[data-fetch-status]");
+  btn.onclick = async () => {
+    btn.disabled = true;
+    status.textContent = " 받는 중…";
+    try {
+      const r = await api("/api/data/sync", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({symbol: err.symbol, tf: err.tf}),
+      });
+      status.innerHTML = ` <span class="ok">${r.stored}봉 저장됨 — 다시 실행할 것</span>`;
+      if (onDone) onDone();
+    } catch (e) {
+      btn.disabled = false;
+      status.innerHTML = ` <span class="err">${esc(e.message)}</span>`;
+    }
+  };
+  return box;
 }
 function kv(el, obj) {
   el.innerHTML = Object.entries(obj).map(([k, v]) =>
@@ -906,8 +944,11 @@ $("ch-form").onsubmit = async (e) => {
       {label: "수수료", key: "fee", num: true}]);
   } catch (err) {
     $("ch-status").textContent = "";
-    $("ch-plot").innerHTML = `<div class="err">${esc(err.message)}</div>`;
     $("ch-meta").innerHTML = ""; $("ch-ind").innerHTML = ""; $("ch-fills").innerHTML = "";
+    const box = noBarsBox(err);
+    $("ch-plot").innerHTML = "";
+    if (box) $("ch-plot").append(box);
+    else $("ch-plot").innerHTML = `<div class="err">${esc(err.message)}</div>`;
   }
 };
 
@@ -1220,7 +1261,10 @@ $("bt-form").onsubmit = async (e) => {
       </div>`;
   } catch (err) {
     $("bt-status").textContent = "";
-    $("bt-result").innerHTML = `<div class="err">${esc(err.message)}</div>`;
+    const box = noBarsBox(err);
+    $("bt-result").innerHTML = "";
+    if (box) $("bt-result").append(box);
+    else $("bt-result").innerHTML = `<div class="err">${esc(err.message)}</div>`;
   }
 };
 

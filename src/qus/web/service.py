@@ -267,6 +267,22 @@ def _sync_start(
     return end - timedelta(days=days)
 
 
+def no_bars_error(symbol: str, tf: Timeframe, detail: str = "") -> ConfigError:
+    """ "저장된 봉이 없다" 예외. **화면이 알아보고 받기 버튼을 띄운다.**
+
+    문구로 `data sync` 를 안내하지 않는 이유: 화면에서 종목을 고르게 해 놓고
+    해결책은 터미널에 있다고 말하면, 사용자는 화면을 떠나야 한다. 대신 예외에
+    `code`/`symbol`/`tf` 를 달아 그 자리에서 받을 수 있게 한다.
+    """
+    where = f" {detail}" if detail else ""
+    exc = ConfigError(f"저장된 봉이 없다: {symbol} {tf.value}{where}")
+    # 문자열을 파싱하게 하지 않는다. 문구를 고치면 화면이 조용히 깨진다.
+    exc.code = "no_bars"  # type: ignore[attr-defined]
+    exc.symbol = symbol  # type: ignore[attr-defined]
+    exc.tf = tf.value  # type: ignore[attr-defined]
+    return exc
+
+
 def search_symbols(lookup: object, query: str) -> list[dict[str, Any]]:
     """심볼 검색 (yfinance). 주문 가능 여부를 함께 돌려준다.
 
@@ -525,10 +541,7 @@ def run_backtest(
 
     bars = repo.load(request.symbol, request.tf, start, end)  # type: ignore[attr-defined]
     if not bars:
-        raise ConfigError(
-            f"저장된 봉이 없다: {request.symbol} {request.tf.value} "
-            f"{start.date()}~{end.date()} (먼저 `data sync` 로 수집할 것)"
-        )
+        raise no_bars_error(request.symbol, request.tf, f"{start.date()}~{end.date()}")
 
     import importlib
 
@@ -870,7 +883,8 @@ def chart(
 ) -> dict[str, Any]:
     """차트 탭 데이터 — OHLC + 지표 + 그 종목의 체결 내역.
 
-    **저장된 봉만 쓴다** (네트워크 없음). 없으면 `data sync` 를 안내한다.
+    **저장된 봉만 쓴다** (네트워크 없음). 없으면 `no_bars_error` 로 알린다 —
+    화면이 그 표식을 보고 받기 버튼을 띄운다.
 
     지표는 화면 표시용이라 `float` 다 (D-007). 봉의 가격은 `Decimal` 로 두고
     JSON 에서 문자열로 나간다 — 차트는 숫자가 필요하므로 `ohlc_num` 을 따로 준다.
@@ -882,7 +896,7 @@ def chart(
     start = datetime(1970, 1, 1, tzinfo=UTC)
     bars = repo.load(symbol, tf, start, end)  # type: ignore[attr-defined]
     if not bars:
-        raise ConfigError(f"저장된 봉이 없다: {symbol} {tf.value} (먼저 `data sync` 로 수집할 것)")
+        raise no_bars_error(symbol, tf)
 
     closes = [b.close for b in bars]
     fast = indicators.sma(closes, sma_fast) if len(bars) >= sma_fast else []  # type: ignore[attr-defined]

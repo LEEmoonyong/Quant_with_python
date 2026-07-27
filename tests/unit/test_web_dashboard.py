@@ -458,9 +458,17 @@ def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServe
 
 
 def test_저장된_봉이_없으면_안내한다(tmp_path: Path, dashboard: DashboardServer):
+    """안내는 하되 **CLI 를 가리키지 않는다.**
+
+    예전에는 문구가 "`data sync` 로 수집할 것"이었다. 화면에서 종목을 고르게 해
+    놓고 해결책은 터미널에 있다고 말하면 사용자는 화면을 떠나야 한다. 지금은
+    예외에 표식(`code`)을 달아 그 자리에서 받게 한다.
+    """
     dashboard._repo_factory = lambda: FakeRepo([])  # 빈 저장소
-    with pytest.raises(ConfigError, match="data sync"):
+    with pytest.raises(ConfigError, match="저장된 봉이 없다") as exc:
         dashboard.backtest({"strategy": "sma_cross", "symbol": "ZZZZ", "tf": "1d"})
+    assert exc.value.code == "no_bars"
+    assert "data sync" not in str(exc.value)
 
 
 # ----------------------------------------------------------------------
@@ -808,3 +816,45 @@ def test_쉼표_목록은_앞_조각을_보존한다():
     from qus.web.page import PAGE_HTML
 
     assert 'lastIndexOf(",")' in PAGE_HTML
+
+
+# ----------------------------------------------------------------------
+# 봉이 없을 때 — 그 자리에서 받게 한다
+# ----------------------------------------------------------------------
+def test_봉이_없으면_기계가_읽을_표식이_붙는다():
+    """★ 화면이 오류 **문구를 파싱하지 않게** 한다. 문구를 고치면 조용히 깨진다."""
+    exc = service.no_bars_error("TSLA", Timeframe.D1, "2023-05-22~2024-08-23")
+    assert exc.code == "no_bars"
+    assert exc.symbol == "TSLA"
+    assert exc.tf == "1d"
+
+
+def test_봉이_없다는_안내가_CLI_를_가리키지_않는다():
+    """화면에서 종목을 고르게 해 놓고 해결책은 터미널에 있다고 말하지 않는다."""
+    exc = service.no_bars_error("TSLA", Timeframe.D1)
+    assert "data sync" not in str(exc)
+
+
+def test_백테스트가_봉_없음_표식을_돌려준다(dashboard: DashboardServer):
+    """실제 HTTP 응답에 표식이 실려야 화면이 버튼을 띄운다."""
+    import urllib.error
+
+    with running(dashboard) as base:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            post(
+                f"{base}/api/backtest",
+                {"strategy": "sma_cross", "symbol": "NOSUCH", "tf": "1d", "cash": "100000"},
+            )
+        payload = json.loads(exc.value.read().decode("utf-8"))
+    assert payload["code"] == "no_bars"
+    assert payload["symbol"] == "NOSUCH"
+    assert payload["tf"] == "1d"
+
+
+def test_화면이_봉_없음에_받기_버튼을_띄운다():
+    from qus.web.page import PAGE_HTML
+
+    assert "function noBarsBox(" in PAGE_HTML
+    assert 'err.code !== "no_bars"' in PAGE_HTML
+    # 차트와 백테스트 양쪽에서 쓴다
+    assert PAGE_HTML.count("noBarsBox(err)") == 2

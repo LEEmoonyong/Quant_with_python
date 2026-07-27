@@ -482,8 +482,21 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, payload: object, status: int = 200) -> None:
         self._send(status, service.to_json(payload), "application/json; charset=utf-8")
 
-    def _error(self, status: int, message: str) -> None:
-        self._json({"error": message}, status=status)
+    def _error(self, status: int, message: str, extra: dict[str, Any] | None = None) -> None:
+        self._json({"error": message, **(extra or {})}, status=status)
+
+    def _fail(self, exc: Exception, status: int = 400) -> None:
+        """도메인 예외를 응답으로. 예외가 달고 온 표식을 함께 실어 보낸다.
+
+        화면이 오류 **문구를 파싱하지 않게** 하려는 것이다. 문구는 사람이 읽는
+        것이고, 문구를 고치는 순간 파싱하던 쪽이 조용히 깨진다.
+        """
+        extra = {
+            key: value
+            for key in ("code", "symbol", "tf")
+            if (value := getattr(exc, key, None)) is not None
+        }
+        self._error(status, f"{type(exc).__name__}: {exc}", extra)
 
     # -- 라우팅 ---------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 규약
@@ -493,7 +506,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._route_get(route, query)
         except QusError as exc:
-            self._error(400, f"{type(exc).__name__}: {exc}")
+            self._fail(exc)
         except Exception as exc:  # noqa: BLE001 — 대시보드가 죽으면 안 된다
             log.warning("dashboard GET failed", route=route, error=str(exc))
             self._error(500, f"{type(exc).__name__}: {exc}")
@@ -608,7 +621,7 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 self._json(self.dash.backtest(body))
         except QusError as exc:
-            self._error(400, f"{type(exc).__name__}: {exc}")
+            self._fail(exc)
         except Exception as exc:  # noqa: BLE001 — 요청 실패가 서버를 죽이면 안 된다
             log.warning("dashboard POST failed", route=route, error=str(exc))
             self._error(500, f"{type(exc).__name__}: {exc}")
