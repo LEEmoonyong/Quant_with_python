@@ -437,21 +437,6 @@ def test_한도_이내면_통과한다(tmp_path: Path):
     assert summary["tickers"][0]["weight_pct"] == "15"
 
 
-def test_TF_가_섞인_그룹은_아직_실행할_수_없다(tmp_path: Path):
-    """스키마는 담을 수 있지만 세션이 TF 하나로 돈다 — 임시 게이트."""
-    put_preset(tmp_path, "p1", tf="1d")
-    put_preset(tmp_path, "p5", tf="5m")
-    g = make(
-        defaults={**window(), "weight_pct": "10"},
-        tickers=[
-            {"symbol": "AAPL", "presets": ["p1"], "timeframe": "1d"},
-            {"symbol": "MSFT", "presets": ["p5"], "timeframe": "5m"},
-        ],
-    )
-    with pytest.raises(ConfigError, match="아직 실행할 수 없다"):
-        gate(tmp_path, g)
-
-
 def test_요약에_티커_설정이_실린다(tmp_path: Path):
     """화면이 '이 그룹이 무엇을 어떻게 사는지'를 보여줄 근거다."""
     put_preset(tmp_path)
@@ -524,3 +509,19 @@ def test_비율의_분모를_화면이_말한다():
     from qus.web.page import PAGE_HTML
 
     assert "비율(%)의 분모" in PAGE_HTML
+
+
+def test_TF_가_섞인_그룹도_이제_실행할_수_있다(tmp_path: Path):
+    """★ 임시 게이트 9 제거. 세션이 TF 마다 봉 소스를 띄운다 (D-008 이원화)."""
+    put_preset(tmp_path, "p1", tf="1d")
+    put_preset(tmp_path, "p5", tf="5m")
+    g = make(
+        defaults={**window(), "weight_pct": "10"},
+        tickers=[
+            {"symbol": "AAPL", "presets": ["p1"], "timeframe": "1d"},
+            {"symbol": "MSFT", "presets": ["p5"], "timeframe": "5m", "order_type": "LIMIT"},
+        ],
+    )
+    summary = gate(tmp_path, g)
+    assert summary["timeframes"] == ["1d", "5m"]
+    assert set(summary["order_types"]) == {"LIMIT"}

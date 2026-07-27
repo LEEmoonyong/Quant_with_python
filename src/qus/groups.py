@@ -656,21 +656,6 @@ def check_runnable(
             "설치할 것"
         )
 
-    # 9. 아직 지원하지 않는 조합 — ★ 임시 게이트
-    #
-    # 스키마는 티커별 TF·주문유형을 담을 수 있지만 세션은 아직 TF 하나로 돈다
-    # (`BarSource.start(symbols, tf)`). 지금 통과시키면 다른 TF 의 종목에 엉뚱한
-    # 봉이 흘러들어가 `Strategy.ensure_tradable` 이 장중에 예외를 낸다.
-    # 엔진이 (심볼, TF, 전략) N쌍을 다루게 되면 이 게이트를 지운다.
-    for attr, label in (("timeframe", "TF"), ("order_type", "주문유형")):
-        values = sorted({getattr(t, attr) for t in group.tickers})
-        if len(values) > 1:
-            raise ConfigError(
-                f"티커마다 {label} 이 다른 그룹은 아직 실행할 수 없다: {values}. "
-                f"지금은 그룹 하나가 {label} 하나로 돈다 — {label} 이 다른 종목은 "
-                "그룹을 나눌 것"
-            )
-
     return {
         "name": group.name,
         "env": group.env,
@@ -680,8 +665,8 @@ def check_runnable(
         "symbols": list(group.symbols),
         "tickers": [t.to_dict() for t in group.tickers],
         "exchanges": exchanges,
-        "order_type": group.order_type,
-        "timeframe": group.timeframe,
+        "order_types": sorted({t.order_type for t in group.tickers}),
+        "timeframes": sorted({t.timeframe for t in group.tickers}),
         "cash": group.cash,
         "window": f"{group.start} ~ {group.end}",
         "single_day": group.is_single_day(),

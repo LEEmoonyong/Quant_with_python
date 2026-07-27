@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 from qus.adapters.kis.codec import ExecutionEvent, ExecutionKind
 from qus.core.models import Position, Side, Timeframe
-from qus.engine.paper import _reconcile_loop, make_execution_handler, run_paper
+from qus.engine.paper import BarRoute, _reconcile_loop, make_execution_handler, run_paper
 
 NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
 
@@ -117,12 +117,10 @@ async def test_run_paper_wires_and_shuts_down() -> None:
     await asyncio.gather(
         run_paper(
             engine=engine,
-            bar_source=source,
+            routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M5)],
             broker=broker,
             exec_ws=ws,
             exec_tr_key="myhtsid",
-            symbols=["AAPL"],
-            tf=Timeframe.M5,
             stop=stop,
             sleep=lambda s: asyncio.sleep(0),
         ),
@@ -162,12 +160,9 @@ async def test_run_paper_preloads_warmup_before_start() -> None:
     await asyncio.gather(
         run_paper(
             engine=engine,
-            bar_source=source,
+            routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M5, preload=preload)],
             broker=broker,
-            symbols=["AAPL"],
-            tf=Timeframe.M5,
             stop=stop,
-            preload=preload,
             sleep=lambda s: asyncio.sleep(0),
         ),
         stopper(),
@@ -192,12 +187,9 @@ async def test_run_paper_preload_failure_does_not_stop_session() -> None:
     await asyncio.gather(
         run_paper(
             engine=engine,
-            bar_source=source,
+            routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M5, preload=preload)],
             broker=broker,
-            symbols=["AAPL"],
-            tf=Timeframe.M5,
             stop=stop,
-            preload=preload,
             sleep=lambda s: asyncio.sleep(0),
         ),
         stopper(),
@@ -215,10 +207,8 @@ async def test_run_paper_without_preload_is_ok() -> None:
     stop.set()
     await run_paper(
         engine=engine,
-        bar_source=source,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M5)],
         broker=broker,
-        symbols=["AAPL"],
-        tf=Timeframe.M5,
         stop=stop,
         sleep=lambda s: asyncio.sleep(0),
     )
@@ -232,10 +222,8 @@ async def test_run_paper_without_exec_ws() -> None:
     stop.set()  # 즉시 종료
     await run_paper(
         engine=engine,
-        bar_source=source,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M5)],
         broker=broker,
-        symbols=["AAPL"],
-        tf=Timeframe.M5,
         stop=stop,
         sleep=lambda s: asyncio.sleep(0),
     )

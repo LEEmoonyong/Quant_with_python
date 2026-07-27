@@ -108,7 +108,10 @@ def test_build_paper_wires_session(tmp_path: Path, settings: dict) -> None:
 
     assert isinstance(session, PaperSession)
     assert session.symbols == ["AAPL", "MSFT"]
-    assert session.tf is Timeframe.M5
+    # 봉 소스는 TF 마다 하나다 (D-008). 단일 TF 세션이면 라우트도 하나.
+    assert len(session.routes) == 1
+    assert session.routes[0].tf is Timeframe.M5
+    assert session.routes[0].symbols == ["AAPL", "MSFT"]
     # 체결통보는 모의 TR (§18-2), tr_key 는 HTS ID.
     assert session.exec_tr_id == "H0GSCNI9"
     assert session.exec_tr_key == "myhts"
@@ -138,3 +141,88 @@ def test_build_paper_uses_paper_rest_domain(tmp_path: Path, settings: dict) -> N
     session = _build_paper(args, dummy_secrets(tmp_path), settings)
     # 엔진이 만들어졌다(봉 처리 전이라 포지션은 비어 있다).
     assert session.engine.positions() == []  # type: ignore[attr-defined]
+
+
+# ----------------------------------------------------------------------
+# 다중 TF 세션 — 티커마다 TF 가 다른 그룹
+# ----------------------------------------------------------------------
+def test_TF_가_섞인_그룹은_봉_소스가_두_개다(tmp_path: Path, settings: dict, monkeypatch) -> None:
+    """★ TF 마다 소스를 띄운다. 종류도 갈린다 (D-008: 장중은 틱, 일봉은 벤더 조회).
+
+    하나로 합치면 다른 TF 종목이 엉뚱한 봉을 받고, `ensure_tradable` 이 장중에
+    예외를 낸다.
+    """
+    from datetime import UTC, date, datetime
+    from decimal import Decimal
+
+    from qus.adapters.data.scheduled_bar_source import ScheduledBarSource
+    from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
+    from qus.groups import build as build_group
+    from qus.groups import save as save_group
+    from qus.presets import Preset
+    from qus.presets import save as save_preset
+
+    now = datetime(2026, 7, 26, tzinfo=UTC)
+    today = date.today()
+    rules = {
+        "entry": [
+            {
+                "left": {"kind": "price", "name": "close"},
+                "op": ">",
+                "right": {"kind": "const", "value": 0},
+            }
+        ],
+        "exit": [],
+    }
+    for name, tf in (("daily", "1d"), ("intra", "5m")):
+        save_preset(
+            Preset(
+                name=name,
+                label=name,
+                rules=rules,
+                timeframe=tf,
+                symbols=("AAPL",),
+                cash=Decimal("100000"),
+                stop_pct=Decimal("0.05"),
+                created_at=now,
+                backtest={"digest": "abc"},
+            ),
+            tmp_path / "config" / "strategies",
+        )
+    save_group(
+        build_group(
+            {
+                "name": "mixed",
+                "env": "paper",
+                "cash": "100000",
+                "defaults": {
+                    "start": today.isoformat(),
+                    "end": today.isoformat(),
+                    "weight_pct": "10",
+                },
+                "tickers": [
+                    {"symbol": "AAPL", "presets": ["daily"], "timeframe": "1d"},
+                    {"symbol": "MSFT", "presets": ["intra"], "timeframe": "5m"},
+                ],
+            },
+            now=now,
+        ),
+        tmp_path / "config" / "groups",
+    )
+    # 거래소 매핑은 실제 파일을 쓴다 — chdir 전에 리졸버를 고정한다.
+    from qus.adapters.kis.codec import UsExchange
+
+    monkeypatch.setattr("qus.cli.load_exchange_resolver", lambda: lambda s: UsExchange.NASDAQ)
+    monkeypatch.setattr("qus.cli._create_vendor", lambda name, s: object())
+    monkeypatch.setattr("qus.cli._make_duckdb_repo", lambda: object())
+    monkeypatch.chdir(tmp_path)
+
+    args = paper_args(group="mixed", strategy=None)
+    session = _build_paper(args, dummy_secrets(tmp_path), settings)
+
+    by_tf = {r.tf.value: r for r in session.routes}
+    assert set(by_tf) == {"1d", "5m"}
+    assert by_tf["1d"].symbols == ["AAPL"]
+    assert by_tf["5m"].symbols == ["MSFT"]
+    assert isinstance(by_tf["1d"].source, ScheduledBarSource)
+    assert isinstance(by_tf["5m"].source, TickAggregatedBarSource)

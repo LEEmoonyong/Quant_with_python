@@ -44,6 +44,7 @@ from qus.core.errors import ConfigError, QusError
 from qus.core.models import Bar, OrderType, Timeframe
 from qus.core.ports import BarRepository, BarVendor, MarketCalendar
 from qus.core.strategy.base import Strategy
+from qus.engine.paper import BarRoute
 from qus.exchanges import load_exchange_resolver
 
 log = structlog.get_logger(__name__)
@@ -672,7 +673,9 @@ class PaperSession:
     """배선이 끝난 페이퍼 세션. `_build_paper` 가 만들고 `run_paper` 가 돌린다."""
 
     engine: object
-    bar_source: object
+    routes: "list[BarRoute]"
+    """봉 소스 라우트들. TF 마다 하나다 (D-008)."""
+
     broker: object
     exec_ws: object
     exec_tr_id: str
@@ -680,8 +683,7 @@ class PaperSession:
     reconcile_interval_sec: float
     kill_switch_file: Path
     symbols: list[str]
-    tf: Timeframe
-    preload: Callable[[], Awaitable[list[Bar]]] | None = None
+    """전 종목 (표시·로그용). 라우트별 심볼은 각 라우트가 들고 있다."""
 
 
 #: 미국 정규장 길이(초). 워밍업 조회 구간을 봉 수에서 역산할 때 쓴다.
@@ -774,6 +776,7 @@ def _resolve_paper_strategy(
     from datetime import date
 
     from qus.core.strategy.composite import CompositeStrategy
+    from qus.core.strategy.routed import RoutedStrategy
     from qus.core.strategy.rules import RuleStrategy
     from qus.groups import ORDER_TYPES, check_runnable
     from qus.groups import load as load_group
@@ -803,7 +806,10 @@ def _resolve_paper_strategy(
 
     # 그룹 설정이 CLI 인자를 덮어쓴다 — 그룹이 진실의 원천이다.
     args.symbols = list(group.symbols)
-    args.tf = Timeframe(group.timeframe)
+    # `args.tf` 는 표시·기본값용 대표값이다. 실제 봉 요청은 라우트가 정한다
+    # (`RoutedStrategy.timeframes()`). 티커 TF 가 섞이면 여기서 고르지 않는다.
+    tfs = {t.timeframe for t in group.tickers}
+    args.tf = Timeframe(next(iter(tfs))) if len(tfs) == 1 else args.tf
     args.cash = group.cash
     # 티커별 실행 설정(비율·주문유형·분할)을 세션까지 들고 간다. 이걸 넘기지 않으면
     # 화면에서 정한 값이 조용히 무시되고 엔진 기본값으로 돈다.
@@ -812,23 +818,30 @@ def _resolve_paper_strategy(
     # 티커별 값이 플래너에서 다시 덮으므로 여기서는 기본값 역할만 한다.
     args.order_type = ORDER_TYPES[group.order_type]
 
-    strategies = []
+    # 티커마다 자기 전략을 만든다. 프리셋이 티커에 붙어 있으므로 TF 도 티커별이다.
+    #
+    # 한 티커에 프리셋이 여럿이면 `CompositeStrategy` 로 묶는다 — 신호 합치기
+    # 규칙(종목당 하나)이 거기 있고, 그게 없으면 같은 봉에서 주문이 두 번 나간다.
     talib_functions = _make_talib()
-    for name in group.presets:
-        preset = load_preset(name)
-        strategies.append(
+    routes: dict[str, Strategy] = {}
+    for ticker in group.tickers:
+        tf = Timeframe(ticker.timeframe)
+        built = [
             RuleStrategy(
                 params={
-                    "rules": preset.rules,
+                    "rules": (preset := load_preset(name)).rules,
                     "stop_pct": preset.stop_pct,
                     "label": preset.label,
                 },
-                timeframe=args.tf,
+                timeframe=tf,
                 talib_functions=talib_functions,  # type: ignore[arg-type]
             )
+            for name in ticker.presets
+        ]
+        routes[ticker.symbol] = (
+            built[0] if len(built) == 1 else CompositeStrategy(built, timeframe=tf)
         )
-    # 전략이 하나여도 묶어서 넘긴다 — 신호 합치기 규칙(종목당 하나)이 항상 같게.
-    return CompositeStrategy(strategies, timeframe=args.tf)
+    return RoutedStrategy(routes)
 
 
 def _make_bar_source(
@@ -897,6 +910,7 @@ def _build_paper(
     from qus.adapters.store.sqlite_state import SqliteStateStore
     from qus.config import load_calendar_exchange, load_market_session, load_risk_limits
     from qus.core.risk import RiskManager
+    from qus.core.strategy.routed import RoutedStrategy
     from qus.engine.live import LiveEngine
     from qus.engine.paper import EXEC_TR_ID
 
@@ -973,7 +987,13 @@ def _build_paper(
     feed = AlpacaFeed(
         secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
     )
-    bar_source = _make_bar_source(args.tf, feed, secrets, settings, session_calendar)
+    # 전략이 TF 별 심볼을 알려주면 그대로 라우트를 만든다. 아니면 단일 라우트다.
+    # 라우트가 하나여도 같은 구조를 쓴다 — 분기를 만들면 다중 TF 경로만 낡는다.
+    tf_map = (
+        strategy.timeframes()
+        if isinstance(strategy, RoutedStrategy)
+        else {args.tf: list(args.symbols)}
+    )
 
     approval = ApprovalManager(
         base_url=rest_base, app_key=secrets.app_key, app_secret=secrets.app_secret
@@ -1007,17 +1027,30 @@ def _build_paper(
     warmup_vendor = AlpacaVendor(
         secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
     )
-    preload = _make_warmup_preloader(
-        warmup_vendor,
-        args.symbols,  # 전 종목 (④-b 이전에는 symbols[0] 뿐이었다)
-        args.tf,
-        strategy.warmup_bars,
-        calendar=session_calendar,
-    )
+
+    routes: list[BarRoute] = []
+    for tf, syms in tf_map.items():
+        # 워밍업 개수는 **그 TF 종목들의 최댓값**이다. 전체 최댓값을 쓰면 5분봉이
+        # 일봉 전략의 워밍업만큼 받아 조회가 쓸데없이 커진다.
+        need = max(
+            (strategy.warmup_of(s) for s in syms)
+            if isinstance(strategy, RoutedStrategy)
+            else [strategy.warmup_bars]
+        )
+        routes.append(
+            BarRoute(
+                source=_make_bar_source(tf, feed, secrets, settings, session_calendar),
+                symbols=list(syms),
+                tf=tf,
+                preload=_make_warmup_preloader(
+                    warmup_vendor, syms, tf, need, calendar=session_calendar
+                ),
+            )
+        )
 
     return PaperSession(
         engine=engine,
-        bar_source=bar_source,
+        routes=routes,
         broker=broker,
         exec_ws=exec_ws,
         exec_tr_id=EXEC_TR_ID["paper"],
@@ -1025,8 +1058,6 @@ def _build_paper(
         reconcile_interval_sec=interval,
         kill_switch_file=secrets.kill_switch_file,
         symbols=args.symbols,
-        tf=args.tf,
-        preload=preload,
     )
 
 
@@ -1059,16 +1090,13 @@ async def _run_paper_session(session: PaperSession) -> None:
     try:
         await run_paper(
             engine=session.engine,
-            bar_source=session.bar_source,
+            routes=session.routes,
             broker=session.broker,
             exec_ws=session.exec_ws,
             exec_tr_id=session.exec_tr_id,
             exec_tr_key=session.exec_tr_key,
-            symbols=session.symbols,
-            tf=session.tf,
             stop=stop,
             reconcile_interval_sec=session.reconcile_interval_sec,
-            preload=session.preload,
         )
     finally:
         poller.cancel()
@@ -1279,7 +1307,8 @@ def _cmd_paper(args: argparse.Namespace, ctx: CliContext) -> int:
         ctx.out.write(
             "\n".join(
                 [
-                    f"paper  {args.strategy}  {','.join(session.symbols)}  {session.tf.value}",
+                    f"paper  {args.strategy}  {','.join(session.symbols)}  "
+                    f"{','.join(sorted({r.tf.value for r in session.routes}))}",
                     f"  KIS_ENV=paper (모의계좌), 시세=Alpaca, 체결통보=KIS {session.exec_tr_id}",
                     f"  reconcile {session.reconcile_interval_sec:.0f}s",
                     f"  kill switch: {session.kill_switch_file}",

@@ -20,7 +20,8 @@ KisWsClient(H0GSCNI9) ─체결통보─▶ apply_execution ─Fill─▶ LiveEn
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
 import structlog
@@ -83,19 +84,38 @@ async def _reconcile_loop(
             log.warning("reconcile failed", error=str(exc))
 
 
+@dataclass(frozen=True, slots=True)
+class BarRoute:
+    """봉 소스 하나와 그것이 담당하는 심볼·TF·프리로드.
+
+    ## 왜 소스가 여럿인가
+
+    티커별 TF 를 쓰면 한 세션이 **TF 마다 다른 소스**를 돌려야 한다 — 장중은 틱
+    집계, 일봉은 폐장 후 벤더 조회이므로 구현 자체가 다르다 (D-008).
+
+    소스 하나짜리 세션도 라우트 하나로 표현한다. "하나면 이것, 여럿이면 저것"
+    같은 분기를 만들지 않는다 — 그 분기가 생기면 다중 TF 경로만 조용히 낡는다.
+
+    프리로드가 라우트마다 있는 이유: 워밍업 조회 구간은 TF 로 역산하므로
+    (`_warmup_lookback`) 5분봉과 일봉이 같은 조회를 쓸 수 없다.
+    """
+
+    source: object
+    symbols: list[str]
+    tf: Timeframe
+    preload: Callable[[], Awaitable[list[Bar]]] | None = None
+
+
 async def run_paper(
     *,
     engine: object,
-    bar_source: object,
+    routes: Sequence[BarRoute],
     broker: object,
-    symbols: list[str],
-    tf: Timeframe,
     stop: asyncio.Event,
     exec_ws: object | None = None,
     exec_tr_id: str = EXEC_TR_ID["paper"],
     exec_tr_key: str = "",
     reconcile_interval_sec: float = 30.0,
-    preload: Callable[[], Awaitable[list[Bar]]] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
     """세션 한 판: 복구 → 프리로드 → 배선 → 시작 → `stop` 대기 → 우아한 종료.
@@ -114,28 +134,44 @@ async def run_paper(
         recover()
 
     # 1.5. 워밍업 프리로드 — 봉 소스 시작 전에 히스토리를 채운다(주문 없음).
-    if preload is not None:
+    #      라우트마다 따로 받는다 — 조회 구간이 TF 로 역산되기 때문이다.
+    for route in routes:
+        if route.preload is None:
+            continue
         try:
-            bars = await preload()
+            bars = await route.preload()
             if bars:
                 engine.preload_warmup(bars)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 — 프리로드 실패가 세션을 막으면 안 된다
-            log.warning("warmup preload failed; continuing without warmup", error=str(exc))
+            log.warning(
+                "warmup preload failed; continuing without warmup",
+                tf=route.tf.value,
+                error=str(exc),
+            )
 
-    # 2. 배선
-    bar_source.on_bar(engine.bar_handler)  # type: ignore[attr-defined]
+    # 2. 배선 — 모든 소스가 **같은 핸들러**로 들어온다. 엔진은 봉이 어느 소스에서
+    #    왔는지 모르며, 심볼별 히스토리로 알아서 나눈다.
+    for route in routes:
+        route.source.on_bar(engine.bar_handler)  # type: ignore[attr-defined]
     broker.on_fill(engine.on_broker_fill)  # type: ignore[attr-defined]
     if exec_ws is not None:
         exec_ws.on_records(exec_tr_id, make_execution_handler(broker.apply_execution))  # type: ignore[attr-defined]
         await exec_ws.connect()  # type: ignore[attr-defined]
         await exec_ws.subscribe(exec_tr_id, exec_tr_key)  # type: ignore[attr-defined]
 
-    # 3. 봉 소스 시작(피드 연결·구독 포함)
-    await bar_source.start(symbols, tf)  # type: ignore[attr-defined]
+    # 3. 봉 소스 시작(피드 연결·구독 포함). 라우트마다 자기 심볼·TF 로 시작한다.
+    for route in routes:
+        await route.source.start(route.symbols, route.tf)  # type: ignore[attr-defined]
+    all_symbols = sorted({s for route in routes for s in route.symbols})
     reconcile_task = asyncio.create_task(
-        _reconcile_loop(broker, engine, stop, reconcile_interval_sec, sleep, set(symbols))
+        _reconcile_loop(broker, engine, stop, reconcile_interval_sec, sleep, set(all_symbols))
     )
-    log.info("paper session started", symbols=symbols, tf=tf.value, exec=exec_ws is not None)
+    log.info(
+        "paper session started",
+        symbols=all_symbols,
+        timeframes=[route.tf.value for route in routes],
+        exec=exec_ws is not None,
+    )
 
     # 4. 종료 신호 대기 → 우아한 종료
     try:
@@ -144,7 +180,12 @@ async def run_paper(
         reconcile_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await reconcile_task
-        await bar_source.close()  # type: ignore[attr-defined]
+        for route in routes:
+            # 하나가 실패해도 나머지를 닫는다 — 안 닫으면 소켓·태스크가 남는다.
+            try:
+                await route.source.close()  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("bar source close failed", tf=route.tf.value, error=str(exc))
         if exec_ws is not None:
             await exec_ws.close()  # type: ignore[attr-defined]
         engine.save_snapshot()  # type: ignore[attr-defined]

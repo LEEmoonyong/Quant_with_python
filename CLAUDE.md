@@ -114,9 +114,11 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 **그룹 실행 설정이 티커별이 됐다 (D-018, 테스트 1735개).** 주문유형·TF·기간·비율·
 분할 매수/매도·매도조건(손절/전략/종료일)을 티커마다 정한다. 통로는 `SymbolPlan`
 하나이며 `TickerConfig.to_plan() → Group.symbol_plans() → 엔진 → SignalPlanner` 로 흐른다.
-**아직 세션은 TF 하나로 돈다** — TF·주문유형이 섞인 그룹은 게이트 9가 실행을 거부한다.
-★ 확인된 D-008 위반: `_build_paper` 가 항상 `TickAggregatedBarSource` 를 써서
-`1d` 그룹이 틱으로 일봉을 만들고 있다. 세션 다중 TF 배선 전에 정리할 것.
+**세션이 TF 마다 봉 소스를 띄운다** — `run_paper` 가 `BarRoute` 목록을 받고 그룹
+전략은 `RoutedStrategy` 로 만들어진다. 그 과정에서 **D-008 위반을 잡았다**:
+`_build_paper` 가 항상 `TickAggregatedBarSource` 를 써서 `1d` 그룹이 틱으로 일봉을
+만들고 있었다. 이제 `_make_bar_source(tf, ...)` 가 D1/W1 은 `ScheduledBarSource` 로
+보낸다.
 
 **TA-Lib 전 함수 노출 완료 (옵션 B ①~④, 테스트 1620개).** `TalibFunctionSet` 포트로
 비패턴 **99함수**(161 - 패턴 61 - `MAVP` 1)를 노출하고 전략 빌더에서 조합한다 (D-017).
