@@ -1119,3 +1119,117 @@ def test_첫_화면에_탭_하나가_이미_열려_있다():
     assert open_sections == on_tabs, (
         f"선택된 버튼({on_tabs})과 열린 섹션({open_sections})이 다르다 — 첫 화면이 빈다"
     )
+
+
+# ----------------------------------------------------------------------
+# 그룹 폼의 전략 목록 — 방금 만든 전략이 보여야 한다
+# ----------------------------------------------------------------------
+def test_전략_목록을_탭_열_때마다_다시_받는다():
+    """★ 실측 버그 ★ 대시보드를 켠 뒤 전략을 만들고 그룹 탭으로 돌아오면,
+    목록에 예전 것만 남아 **방금 만든 전략을 고를 수 없었다.**
+
+    `wireGroupForm` 이 `dataset.wired` 로 한 번만 돌면서 그 안에서 목록을 받았기
+    때문이다. 새로고침해야만 나타났다 — 화면에서 만든 것이 화면에서 안 보이면
+    사용자는 자기 전략이 저장되지 않았다고 생각한다.
+
+    배선은 한 번, 목록은 매번이어야 하므로 **early return 보다 앞에서** 받는다.
+    """
+    from qus.web.page import PAGE_HTML
+
+    body = PAGE_HTML[PAGE_HTML.index("async function wireGroupForm") :]
+    body = body[: body.index("\n}\n")]
+    refresh = body.index("refreshPresets(form)")
+    guard = body.index("dataset.wired")
+    assert refresh < guard, "목록 갱신이 배선 가드 뒤에 있으면 다시 낡는다"
+
+
+def test_티커_행이_폼에서_전략_목록을_읽는다():
+    """클로저로 붙들면 나중에 추가한 행이 낡은 목록을 갖게 된다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "tickerRow(presetsOf(form))" in PAGE_HTML
+    assert "addTickerRow(form, presets)" not in PAGE_HTML, "옛 시그니처가 남아 있다"
+
+
+def test_미검증_전략도_목록에_보인다():
+    """숨기면 "내가 만든 전략이 왜 없지"가 된다. 대신 시작이 막힌다고 적는다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "미검증(시작 불가)" in PAGE_HTML
+
+
+def test_전략이_없으면_어디서_만드는지_알려준다():
+    from qus.web.page import PAGE_HTML
+
+    assert '전략이 없다 — "전략 만들기" 탭에서 먼저 만들 것' in PAGE_HTML
+
+
+def test_전략_선택이_여러_개임을_알려준다():
+    """`multiple` 은 보기만 해서는 알 수 없다. 두 줄짜리 상자면 더욱 그렇다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "여러 개 고를 수 있다" in PAGE_HTML
+    assert 'data-t="presets" multiple size="5"' in PAGE_HTML
+
+
+def _run_helpers(expr: str) -> object:
+    """페이지의 "표시 헬퍼" 구간을 떼어 node 로 실행하고 `expr` 의 값을 돌려준다."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 가 없다")
+
+    from qus.web.page import PAGE_HTML
+
+    start = "// ==== 표시 헬퍼 시작"
+    end = "// ==== 표시 헬퍼 끝 ===="
+    helpers = PAGE_HTML[PAGE_HTML.index(start) : PAGE_HTML.index(end)]
+    script = helpers + f"\nconsole.log(JSON.stringify({expr}));\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "helpers.js"
+        path.write_text(script, encoding="utf-8")
+        done = subprocess.run(  # noqa: S603 - 우리가 만든 임시 파일을 우리 node 로 실행한다
+            [node, str(path)],
+            capture_output=True,
+            text=True,
+            # node 는 UTF-8 로 찍는데 윈도우 기본은 cp949 다. 한글 라벨이 들어오면
+            # 디코딩에서 죽는다 — 실제로 그렇게 실패했다.
+            encoding="utf-8",
+            timeout=60,
+        )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_전략_목록_옵션이_실제로_만들어진다():
+    """검증 여부·TF 가 이름에 나타나는지 **실행해서** 본다.
+
+    TF 를 붙이는 이유: 티커 TF 와 전략 TF 가 다르면 그룹이 시작되지 않는데
+    이름만으로는 알 수 없다.
+    """
+    html = _run_helpers(
+        "presetOptions(["
+        '{name: "rsi-dip", label: "RSI 눌림목 매수", timeframe: "1d", validated: true},'
+        '{name: "cc", label: "CCC", timeframe: "5m", validated: false}])'
+    )
+    assert isinstance(html, str)
+    assert '<option value="rsi-dip">RSI 눌림목 매수 · 1d</option>' in html
+    assert '<option value="cc">CCC · 5m — 미검증(시작 불가)</option>' in html
+
+
+def test_전략이_없으면_옵션도_비어_있다():
+    """빈 문자열이어야 호출부의 `||` 안내문이 나온다."""
+    assert _run_helpers("presetOptions([])") == ""
+
+
+def test_전략_이름의_HTML_은_이스케이프된다():
+    """이름은 사용자가 정한다. 그대로 끼우면 목록이 깨진다."""
+    html = _run_helpers(
+        'presetOptions([{name: "x", label: "<b>&hi</b>", timeframe: "", validated: true}])'
+    )
+    assert "<b>" not in html
+    assert "&lt;b&gt;&amp;hi&lt;/b&gt;" in html

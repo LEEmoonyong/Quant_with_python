@@ -1,0 +1,35 @@
+name: cc
+label: CCC
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: <
+    right:
+      kind: const
+      value: 30
+  exit:
+  - left:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: <
+    right:
+      kind: const
+      value: 30
+timeframe: 5m
+symbols: []
+cash: '100000'
+stop_pct: '0.05'
+created_at: '2026-07-27T13:48:33.561194+00:00'
+start: ''
+end: ''
+backtest: null

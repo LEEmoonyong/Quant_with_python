@@ -316,8 +316,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
 <script>
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
-  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// `esc` 는 아래 "표시 헬퍼" 구간에 있다 — 테스트가 그 구간을 떼어 node 로 실행한다.
 const TFS = ["1m","3m","5m","15m","1h","1d","1w"];
 let OVERVIEW = null;   // 마지막으로 받은 게이트/시장 상태
 
@@ -473,6 +472,23 @@ function orderForm(env, canOrder) {
 // 서버가 보내는 돈은 전부 **문자열**이다 (Decimal 을 float 로 바꾸지 않는다, D-007).
 // 그래서 색을 정할 때만 Number 로 바꾸고, 화면에 찍는 것은 받은 문자열 그대로다.
 // ==== 표시 헬퍼 시작 (테스트가 이 구간만 떼어 node 로 검증한다) ====
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+// 전략 선택 목록. **미검증 전략도 보여준다.**
+// 목록에서 지우면 "내가 만든 전략이 왜 안 보이지"가 된다 — 실제로 겪은 문제다.
+// 대신 자동매매를 시작할 수 없다는 것을 이름에 적는다(그룹 게이트 4가 막는다).
+// TF 를 붙이는 이유: 티커 TF 와 전략 TF 가 다르면 그룹이 시작되지 않는데,
+// 이름만 봐서는 그걸 알 수 없다.
+function presetOptions(presets) {
+  return presets.map(p => {
+    const tf = p.timeframe ? ` · ${p.timeframe}` : "";
+    const mark = p.validated ? "" : " — 미검증(시작 불가)";
+    return `<option value="${esc(p.name)}">` +
+      `${esc((p.label || p.name) + tf + mark)}</option>`;
+  }).join("");
+}
+
 // KIS 는 자릿수를 채워서 보낸다: "324.770000", "1466.30000000", "0.000000".
 // 뒤의 0 만 지운다 — **반올림하지 않는다.** 돈을 반올림해 보여주면 합계가 안 맞는
 // 화면이 된다. 정수·비숫자는 그대로 둔다.
@@ -729,17 +745,40 @@ async function loadGroups(env) {
   await wireGroupForm(env);
 }
 
+// 전략 목록을 **탭을 열 때마다** 다시 받는다.
+//
+// ★ 실측 버그 ★ 예전에는 폼을 처음 배선할 때 한 번만 받았다. 그래서 대시보드를
+// 켠 뒤 "전략 만들기"에서 새 전략을 만들고 돌아오면, 목록에 예전 것만 남아
+// **방금 만든 전략을 고를 수 없었다.** 새로고침해야만 나타난다 — 화면 안에서
+// 만든 것이 화면 안에서 안 보이는 것이 가장 나쁘다.
+//
+// 이미 만들어진 행의 목록도 갈아끼운다. 선택은 값(name)으로 보존한다.
+async function refreshPresets(form) {
+  const presets = await api("/api/presets");
+  form.dataset.presets = JSON.stringify(presets);
+  form.querySelectorAll('[data-t="presets"]').forEach(sel => {
+    const chosen = new Set([...sel.selectedOptions].map(o => o.value));
+    sel.innerHTML = presetOptions(presets);
+    [...sel.options].forEach(o => { o.selected = chosen.has(o.value); });
+  });
+  return presets;
+}
+
+//: 폼에 저장된 최신 전략 목록. 핸들러가 배선 시점의 값을 클로저로 붙들면 다시
+//: 낡는다 — 그게 위 버그의 원인이었다.
+const presetsOf = (form) => JSON.parse(form.dataset.presets || "[]");
+
 async function wireGroupForm(env) {
   const form = $(env).querySelector("[data-group-form]");
+  // ★ 배선은 한 번, 전략 목록은 매번. 순서가 중요하다 — 아래 early return 앞이다.
+  const presets = await refreshPresets(form);
   if (form.dataset.wired) return;
   form.dataset.wired = "1";
 
-  const presets = await api("/api/presets");
   fillTfSelect(form.elements["timeframe"], "1d");
-  form.dataset.presets = JSON.stringify(presets);
 
-  form.querySelector("[data-add-ticker]").onclick = () => addTickerRow(form, presets);
-  addTickerRow(form, presets);   // 티커 없는 그룹은 저장되지 않는다 — 한 줄은 띄워 둔다
+  form.querySelector("[data-add-ticker]").onclick = () => addTickerRow(form);
+  addTickerRow(form);   // 티커 없는 그룹은 저장되지 않는다 — 한 줄은 띄워 둔다
 
   // 기존 그룹을 폼에 불러오기. 수정이 "지우고 다시 쓰기"가 되면 티커별 설정을
   // 매번 전부 다시 입력해야 한다.
@@ -755,7 +794,7 @@ async function wireGroupForm(env) {
       form.elements["end"].value = tickers[0].end || "";
     }
     form.querySelector("[data-tickers]").innerHTML = "";
-    (tickers.length ? tickers : [null]).forEach(t => addTickerRow(form, presets, t));
+    (tickers.length ? tickers : [null]).forEach(t => addTickerRow(form, t));
     form.closest("details").open = true;
   };
 
@@ -793,8 +832,9 @@ let TICKER_LIST_SEQ = 0;
 
 function tickerRow(presets) {
   const listId = `tsym-${++TICKER_LIST_SEQ}`;
-  const opts = presets.map(p =>
-    `<option value="${esc(p.name)}">${esc(p.label || p.name)}</option>`).join("");
+  // 전략이 하나도 없을 때 빈 상자만 두면 "고장났나"가 된다. 어디서 만드는지 적는다.
+  const opts = presetOptions(presets) ||
+    '<option disabled>전략이 없다 — "전략 만들기" 탭에서 먼저 만들 것</option>';
   const scale = (kind) => `<label>${kind === "entry" ? "매수" : "매도"} 회차
       <input data-t="${kind}_count" value="1" size="2"></label>
     <label>트리거 <select data-t="${kind}_trigger">
@@ -807,7 +847,8 @@ function tickerRow(presets) {
     <label>티커 <input data-t="symbol" size="9" placeholder="AAPL"
       autocomplete="off" list="${listId}"></label>
     <datalist id="${listId}"></datalist>
-    <label>전략 <select data-t="presets" multiple size="2">${opts}</select></label>
+    <label>전략 <select data-t="presets" multiple size="5">${opts}</select></label>
+    <span class="sub">여러 개 고를 수 있다 (Ctrl+클릭)</span>
     <label>비율% <input data-t="weight_pct" size="4" placeholder="기본"></label>
     <label>TF <select data-t="timeframe"><option value="">기본</option></select></label>
     <label>주문유형 <select data-t="order_type">
@@ -873,9 +914,10 @@ function wireSymbolSuggest(input, list, multi) {
   };
 }
 
-function addTickerRow(form, presets, values) {
+function addTickerRow(form, values) {
   const box = form.querySelector("[data-tickers]");
-  box.insertAdjacentHTML("beforeend", tickerRow(presets));
+  // 목록은 **폼에서** 읽는다. 클로저로 붙들면 나중에 만든 전략이 새 행에도 안 뜬다.
+  box.insertAdjacentHTML("beforeend", tickerRow(presetsOf(form)));
   const row = box.lastElementChild;
   fillTfSelect(row.querySelector('[data-t="timeframe"]'), "");
   row.querySelector('[data-t="timeframe"]').insertAdjacentHTML("afterbegin",
