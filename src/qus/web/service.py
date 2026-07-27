@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -450,6 +450,204 @@ def portfolio(state_path: str | Path) -> dict[str, Any]:
         }
     finally:
         store.close()
+
+
+async def account(
+    broker: Any,  # noqa: ANN401 - 실브로커의 읽기 전용 표면 (balance_detail/cash_detail)
+    *,
+    requested_env: str,
+    kis_env: str,
+    state_path: str | Path,
+) -> dict[str, Any]:
+    """**브로커에 직접 물어본** 계좌 상태 — 예수금·보유종목·수익률.
+
+    `portfolio()` 와 나란히 있는 이유(그리고 합치지 않은 이유): `portfolio()` 는
+    "우리 엔진이 아는 상태", 이쪽은 "증권사가 아는 상태"다. 둘은 결제 시차 때문에
+    잠시 다를 수 있으므로 **한 숫자로 뭉개면 어느 쪽인지 알 수 없게 된다.**
+    대신 여기서 둘을 **대조해서** 같은지 알려준다 — 화면이 곧 reconcile 이다.
+
+    ## ★ 환경이 다르면 조회하지 않는다 ★
+
+    `.env` 의 `KIS_ENV` 가 가리키는 계좌 하나만 존재한다. paper 로 설정된 시스템의
+    실전 탭에서 조회하면 **모의 잔고가 '실전투자' 제목 아래 찍힌다.** 그 화면을
+    보고 사람이 판단하면 그게 사고다. 네트워크를 타기 전에 막는다
+    (`trading.check_gates` 의 게이트 1 과 같은 판정).
+
+    조회 실패는 예외로 올리지 않고 `available: False` + 이유로 돌려준다. 계좌
+    조회가 실패했다고 게이트·그룹·주문 폼까지 안 보이면 화면을 쓸 수 없다.
+    """
+    if requested_env not in ("paper", "live"):
+        raise ConfigError(f"env 는 paper 또는 live 여야 한다: {requested_env!r}")
+
+    empty: dict[str, Any] = {"positions": [], "cash": [], "totals": []}
+    if requested_env != kis_env:
+        return {
+            "available": False,
+            "env": requested_env,
+            "reason": (
+                f"이 시스템은 {kis_env} 로 설정돼 있다 (.env 의 KIS_ENV). "
+                f"{requested_env} 계좌는 조회하지 않는다 — 환경 전환은 .env 로만 한다"
+            ),
+            "engine": engine_view(state_path, [], compared=False),
+            **empty,
+        }
+
+    try:
+        rows = await broker.balance_detail()
+        cash_rows = await broker.cash_detail()
+    except Exception as exc:  # noqa: BLE001 - 조회 실패가 탭 전체를 죽이면 안 된다
+        log.warning("account query failed", env=requested_env, error=str(exc))
+        return {
+            "available": False,
+            "env": requested_env,
+            "reason": f"계좌 조회 실패: {exc}",
+            "engine": engine_view(state_path, [], compared=False),
+            **empty,
+        }
+
+    positions = [
+        {
+            "symbol": r.symbol,
+            "name": r.name,
+            "qty": r.qty,
+            "sellable_qty": r.sellable_qty,
+            "avg_price": r.avg_price,
+            "last_price": r.last_price,
+            "eval_amount": r.eval_amount,
+            "pnl_amount": r.pnl_amount,
+            "pnl_pct": r.pnl_pct,
+            "currency": r.currency,
+            "exchange": r.exchange,
+        }
+        for r in rows
+    ]
+    return {
+        "available": True,
+        "env": requested_env,
+        "as_of": rows[0].as_of if rows else None,
+        "cash": _cash_view(cash_rows),
+        "positions": positions,
+        "totals": _totals(rows),
+        "engine": engine_view(state_path, rows),
+    }
+
+
+#: 이 시스템의 기준 통화. 0 이어도 화면에서 지우지 않는다 (US 전용, SPEC §1).
+_BASE_CURRENCY = "USD"
+
+
+def _cash_view(cash_rows: list[Any]) -> list[dict[str, Any]]:
+    """통화별 현금. **잔액이 0 인 다른 통화는 숨긴다.**
+
+    실측(2026-07-27): KIS 모의는 CNY·HKD·JPY·VND 를 전부 0 으로 채워 보낸다.
+    미국 주식 전용 시스템에서 0 인 통화 네 줄은 USD 를 찾기 어렵게만 만든다.
+
+    **USD 는 0 이어도 남긴다** — 이 계좌는 원화 통합증거금이라 외화예수금이 실제로
+    0 이고(KIS_NOTES §5), 그때 칸이 통째로 사라지면 정상인지 고장인지 알 수 없다.
+    0 이 아닌 통화도 남긴다: 실제 돈이 있는데 안 보이면 안 된다.
+    """
+    return [
+        {
+            "currency": c.currency,
+            "deposit": c.deposit,
+            "available": c.available,
+            "withdrawable": c.withdrawable,
+            "exchange_rate": c.exchange_rate,
+        }
+        for c in cash_rows
+        if c.currency == _BASE_CURRENCY or c.deposit or c.available or c.withdrawable
+    ]
+
+
+def _totals(rows: list[Any]) -> list[dict[str, Any]]:
+    """통화별 합계. **통화를 섞어 더하지 않는다** — USD 와 KRW 를 합치면 무의미하다.
+
+    총수익률은 KIS 가 주지 않으므로(계좌합계 `output3` 는 모의 미지원, §17) 여기서
+    `평가손익 / 매입금액` 으로 계산한다. **매입금액이 0 이면 `None`** 이다 —
+    모르는 값을 0% 로 찍으면 손실이 안 보인다.
+
+    자릿수는 **KIS 가 주는 종목별 수익률과 같은 두 자리**로 맞춘다. 나눗셈을 그대로
+    두면 `1.423722780438760280516820393` 이 찍히고(실측 2026-07-27), 한 화면에서
+    자릿수가 다르면 어느 쪽이 우리 계산값인지 헷갈린다.
+    """
+    by_currency: dict[str, dict[str, Decimal]] = {}
+    for r in rows:
+        agg = by_currency.setdefault(
+            r.currency, {"eval_amount": Decimal(0), "pnl_amount": Decimal(0), "cost": Decimal(0)}
+        )
+        agg["eval_amount"] += r.eval_amount
+        agg["pnl_amount"] += r.pnl_amount
+        agg["cost"] += r.qty * r.avg_price
+
+    out: list[dict[str, Any]] = []
+    for currency, agg in sorted(by_currency.items()):
+        cost = agg["cost"]
+        out.append(
+            {
+                "currency": currency,
+                "eval_amount": agg["eval_amount"],
+                "pnl_amount": agg["pnl_amount"],
+                "cost_amount": cost,
+                "pnl_pct": (
+                    (agg["pnl_amount"] / cost * 100).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    if cost
+                    else None
+                ),
+            }
+        )
+    return out
+
+
+def engine_view(
+    state_path: str | Path, rows: list[Any], *, compared: bool = True
+) -> dict[str, Any]:
+    """엔진 스냅샷과 브로커 잔고를 대조한다 (세션의 `reconcile_positions` 와 같은 기준).
+
+    **수량만 비교한다.** 평단은 KIS 와 로컬 계산이 갈릴 수 있어 대조 기준이 아니다.
+    스냅샷이 없으면(세션을 한 번도 안 돌림) 불일치가 아니라 `matches: None` 이다 —
+    아직 비교할 것이 없는 상태를 경고로 띄우면 늑대소년이 된다.
+
+    ★ `compared=False` 는 **브로커에 묻지 않았다**는 뜻이다(환경 불일치·조회 실패).
+    그때도 `matches: None` 이다. 실측 버그: 실전 탭에서 조회를 안 했는데 빈 `rows`
+    와 빈 스냅샷이 공허하게 같아서 "엔진 = 증권사 잔고 일치"가 찍혔다. 비교한 적이
+    없으면 판정도 없어야 한다 — 없는 근거로 안심시키는 화면이 가장 위험하다.
+    """
+    snapshot = portfolio(state_path)
+    if not snapshot.get("snapshot"):
+        return {"snapshot": False, "matches": None, "diff": [], "cash_usd": None}
+    if not compared:
+        return {
+            "snapshot": True,
+            "matches": None,
+            "diff": [],
+            "cash_usd": snapshot.get("cash_usd"),
+            "realized_pnl": snapshot.get("realized_pnl"),
+        }
+
+    engine_qty = {str(p["symbol"]): _as_decimal(p["qty"]) for p in snapshot.get("positions", [])}
+    broker_qty = {r.symbol: r.qty for r in rows}
+    diff = [
+        {
+            "symbol": symbol,
+            "broker_qty": broker_qty.get(symbol, Decimal(0)),
+            "engine_qty": engine_qty.get(symbol, Decimal(0)),
+        }
+        for symbol in sorted(set(engine_qty) | set(broker_qty))
+        if broker_qty.get(symbol, Decimal(0)) != engine_qty.get(symbol, Decimal(0))
+    ]
+    return {
+        "snapshot": True,
+        "matches": not diff,
+        "diff": diff,
+        "cash_usd": snapshot.get("cash_usd"),
+        "realized_pnl": snapshot.get("realized_pnl"),
+    }
+
+
+def _as_decimal(value: object) -> Decimal:
+    return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
 def orders(state_path: str | Path) -> dict[str, Any]:

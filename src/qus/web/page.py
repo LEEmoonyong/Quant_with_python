@@ -12,6 +12,18 @@
 (`[tool.hatch.build]`)까지 건드려야 한다. 화면 한 장에 그만한 값이 없다.
 """
 
+#: 계좌 블록(예수금·보유종목·수익률). 실전·모의가 같은 것을 쓴다.
+#:
+#: `{ENV}` 는 `paper`/`live` 로 치환된다. 두 벌로 두면 한쪽만 고쳐져 "모의에서는
+#: 보이는데 실전에서는 안 보이는" 칸이 생긴다.
+ACCOUNT_BLOCK = """      <h2>계좌
+        <button data-account-refresh="{ENV}" class="mini">새로고침</button></h2>
+      <div id="{ENV}-account"></div>
+      <h2>보유 종목</h2>
+      <div class="sub">증권사(KIS)가 알려주는 잔고다. 평가손익·수익률은 KIS 가 계산한 값을
+        그대로 보여준다 — 우리가 다시 계산하면 환율·수수료 처리가 달라 계좌와 어긋난다.</div>
+      <div id="{ENV}-positions"></div>"""
+
 #: 그룹 만들기/수정 폼. **실전·모의 두 탭이 같은 것을 쓴다** — 두 벌로 두면
 #: 한쪽만 고쳐져 탭에 따라 다른 설정을 저장하게 된다.
 #:
@@ -80,6 +92,12 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   .ok   { color: #197d19; font-weight: bold; }
   .warn { color: #b06000; font-weight: bold; }
   .bad  { color: #c02020; font-weight: bold; }
+  /* 손익 색. 한국 관행대로 이익이 빨강, 손실이 파랑이다 — 계좌 화면(HTS)과
+     반대로 칠하면 사람이 손실을 이익으로 읽는다. */
+  .up   { color: #c02020; }
+  .down { color: #1a56c0; }
+  tr.total td { border-top: 2px solid #8888; font-weight: bold; }
+  button.mini { font-size: 11px; padding: 1px 6px; margin-left: 6px; cursor: pointer; }
   form { font-size: 12px; margin-bottom: 10px; }
   label { display: inline-block; margin: 0 10px 6px 0; }
   input, select { font-family: inherit; font-size: 12px; padding: 2px 4px; }
@@ -116,8 +134,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <div id="live-gate"></div>
   <div class="cols">
     <div>
-      <h2>계좌</h2><div id="live-account" class="kv"></div>
-      <h2>포트폴리오</h2><div id="live-positions"></div>
+{ACCOUNT_BLOCK_LIVE}
     </div>
     <div>
       <h2>주문</h2>
@@ -143,8 +160,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <div id="paper-gate"></div>
   <div class="cols">
     <div>
-      <h2>계좌</h2><div id="paper-account" class="kv"></div>
-      <h2>포트폴리오</h2><div id="paper-positions"></div>
+{ACCOUNT_BLOCK_PAPER}
     </div>
     <div>
       <h2>주문</h2>
@@ -382,6 +398,12 @@ document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   load(b.dataset.tab);
 });
 
+// 계좌 새로고침 — 탭 전체를 다시 그리지 않는다. 계좌만 KIS 를 타므로 나머지를
+// 같이 새로 그리면 느리기만 하다.
+document.querySelectorAll("[data-account-refresh]").forEach(b => {
+  b.onclick = () => loadAccount(b.dataset.accountRefresh).catch(() => {});
+});
+
 // -- 상태 배너 -------------------------------------------------------
 async function loadOverview() {
   const d = await api("/api/overview");
@@ -444,6 +466,129 @@ function orderForm(env, canOrder) {
   <div data-confirm="${env}"></div>`;
 }
 
+// -- 계좌 (예수금 · 보유종목 · 수익률) --------------------------------
+// 서버가 보내는 돈은 전부 **문자열**이다 (Decimal 을 float 로 바꾸지 않는다, D-007).
+// 그래서 색을 정할 때만 Number 로 바꾸고, 화면에 찍는 것은 받은 문자열 그대로다.
+// ==== 표시 헬퍼 시작 (테스트가 이 구간만 떼어 node 로 검증한다) ====
+// KIS 는 자릿수를 채워서 보낸다: "324.770000", "1466.30000000", "0.000000".
+// 뒤의 0 만 지운다 — **반올림하지 않는다.** 돈을 반올림해 보여주면 합계가 안 맞는
+// 화면이 된다. 정수·비숫자는 그대로 둔다.
+function trim(v) {
+  const s = String(v ?? "");
+  // 문자클래스로 쓴다 — 이 템플릿은 raw 문자열이 아니라서 `\\d` 같은 이스케이프가
+  // 파이썬 DeprecationWarning 을 낸다. `[0-9]`·`[.]` 는 백슬래시가 없다.
+  if (!/^-?[0-9]+[.][0-9]+$/.test(s)) return s;
+  return s.replace(/0+$/, "").replace(/[.]$/, "");
+}
+function pnlCls(v) {
+  const n = Number(v);
+  if (!isFinite(n) || n === 0) return "";
+  return n > 0 ? "up" : "down";
+}
+// ==== 표시 헬퍼 끝 ====
+
+function pnlCell(v, suffix) {
+  if (v === null || v === undefined) return "—";
+  return `<span class="${pnlCls(v)}">${esc(trim(v))}${suffix || ""}</span>`;
+}
+// 모의계좌가 현재가·평가금액을 채워 보내지 않을 수 있다. 0 을 그대로 찍으면
+// "가격이 0원"으로 읽히므로 모르는 값으로 표시한다. 수량·평단은 항상 온다.
+const zeroDash = (v) => (Number(v) === 0 ? "—" : esc(trim(v)));
+
+function cashBox(a) {
+  if (!a.cash || !a.cash.length) return '<div class="sub">현금 정보가 없다.</div>';
+  const table = `<table><thead><tr><th>통화</th><th>예수금</th><th>사용가능</th>
+      <th>출금가능</th><th>환율</th></tr></thead><tbody>` +
+    a.cash.map(c => `<tr><td>${esc(c.currency)}</td>
+      <td class="num">${esc(trim(c.deposit))}</td>
+      <td class="num">${esc(trim(c.available))}</td>
+      <td class="num">${esc(trim(c.withdrawable))}</td>
+      <td class="num">${esc(trim(c.exchange_rate))}</td></tr>`).join("") +
+    "</tbody></table>";
+  // 원화 통합증거금 계좌는 외화예수금이 실제로 0 이다(실측). 0 을 그냥 두면
+  // "돈이 없다"로 읽혀 주문이 안 될 거라 생각하게 된다 — 실제로는 주문된다.
+  const usd = a.cash.find(c => c.currency === "USD");
+  const zeroUsd = usd && Number(usd.deposit) === 0 && Number(usd.available) === 0;
+  const note = zeroUsd
+    ? `<div class="sub"><b>USD 가 0 이어도 주문은 될 수 있다.</b> 이 계좌가 원화
+       통합증거금이면 외화예수금은 0 이고, 주문가능금액은 원화 자산에서 환산된다
+       (KIS_NOTES §5). 여기 숫자는 <b>외화</b> 기준이다.</div>`
+    : "";
+  return table + note;
+}
+
+function engineBox(e) {
+  if (!e || !e.snapshot) {
+    return `<div class="sub">엔진 스냅샷 없음 — 아직 세션을 돌린 적이 없다.
+      위 숫자는 전부 증권사가 알려준 값이다.</div>`;
+  }
+  // ★ 조회하지 않았으면(다른 환경·조회 실패) 대조 결과가 없다. 빈 잔고와 빈
+  //   스냅샷이 공허하게 같다고 "일치"를 찍으면, 확인한 적 없는 것을 확인했다고
+  //   말하는 화면이 된다.
+  if (e.matches === null || e.matches === undefined) {
+    return `<div class="sub">엔진 스냅샷: 현금 ${esc(trim(e.cash_usd))},
+      실현손익 ${esc(trim(e.realized_pnl))} · 증권사 잔고와 대조하지 않았다.</div>`;
+  }
+  if (e.matches) {
+    return `<div class="sub"><span class="ok">일치</span>
+      엔진이 아는 보유 = 증권사 잔고 (엔진 현금 ${esc(e.cash_usd)},
+      실현손익 ${esc(e.realized_pnl)}).</div>`;
+  }
+  return `<div class="box"><b>엔진이 아는 보유와 증권사 잔고가 다르다</b>
+    <div class="sub">놀랄 일이 아닐 수 있다: 우리 전략이 사지 않은 <b>기존 보유</b>가
+      계좌에 있으면 항상 다르게 나온다. 결제 시차로도 잠시 다를 수 있다.
+      전략이 산 종목이 계속 다르면 세션 로그의
+      <code>position drift alert</code> 를 볼 것.</div>` +
+    table(e.diff, [
+      {label: "심볼", key: "symbol"},
+      {label: "증권사", key: "broker_qty", num: true},
+      {label: "엔진", key: "engine_qty", num: true}]) + "</div>";
+}
+
+function positionsBox(a) {
+  if (!a.positions.length) return '<div class="sub">보유 종목이 없다.</div>';
+  const rows = a.positions.map(p => `<tr>
+    <td>${esc(p.symbol)}</td><td>${esc(p.name)}</td>
+    <td class="num">${esc(trim(p.qty))}</td>
+    <td class="num">${esc(trim(p.avg_price))}</td>
+    <td class="num">${zeroDash(p.last_price)}</td>
+    <td class="num">${zeroDash(p.eval_amount)}</td>
+    <td class="num">${pnlCell(p.pnl_amount)}</td>
+    <td class="num">${pnlCell(p.pnl_pct, "%")}</td></tr>`).join("");
+  const totals = (a.totals || []).map(t => `<tr class="total">
+    <td colspan="5">합계 (${esc(t.currency)}) · 매입 ${esc(trim(t.cost_amount))}</td>
+    <td class="num">${esc(trim(t.eval_amount))}</td>
+    <td class="num">${pnlCell(t.pnl_amount)}</td>
+    <td class="num">${pnlCell(t.pnl_pct, "%")}</td></tr>`).join("");
+  return `<table><thead><tr><th>심볼</th><th>종목명</th><th>수량</th><th>평단</th>
+      <th>현재가</th><th>평가금액</th><th>평가손익</th><th>수익률</th></tr></thead>
+    <tbody>${rows}${totals}</tbody></table>`;
+}
+
+async function loadAccount(env) {
+  const box = $(`${env}-account`);
+  const held = $(`${env}-positions`);
+  box.innerHTML = '<div class="sub">계좌 조회 중…</div>';
+  let a;
+  try {
+    a = await api(`/api/account?env=${encodeURIComponent(env)}`);
+  } catch (err) {
+    box.innerHTML = `<div class="err">계좌 조회 실패: ${esc(err.message)}</div>`;
+    held.innerHTML = "";
+    return;
+  }
+  if (!a.available) {
+    box.innerHTML = `<div class="sub">${esc(a.reason)}</div>` + engineBox(a.engine);
+    held.innerHTML = '<div class="sub">조회하지 않았다.</div>';
+    return;
+  }
+  box.innerHTML = cashBox(a) +
+    `<div class="sub"><b>예수금</b>은 계좌에 있는 돈, <b>사용가능</b>은 지금 주문에
+      쓸 수 있는 돈이다. 미결제 매수가 있으면 둘이 갈린다.
+      조회시각 ${esc(a.as_of || "방금")}</div>` + engineBox(a.engine);
+  held.innerHTML = positionsBox(a);
+}
+
 async function loadTradeTab(env) {
   const d = OVERVIEW || (await loadOverview());
   const g = d.gates;
@@ -452,15 +597,9 @@ async function loadTradeTab(env) {
   $(`${env}-order`).innerHTML = orderForm(env, gate.canOrder);
   wireOrderForm(env);
 
-  const p = await api("/api/portfolio");
-  kv($(`${env}-account`), {
-    "환경": g.kis_env, "스냅샷 있음": p.snapshot ?? false,
-    "현금(USD)": p.cash_usd, "실현손익": p.realized_pnl,
-    "주문당 한도": "config/settings.yaml 의 risk.max_order_notional_usd",
-  });
-  $(`${env}-positions`).innerHTML = table(p.positions, [
-    {label: "심볼", key: "symbol"}, {label: "수량", key: "qty", num: true},
-    {label: "평단", key: "avg_price", num: true}, {label: "진입", key: "opened_at"}]);
+  // 계좌는 KIS 에 물어보므로 느리다. **탭을 막지 않는다** — 나머지를 먼저 그리고
+  // 도착하면 채운다. 실패해도 게이트·그룹·주문 폼은 그대로 보여야 한다.
+  loadAccount(env).catch(() => {});
 
   await loadGroups(env);
 
@@ -1442,4 +1581,8 @@ setInterval(() => loadOverview().catch(() => {}), 15000);
 
 #: `.format()` 이 아니라 `replace` 로 끼운다 — 본문의 JS 가 `${...}` 템플릿 리터럴과
 #: `{c}` 같은 중괄호를 잔뜩 쓰므로 포맷 문자열로 다루면 전부 깨진다.
-PAGE_HTML = _PAGE_TEMPLATE.replace("{GROUP_FORM}", GROUP_FORM)
+PAGE_HTML = (
+    _PAGE_TEMPLATE.replace("{GROUP_FORM}", GROUP_FORM)
+    .replace("{ACCOUNT_BLOCK_LIVE}", ACCOUNT_BLOCK.replace("{ENV}", "live"))
+    .replace("{ACCOUNT_BLOCK_PAPER}", ACCOUNT_BLOCK.replace("{ENV}", "paper"))
+)

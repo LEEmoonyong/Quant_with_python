@@ -273,6 +273,70 @@ def test_decode_balance_propagates_failure() -> None:
 
 
 # ----------------------------------------------------------------------
+# 잔고 → BalanceRow (§13) — 화면용 상세. Position 은 엔진용이라 수량·평단만 담는다.
+# ----------------------------------------------------------------------
+def _balance_detail_resp() -> dict[str, object]:
+    """§13 output1 의 손익 필드까지 채운 응답."""
+    resp = _balance_resp()
+    rows = resp["output1"]
+    assert isinstance(rows, list)
+    rows[0].update(
+        {
+            "ovrs_stck_evlu_amt": "791913.60",
+            "frcr_evlu_pfls_amt": "-3547466.51",
+            "evlu_pfls_rt": "-81.75",
+        }
+    )
+    return resp
+
+
+def test_decode_balance_detail_종목별_수익률까지_읽는다() -> None:
+    rows = codec.decode_balance_detail(_balance_detail_resp(), as_of=AS_OF)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.symbol == "TSLA"
+    assert row.name == "테슬라"
+    assert row.qty == Decimal("744")
+    assert row.avg_price == Decimal("5832.2148")
+    assert row.last_price == Decimal("1064.400000")
+    assert row.eval_amount == Decimal("791913.60")
+    assert row.pnl_amount == Decimal("-3547466.51")
+    assert row.pnl_pct == Decimal("-81.75")
+    assert row.currency == "USD"
+    assert row.exchange == "NASD"
+    assert row.as_of == AS_OF
+
+
+def test_decode_balance_detail_는_빈_슬롯을_건너뛴다() -> None:
+    rows = codec.decode_balance_detail(_balance_detail_resp(), as_of=AS_OF)
+    assert all(r.qty > 0 for r in rows)
+
+
+def test_decode_balance_detail_는_없는_손익필드를_0으로_둔다() -> None:
+    """모의가 현재가·평가손익을 안 채워 보낼 수 있다. 그래도 보유수량은 보여야 한다."""
+    rows = codec.decode_balance_detail(_balance_resp(), as_of=AS_OF)
+    assert len(rows) == 1
+    assert rows[0].qty == Decimal("744")
+    assert rows[0].eval_amount == Decimal(0)
+    assert rows[0].pnl_pct == Decimal(0)
+
+
+def test_decode_balance_detail_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_balance_detail({"rt_cd": "1", "msg_cd": "E", "msg1": "f"}, as_of=AS_OF)
+
+
+def test_decode_balance_와_detail_은_같은_종목을_본다() -> None:
+    """★ 두 디코더가 갈리면 화면과 엔진이 다른 보유를 본다."""
+    resp = _balance_detail_resp()
+    positions = codec.decode_balance(resp, as_of=AS_OF)
+    rows = codec.decode_balance_detail(resp, as_of=AS_OF)
+    assert [p.symbol for p in positions] == [r.symbol for r in rows]
+    assert [p.qty for p in positions] == [r.qty for r in rows]
+    assert [p.avg_price for p in positions] == [r.avg_price for r in rows]
+
+
+# ----------------------------------------------------------------------
 # 체결내역 → ExecutionRecord (§14)
 # ----------------------------------------------------------------------
 def test_decode_executions() -> None:
@@ -380,6 +444,67 @@ def test_decode_cash_empty() -> None:
 def test_decode_cash_propagates_failure() -> None:
     with pytest.raises(BrokerError):
         codec.decode_cash({"rt_cd": "1", "msg_cd": "E", "msg1": "f"})
+
+
+# ----------------------------------------------------------------------
+# 현금 → CurrencyCash (§17-A output2) — 예수금·사용가능·출금가능을 구분해 보여준다
+# ----------------------------------------------------------------------
+def _present_balance_resp() -> dict[str, object]:
+    return {
+        "rt_cd": "0",
+        "msg_cd": "x",
+        "msg1": "y",
+        "output2": [
+            {
+                "crcy_cd": "USD",
+                "frcr_dncl_amt_2": "1000.00",
+                "frcr_use_psbl_amt": "980.50",
+                "frcr_drwg_psbl_amt_1": "900.00",
+                "frst_bltn_exrt": "1469.40",
+            },
+            {
+                "crcy_cd": "KRW",
+                "frcr_dncl_amt_2": "5000000",
+                "frcr_use_psbl_amt": "4900000",
+                "frcr_drwg_psbl_amt_1": "4900000",
+                "frst_bltn_exrt": "1",
+            },
+        ],
+    }
+
+
+def test_decode_cash_detail_은_예수금과_사용가능을_구분한다() -> None:
+    """★ 이 둘은 다른 값이다. 하나로 뭉치면 화면의 '예수금'이 무엇인지 알 수 없다."""
+    rows = codec.decode_cash_detail(_present_balance_resp())
+    assert [r.currency for r in rows] == ["USD", "KRW"]
+    usd = rows[0]
+    assert usd.deposit == Decimal("1000.00")
+    assert usd.available == Decimal("980.50")
+    assert usd.withdrawable == Decimal("900.00")
+    assert usd.exchange_rate == Decimal("1469.40")
+
+
+def test_decode_cash_detail_의_사용가능은_decode_cash_와_같다() -> None:
+    """`cash()` 가 쓰는 값과 화면이 쓰는 값이 갈리면 안 된다 (§17)."""
+    resp = _present_balance_resp()
+    detail = {r.currency: r.available for r in codec.decode_cash_detail(resp)}
+    assert detail == codec.decode_cash(resp)
+
+
+def test_decode_cash_detail_empty() -> None:
+    assert codec.decode_cash_detail({"rt_cd": "0", "msg_cd": "x", "msg1": "y"}) == []
+
+
+def test_decode_cash_detail_은_없는_필드를_0으로_둔다() -> None:
+    resp = {"rt_cd": "0", "msg_cd": "x", "msg1": "y", "output2": [{"crcy_cd": "USD"}]}
+    rows = codec.decode_cash_detail(resp)
+    assert rows[0].deposit == Decimal(0)
+    assert rows[0].exchange_rate == Decimal(0)
+
+
+def test_decode_cash_detail_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_cash_detail({"rt_cd": "1", "msg_cd": "E", "msg1": "f"})
 
 
 # ----------------------------------------------------------------------

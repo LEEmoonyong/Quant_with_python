@@ -196,6 +196,23 @@ class KISBroker:
     async def cash(self) -> dict[str, Decimal]:
         return await self._rest.cash()
 
+    # ------------------------------------------------------------------
+    # 계좌 조회 (대시보드 계좌 탭) — BrokerPort 밖의 **읽기 전용** 표면
+    # ------------------------------------------------------------------
+    # `BrokerPort`(core)에 넣지 않는 이유: 엔진은 수량·평단(`positions`)과 현금
+    # (`cash`)이면 충분하고, 수익률·예수금은 **사람이 보는 화면**에만 필요하다.
+    # 포트를 넓히면 백테스트의 가짜 브로커까지 계좌 화면용 필드를 구현해야 한다.
+    #
+    # ★ 조회는 주문 상태 기계를 건드리지 않는다. 특히 UNKNOWN 차단을 풀지 않는다
+    # (ARCHITECTURE §7) — 계좌를 새로고침했다고 막힌 심볼이 열리면 안 된다.
+    async def balance_detail(self) -> list[codec.BalanceRow]:
+        """보유 종목 + 평가손익·수익률 (§13). 화면용."""
+        return await self._rest.balance_detail()
+
+    async def cash_detail(self) -> list[codec.CurrencyCash]:
+        """통화별 예수금·사용가능·출금가능·환율 (§17-A). 화면용."""
+        return await self._rest.cash_detail()
+
     def on_fill(self, handler: Callable[[Fill], Awaitable[None]]) -> None:
         self._fill_handlers.append(handler)
 

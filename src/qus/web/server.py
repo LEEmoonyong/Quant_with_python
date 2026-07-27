@@ -15,6 +15,7 @@ GET  /api/exchanges     심볼→거래소 매핑
 GET  /api/universe      유니버스 그룹
 GET  /api/data          저장된 봉
 GET  /api/portfolio     엔진 스냅샷(포지션·현금)
+GET  /api/account       ★ KIS 계좌 조회 — 예수금·보유종목·수익률 (읽기 전용)
 GET  /api/orders        미체결·UNKNOWN 주문
 GET  /api/fills         체결 기록
 GET  /api/reports       리포트 목록
@@ -275,6 +276,44 @@ class DashboardServer:
         # 동시에 두 주문이 들어와도 상태저장소가 겹치지 않게 직렬화한다.
         with self._broker_lock, self._broker_factory() as broker:
             yield broker
+
+    async def account(self, env: str) -> dict[str, Any]:
+        """계좌 조회 — 예수금·보유종목·수익률. **읽기 전용이고 주문 경로가 아니다.**
+
+        브로커를 여는 것은 주문과 같지만(같은 컨텍스트 매니저), 부르는 것은
+        조회 메서드뿐이다. 환경 불일치 판정은 `service.account` 가 하며
+        **브로커를 열기 전에** 걸러 낸다 — 잘못된 계좌는 토큰조차 발급하지 않는다.
+
+        브로커가 배선돼 있지 않으면(테스트·읽기전용 대시보드) 예외 대신 이유를
+        담아 돌려준다. 계좌를 못 본다고 탭 전체가 비면 게이트도 그룹도 안 보인다.
+        """
+        if env != self.secrets.kis_env:
+            # 네트워크·브로커 없이 곧바로 거절. service 와 같은 판정이지만,
+            # 여기서 먼저 걸러야 **브로커를 아예 만들지 않는다**.
+            return await service.account(
+                None,
+                requested_env=env,
+                kis_env=self.secrets.kis_env,
+                state_path=self.secrets.state_db_path,
+            )
+        try:
+            with self.broker() as broker:
+                return await service.account(
+                    broker,
+                    requested_env=env,
+                    kis_env=self.secrets.kis_env,
+                    state_path=self.secrets.state_db_path,
+                )
+        except QusError as exc:
+            return {
+                "available": False,
+                "env": env,
+                "reason": str(exc),
+                "positions": [],
+                "cash": [],
+                "totals": [],
+                "engine": service.engine_view(self.secrets.state_db_path, [], compared=False),
+            }
 
     async def order_submit(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.broker() as broker:
@@ -620,6 +659,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(service.stored_data(dash.secrets.data_dir))
         elif route == "/api/portfolio":
             self._json(service.portfolio(dash.secrets.state_db_path))
+        elif route == "/api/account":
+            # 브로커가 async 라 이 요청에서만 이벤트 루프를 띄운다
+            # (`/api/order/submit` 과 같은 이유). 요청당 한 스레드라 겹치지 않는다.
+            env = (query.get("env") or [dash.secrets.kis_env])[0]
+            self._json(asyncio.run(dash.account(env)))
         elif route == "/api/orders":
             self._json(service.orders(dash.secrets.state_db_path))
         elif route == "/api/fills":

@@ -34,6 +34,10 @@ class FakeRest:
         self._positions: list[Position] = []
         self._cash: dict[str, Decimal] = {}
         self._executions: list[codec.ExecutionRecord] = []
+        self._balance_detail: list[codec.BalanceRow] = []
+        self._cash_detail: list[codec.CurrencyCash] = []
+        self.balance_detail_calls = 0
+        self.cash_detail_calls = 0
 
     async def submit(self, order: Order, *, exchange: codec.UsExchange) -> Order:
         self.submit_calls.append(order)
@@ -52,6 +56,14 @@ class FakeRest:
 
     async def executions(self, *, start: date, end: date) -> list[codec.ExecutionRecord]:
         return list(self._executions)
+
+    async def balance_detail(self) -> list[codec.BalanceRow]:
+        self.balance_detail_calls += 1
+        return list(self._balance_detail)
+
+    async def cash_detail(self) -> list[codec.CurrencyCash]:
+        self.cash_detail_calls += 1
+        return list(self._cash_detail)
 
 
 @pytest.fixture
@@ -389,3 +401,71 @@ async def test_resolve_exchange_를_안_주면_주문을_거부한다(state: Sql
     )  # resolve_exchange 없음
     with pytest.raises(ConfigError, match="resolve_exchange"):
         await broker.submit(make_order())
+
+
+# ----------------------------------------------------------------------
+# 계좌 조회 (대시보드 계좌 탭) — 읽기 전용. 주문 상태 기계를 건드리지 않는다.
+# ----------------------------------------------------------------------
+def _balance_row(symbol: str, pct: str) -> codec.BalanceRow:
+    return codec.BalanceRow(
+        symbol=symbol,
+        name=symbol,
+        qty=Decimal(10),
+        sellable_qty=Decimal(10),
+        avg_price=Decimal(100),
+        last_price=Decimal(120),
+        eval_amount=Decimal(1200),
+        pnl_amount=Decimal(200),
+        pnl_pct=Decimal(pct),
+        currency="USD",
+        exchange="NASD",
+        as_of=NOW,
+    )
+
+
+async def test_balance_detail_은_rest_에_위임한다(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest._balance_detail = [_balance_row("AAPL", "20.00")]
+    broker, _ = make_broker(state, rest)
+
+    rows = await broker.balance_detail()
+
+    assert [r.symbol for r in rows] == ["AAPL"]
+    assert rows[0].pnl_pct == Decimal("20.00")
+    assert rest.balance_detail_calls == 1
+
+
+async def test_cash_detail_은_rest_에_위임한다(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    rest._cash_detail = [
+        codec.CurrencyCash(
+            currency="USD",
+            deposit=Decimal("1000"),
+            available=Decimal("900"),
+            withdrawable=Decimal("800"),
+            exchange_rate=Decimal("1469.4"),
+        )
+    ]
+    broker, _ = make_broker(state, rest)
+
+    rows = await broker.cash_detail()
+
+    assert rows[0].deposit == Decimal("1000")
+    assert rest.cash_detail_calls == 1
+
+
+async def test_계좌_조회는_주문_상태를_바꾸지_않는다(state: SqliteStateStore) -> None:
+    """★ 조회가 UNKNOWN 차단을 풀어 버리면 중복 체결로 간다 (ARCHITECTURE §7)."""
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("timeout")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1"))
+    assert (await broker.get_order("c1")).status is OrderStatus.UNKNOWN
+
+    await broker.balance_detail()
+    await broker.cash_detail()
+
+    assert (await broker.get_order("c1")).status is OrderStatus.UNKNOWN
+    with pytest.raises(BrokerError, match="UNKNOWN"):
+        await broker.submit(make_order(cid="c2"))

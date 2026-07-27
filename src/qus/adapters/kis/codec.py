@@ -298,6 +298,85 @@ def decode_balance(resp: dict[str, object], *, as_of: datetime) -> list[Position
     return positions
 
 
+@dataclass(frozen=True, slots=True)
+class BalanceRow:
+    """잔고 한 종목의 **화면용** 상세 (§13 output1).
+
+    `Position`(도메인)과 나란히 두는 이유: 엔진은 수량·평단만 있으면 되고, 그
+    이상을 도메인에 넣으면 백테스트에도 없는 필드를 core 가 들고 다니게 된다.
+    수익률·평가금액은 **계좌를 보는 사람**에게만 필요하므로 어댑터 소유다
+    (`ExecutionRecord` 와 같은 취지).
+
+    ★ 손익은 **KIS 가 준 값을 그대로** 싣는다. 현재가와 평단으로 우리가 다시
+    계산하면 환율·수수료 처리가 달라 계좌 화면과 어긋난다. 계좌의 기준은 KIS 다.
+    """
+
+    symbol: str
+    name: str
+    qty: Decimal
+    sellable_qty: Decimal
+    avg_price: Decimal
+    last_price: Decimal
+    eval_amount: Decimal
+    pnl_amount: Decimal
+    pnl_pct: Decimal  # 화면에 찍히는 최종 손익이라 Decimal (results.total_return_pct 와 같은 이유)
+    currency: str
+    exchange: str
+    as_of: datetime
+
+
+def decode_balance_detail(resp: dict[str, object], *, as_of: datetime) -> list[BalanceRow]:
+    """`/inquire-balance` 의 `output1` 을 손익까지 담아 디코딩한다 (§13).
+
+    `decode_balance` 와 **같은 행·같은 건너뛰기 규칙**을 쓴다. 두 디코더가 갈리면
+    엔진이 보는 보유와 화면이 보는 보유가 달라진다.
+
+    현재가·평가금액·평가손익 필드가 없거나 비어 있으면 0 으로 둔다 — 모의가
+    채워 보내는지는 실측 전까지 확정이 아니고, 그렇다고 보유수량까지 못 보여줄
+    이유는 없다. 0 을 "모름"으로 표시하는 것은 화면의 몫이다.
+    """
+    check_rt_cd(resp)
+    rows = resp.get("output1")
+    if not isinstance(rows, list):
+        return []
+    out: list[BalanceRow] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("ovrs_pdno", "")).strip()
+        qty = _decimal(row.get("ovrs_cblc_qty", "0"), "ovrs_cblc_qty")
+        if not symbol or qty == 0:
+            continue  # 빈 슬롯 — decode_balance 와 같은 규칙
+        out.append(
+            BalanceRow(
+                symbol=symbol,
+                name=str(row.get("ovrs_item_name", "")).strip(),
+                qty=qty,
+                sellable_qty=_optional_decimal(row.get("ord_psbl_qty"), "ord_psbl_qty"),
+                avg_price=_decimal(row.get("pchs_avg_pric", "0"), "pchs_avg_pric"),
+                last_price=_optional_decimal(row.get("now_pric2"), "now_pric2"),
+                eval_amount=_optional_decimal(row.get("ovrs_stck_evlu_amt"), "ovrs_stck_evlu_amt"),
+                pnl_amount=_optional_decimal(row.get("frcr_evlu_pfls_amt"), "frcr_evlu_pfls_amt"),
+                pnl_pct=_optional_decimal(row.get("evlu_pfls_rt"), "evlu_pfls_rt"),
+                currency=str(row.get("tr_crcy_cd", "")).strip(),
+                exchange=str(row.get("ovrs_excg_cd", "")).strip(),
+                as_of=as_of,
+            )
+        )
+    return out
+
+
+def _optional_decimal(value: object, field: str) -> Decimal:
+    """없거나 빈 문자열이면 0, 있으면 `_decimal`.
+
+    조회 전용 표시 필드에만 쓴다. **수량·평단처럼 주문에 쓰이는 값에는 쓰지 않는다** —
+    거기서 조용한 0 은 곧 잘못된 주문이다.
+    """
+    if value is None or str(value).strip() == "":
+        return Decimal(0)
+    return _decimal(value, field)
+
+
 # ----------------------------------------------------------------------
 # 주문체결내역 → ExecutionRecord (§14) — reconciliation·UNKNOWN 해소용
 # ----------------------------------------------------------------------
@@ -512,6 +591,56 @@ def decode_cash(resp: dict[str, object]) -> dict[str, Decimal]:
             continue
         cash[crcy] = _decimal(row.get("frcr_use_psbl_amt", "0"), "frcr_use_psbl_amt")
     return cash
+
+
+@dataclass(frozen=True, slots=True)
+class CurrencyCash:
+    """통화 하나의 현금 상세 (§17-A `output2`).
+
+    ★ `deposit`(예수금)과 `available`(사용가능)은 **다른 값**이다. 미결제 매수가
+    있으면 예수금은 남아 있어도 쓸 수 있는 돈은 그보다 적다. 하나로 뭉치면
+    화면의 "예수금"이 어느 쪽인지 알 수 없고, 사람이 그 숫자로 주문 크기를 정한다.
+
+    `cash()`(BrokerPort)가 쓰는 값은 `available` 이다 — 사이징의 기준은 쓸 수
+    있는 돈이지 예수금이 아니다.
+    """
+
+    currency: str
+    deposit: Decimal  # frcr_dncl_amt_2 외화예수금
+    available: Decimal  # frcr_use_psbl_amt 외화사용가능 (= cash() 가 쓰는 값)
+    withdrawable: Decimal  # frcr_drwg_psbl_amt_1 출금가능
+    exchange_rate: Decimal  # frst_bltn_exrt 최초고시환율
+
+
+def decode_cash_detail(resp: dict[str, object]) -> list[CurrencyCash]:
+    """`/inquire-present-balance` 의 `output2` 를 통화별 상세로 (§17-A).
+
+    `decode_cash` 와 **같은 행**을 읽으며, 그것이 고르는 `frcr_use_psbl_amt` 는
+    여기서 `available` 이다. 계좌합계 `output3` 는 모의 미지원이라 쓰지 않는다.
+    """
+    check_rt_cd(resp)
+    rows = resp.get("output2")
+    if not isinstance(rows, list):
+        return []
+    out: list[CurrencyCash] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        crcy = str(row.get("crcy_cd", "")).strip()
+        if not crcy:
+            continue
+        out.append(
+            CurrencyCash(
+                currency=crcy,
+                deposit=_optional_decimal(row.get("frcr_dncl_amt_2"), "frcr_dncl_amt_2"),
+                available=_optional_decimal(row.get("frcr_use_psbl_amt"), "frcr_use_psbl_amt"),
+                withdrawable=_optional_decimal(
+                    row.get("frcr_drwg_psbl_amt_1"), "frcr_drwg_psbl_amt_1"
+                ),
+                exchange_rate=_optional_decimal(row.get("frst_bltn_exrt"), "frst_bltn_exrt"),
+            )
+        )
+    return out
 
 
 # ----------------------------------------------------------------------

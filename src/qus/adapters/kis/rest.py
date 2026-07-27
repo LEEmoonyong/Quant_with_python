@@ -103,10 +103,14 @@ class KisRestClient:
     # ------------------------------------------------------------------
     # 공개 조회 API
     # ------------------------------------------------------------------
-    async def positions(
-        self, *, exchange_code: str = codec.US_ALL_EXCG, currency: str = "USD"
-    ) -> list[Position]:
-        """보유 포지션 (§13). 연속조회로 전 페이지를 모은다."""
+    def _balance_query_builder(
+        self, exchange_code: str, currency: str
+    ) -> Callable[[str, str], dict[str, str]]:
+        """잔고 조회 쿼리 빌더. `positions` 와 `balance_detail` 이 **공유**한다.
+
+        각자 만들면 언젠가 한쪽만 바뀌고, 그러면 엔진이 대조하는 보유와 화면이
+        보여주는 보유가 서로 다른 조회 결과가 된다.
+        """
 
         def build(fk: str, nk: str) -> dict[str, str]:
             return codec.balance_query(
@@ -118,12 +122,35 @@ class KisRestClient:
                 ctx_nk=nk,
             )
 
+        return build
+
+    async def positions(
+        self, *, exchange_code: str = codec.US_ALL_EXCG, currency: str = "USD"
+    ) -> list[Position]:
+        """보유 포지션 (§13). 연속조회로 전 페이지를 모은다."""
         as_of = self._now()
         return await self._paginate(
             codec.PATH_BALANCE,
             codec.balance_tr_id(self._env),
-            build,
+            self._balance_query_builder(exchange_code, currency),
             lambda resp: codec.decode_balance(resp, as_of=as_of),
+        )
+
+    async def balance_detail(
+        self, *, exchange_code: str = codec.US_ALL_EXCG, currency: str = "USD"
+    ) -> list[codec.BalanceRow]:
+        """보유 종목의 **화면용** 상세 — 현재가·평가금액·평가손익·수익률 (§13).
+
+        `positions()` 와 **같은 엔드포인트·같은 쿼리**이고 디코더만 다르다.
+        엔진은 수량·평단만 필요하므로 `positions()` 를 쓰고, 계좌 화면은 손익까지
+        필요하므로 이쪽을 쓴다.
+        """
+        as_of = self._now()
+        return await self._paginate(
+            codec.PATH_BALANCE,
+            codec.balance_tr_id(self._env),
+            self._balance_query_builder(exchange_code, currency),
+            lambda resp: codec.decode_balance_detail(resp, as_of=as_of),
         )
 
     async def executions(
@@ -172,6 +199,21 @@ class KisRestClient:
             tr_cont="",
         )
         return codec.decode_cash(resp)
+
+    async def cash_detail(self) -> list[codec.CurrencyCash]:
+        """통화별 현금 **상세** — 예수금·사용가능·출금가능·환율 (§17-A).
+
+        `cash()` 와 같은 응답을 읽으며, `cash()` 가 고르는 사용가능금액이 여기서는
+        `available` 이다. 화면은 예수금과 사용가능을 나눠 보여줘야 한다 — 미결제
+        매수가 있으면 두 값이 갈리고, 사람은 그 차이를 보고 주문 크기를 정한다.
+        """
+        resp, _ = await self._get(
+            codec.PATH_PRESENT_BALANCE,
+            codec.present_balance_tr_id(self._env),
+            codec.present_balance_query(cano=self._cano, acnt_prdt_cd=self._prdt),
+            tr_cont="",
+        )
+        return codec.decode_cash_detail(resp)
 
     # ------------------------------------------------------------------
     # 주문 전송 (§12·§16) — ★ UNKNOWN 경로를 먼저 읽을 것 ★

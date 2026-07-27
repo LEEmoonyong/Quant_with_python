@@ -212,6 +212,89 @@ async def test_cash_decodes_output2() -> None:
     assert handler.requests[0].url.path == codec.PATH_PRESENT_BALANCE
 
 
+async def test_cash_detail_은_예수금까지_읽는다() -> None:
+    resp = httpx.Response(
+        200,
+        json={
+            "rt_cd": "0",
+            "msg_cd": "x",
+            "msg1": "y",
+            "output2": [
+                {
+                    "crcy_cd": "USD",
+                    "frcr_dncl_amt_2": "10000.00",
+                    "frcr_use_psbl_amt": "9999.99",
+                    "frcr_drwg_psbl_amt_1": "9000.00",
+                    "frst_bltn_exrt": "1469.40",
+                }
+            ],
+        },
+    )
+    handler = Handler(resp)
+
+    rows = await make_client(handler).cash_detail()
+
+    assert len(rows) == 1
+    assert rows[0].currency == "USD"
+    assert rows[0].deposit == Decimal("10000.00")
+    assert rows[0].available == Decimal("9999.99")
+    # 같은 엔드포인트를 쓴다 — cash() 와 다른 곳을 보면 두 숫자가 갈린다
+    assert handler.requests[0].url.path == codec.PATH_PRESENT_BALANCE
+    assert handler.requests[0].headers["tr_id"] == "VTRP6504R"
+
+
+# ----------------------------------------------------------------------
+# balance_detail — 화면용 잔고 (§13). positions() 와 같은 조회를 쓴다.
+# ----------------------------------------------------------------------
+async def test_balance_detail_은_수익률까지_읽는다() -> None:
+    row = holding("AAPL", "10", "150.5")
+    row.update(
+        {
+            "ovrs_item_name": "애플",
+            "now_pric2": "200.00",
+            "ovrs_stck_evlu_amt": "2000.00",
+            "frcr_evlu_pfls_amt": "495.00",
+            "evlu_pfls_rt": "32.89",
+        }
+    )
+    client = make_client(Handler(httpx.Response(200, json=balance_page([row]))))
+
+    rows = await client.balance_detail()
+
+    assert len(rows) == 1
+    assert rows[0].symbol == "AAPL"
+    assert rows[0].pnl_pct == Decimal("32.89")
+    assert rows[0].last_price == Decimal("200.00")
+    assert rows[0].as_of == NOW
+
+
+async def test_balance_detail_은_positions_와_같은_조회다() -> None:
+    """★ 조회가 갈리면 화면의 보유와 엔진이 대조하는 보유가 달라진다."""
+    rows = [holding("AAPL", "10", "150.5")]
+    h1 = Handler(httpx.Response(200, json=balance_page(rows)))
+    h2 = Handler(httpx.Response(200, json=balance_page(rows)))
+
+    await make_client(h1).positions()
+    await make_client(h2).balance_detail()
+
+    assert h1.requests[0].url.path == h2.requests[0].url.path
+    assert h1.requests[0].headers["tr_id"] == h2.requests[0].headers["tr_id"]
+    assert dict(h1.requests[0].url.params) == dict(h2.requests[0].url.params)
+
+
+async def test_balance_detail_paginates() -> None:
+    page1 = httpx.Response(
+        200, json=balance_page([holding("AAPL", "10", "150")], fk="FK1", nk="NK1")
+    )
+    page1.headers["tr_cont"] = "M"
+    page2 = httpx.Response(200, json=balance_page([holding("MSFT", "5", "300")]))
+    page2.headers["tr_cont"] = "D"
+
+    rows = await make_client(Handler(page1, page2)).balance_detail()
+
+    assert [r.symbol for r in rows] == ["AAPL", "MSFT"]
+
+
 # ----------------------------------------------------------------------
 # 유량 · 오류
 # ----------------------------------------------------------------------

@@ -913,3 +913,184 @@ def test_조건_한_줄이_무엇인지_화면이_말한다():
     from qus.web.page import PAGE_HTML
 
     assert "왼쪽 [연산자] 오른쪽" in PAGE_HTML
+
+
+# ----------------------------------------------------------------------
+# 계좌 탭 (예수금·보유종목·수익률) — 읽기 전용. 브로커를 열되 조회만 한다.
+# ----------------------------------------------------------------------
+def _account_broker():  # noqa: ANN202
+    """계좌 조회만 하는 가짜 브로커 세션."""
+    from contextlib import contextmanager
+    from datetime import datetime as _dt
+
+    from qus.adapters.kis import codec
+
+    opened: list[int] = []
+
+    class AccountBroker:
+        async def balance_detail(self):  # noqa: ANN202
+            return [
+                codec.BalanceRow(
+                    symbol="AAPL",
+                    name="애플",
+                    qty=Decimal("10"),
+                    sellable_qty=Decimal("10"),
+                    avg_price=Decimal("150"),
+                    last_price=Decimal("200"),
+                    eval_amount=Decimal("2000"),
+                    pnl_amount=Decimal("500"),
+                    pnl_pct=Decimal("33.33"),
+                    currency="USD",
+                    exchange="NASD",
+                    as_of=_dt(2026, 7, 24, 18, 0, tzinfo=UTC),
+                )
+            ]
+
+        async def cash_detail(self):  # noqa: ANN202
+            return [
+                codec.CurrencyCash(
+                    currency="USD",
+                    deposit=Decimal("5000.05"),
+                    available=Decimal("4800"),
+                    withdrawable=Decimal("4000"),
+                    exchange_rate=Decimal("1469.40"),
+                )
+            ]
+
+    @contextmanager
+    def session():  # noqa: ANN202
+        opened.append(1)
+        yield AccountBroker()
+
+    return session, opened
+
+
+async def test_계좌_조회가_예수금과_수익률을_돌려준다(dashboard: DashboardServer):
+    session, _ = _account_broker()
+    dashboard._broker_factory = session
+
+    result = await dashboard.account("paper")
+
+    assert result["available"] is True
+    assert result["cash"][0]["deposit"] == Decimal("5000.05")
+    assert result["positions"][0]["pnl_pct"] == Decimal("33.33")
+    assert result["totals"][0]["pnl_amount"] == Decimal("500")
+
+
+async def test_다른_환경_계좌는_브로커를_열지도_않는다(dashboard: DashboardServer):
+    """★ KIS_ENV=paper 인데 실전 탭을 열면 모의 잔고가 '실전' 제목 아래 찍힌다."""
+    session, opened = _account_broker()
+    dashboard._broker_factory = session
+
+    result = await dashboard.account("live")
+
+    assert result["available"] is False
+    assert opened == [], "브로커를 만들면 토큰까지 발급된다"
+
+
+async def test_브로커가_없으면_이유를_담아_돌려준다(dashboard: DashboardServer):
+    """계좌를 못 본다고 게이트·그룹까지 안 보이면 화면을 쓸 수 없다."""
+    result = await dashboard.account("paper")  # broker_factory 없음
+
+    assert result["available"] is False
+    assert "브로커" in result["reason"]
+    assert result["positions"] == []
+
+
+def test_계좌_API_는_브로커가_없어도_200_이다(dashboard: DashboardServer):
+    with running(dashboard) as base:
+        payload = get(f"{base}/api/account?env=paper")
+    assert payload["available"] is False
+
+
+def test_계좌_API_는_비밀을_싣지_않는다(dashboard: DashboardServer):
+    """계좌 화면은 토큰·앱키를 다루는 경로라 한 번 더 확인한다."""
+    session, _ = _account_broker()
+    dashboard._broker_factory = session
+    with (
+        running(dashboard) as base,
+        urlopen(f"{base}/api/account?env=paper", timeout=10) as res,  # noqa: S310
+    ):
+        raw = res.read().decode()
+    for secret in ("appkey", "appsecret", "authorization", "Bearer"):
+        assert secret not in raw
+
+
+def test_계좌_블록이_두_탭에_똑같이_들어간다():
+    """★ 두 벌로 두면 '모의에는 보이는데 실전에는 없는' 칸이 생긴다."""
+    from qus.web.page import PAGE_HTML
+
+    for env in ("live", "paper"):
+        assert f'data-account-refresh="{env}"' in PAGE_HTML
+        assert f'id="{env}-account"' in PAGE_HTML
+        assert f'id="{env}-positions"' in PAGE_HTML
+    # 치환이 남아 있으면 화면에 중괄호가 그대로 찍힌다
+    assert "{ACCOUNT_BLOCK" not in PAGE_HTML
+    assert "{ENV}" not in PAGE_HTML
+
+
+def test_계좌_화면이_예수금과_수익률_칸을_가진다():
+    from qus.web.page import PAGE_HTML
+
+    for header in ("예수금", "사용가능", "평가손익", "수익률", "현재가", "평단"):
+        assert header in PAGE_HTML, header
+
+
+def test_예수금과_사용가능의_차이를_화면이_설명한다():
+    """숫자 두 개를 나란히 놓고 설명이 없으면 사람이 큰 쪽으로 주문 크기를 정한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "지금 주문에" in PAGE_HTML
+    assert "미결제 매수가 있으면" in PAGE_HTML
+
+
+def test_표시_헬퍼가_실제로_동작한다():
+    """★ 돈을 화면에 찍는 로직은 정규식 하나로 망가진다.
+
+    `node --check` 는 문법만 본다. 여기서는 헬퍼 구간만 떼어 **실행**해 본다:
+    `trim` 이 뒤의 0 만 지우고 반올림하지 않는지, 손익 색이 뒤집히지 않는지.
+    실제 KIS 응답에서 온 값들을 그대로 쓴다 (실측 2026-07-27).
+    """
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node 가 없다")
+
+    from qus.web.page import PAGE_HTML
+
+    start = "// ==== 표시 헬퍼 시작"
+    end = "// ==== 표시 헬퍼 끝 ===="
+    assert start in PAGE_HTML and end in PAGE_HTML, "헬퍼 구간 표식이 사라졌다"
+    helpers = PAGE_HTML[PAGE_HTML.index(start) : PAGE_HTML.index(end)]
+
+    cases = [
+        # (입력, trim 결과, 손익 색)
+        ["324.770000", "324.77", "up"],
+        ["1466.30000000", "1466.3", "up"],
+        ["0.000000", "0", ""],
+        ["-0.010500", "-0.0105", "down"],
+        ["320.1300", "320.13", "up"],
+        ["1", "1", "up"],  # 정수는 그대로
+        ["-7.70", "-7.7", "down"],
+        ["", "", ""],  # 빈 값에도 안 죽는다
+    ]
+    script = (
+        helpers
+        + "\nconst cases = "
+        + json.dumps(cases, ensure_ascii=False)
+        + ";\n"
+        + "console.log(JSON.stringify(cases.map(c => [trim(c[0]), pnlCls(c[0])])));\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "helpers.js"
+        path.write_text(script, encoding="utf-8")
+        done = subprocess.run(  # noqa: S603 - 우리가 만든 임시 파일을 우리 node 로 실행한다
+            [node, str(path)], capture_output=True, text=True, timeout=60
+        )
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout)
+    assert got == [[c[1], c[2]] for c in cases]
