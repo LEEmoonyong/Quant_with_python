@@ -956,26 +956,44 @@ $("ch-form").onsubmit = async (e) => {
 let RULE_META = null;
 
 function operandFields(side) {
-  // 피연산자 하나: 종류 → 이름 → 인자. 종류에 따라 보이는 칸이 달라진다.
-  // TA-Lib 종류는 미설치면 아예 내놓지 않는다 — 고를 수 있는데 안 되는 것보다 낫다.
-  const ta = RULE_META.talib;
-  const taKind = ta.available ? `<option value="talib">TA-Lib 함수</option>` : "";
-  const taGroups = ta.groups.map(g => `<option>${esc(g)}</option>`).join("");
+  // 피연산자 하나: 종류 → 이름 → 인자.
+  //
+  // ★ 지표 13개와 TA-Lib 99개를 **한 목록**에 담는다. 예전에는 종류를 TA-Lib
+  // 함수로 바꿔야 99개가 나왔는데, 사용자가 그 단계를 찾지 못하면 지표가
+  // 13개뿐인 것과 같다. 있는 것을 못 찾으면 없는 것이다.
+  //
+  // 값에 종류를 접두사로 넣어(`indicator:rsi` / `talib:CCI`) 서버로 보낼 때
+  // 갈린다 — 사용자는 그 구분을 몰라도 된다.
   return `<select data-f="${side}-kind">
       <option value="indicator">지표</option>
       <option value="price">가격</option>
       <option value="const">상수</option>
-      ${taKind}
     </select>
-    <select data-f="${side}-ind">${RULE_META.indicators.map(i =>
-      `<option>${esc(i)}</option>`).join("")}</select>
+    <select data-f="${side}-ind">${indicatorOptions()}</select>
     <select data-f="${side}-price" style="display:none">${RULE_META.prices.map(p =>
       `<option>${esc(p)}</option>`).join("")}</select>
     <input data-f="${side}-const" size="6" value="0" style="display:none">
-    <select data-f="${side}-tagroup" style="display:none">${taGroups}</select>
-    <select data-f="${side}-tafn" style="display:none"></select>
     <select data-f="${side}-taout" style="display:none"></select>
     <span data-f="${side}-args"></span>`;
+}
+
+function indicatorOptions() {
+  // 그룹은 `<optgroup>` 으로 나눈다 — 112개를 평평하게 늘어놓으면 못 찾는다.
+  const ind = RULE_META.indicators;
+  let html = `<optgroup label="지표 ${ind.length}개 (numpy·TA-Lib 값 일치)">` +
+    ind.map(i => `<option value="indicator:${esc(i)}">${esc(i)}</option>`).join("") +
+    `</optgroup>`;
+  const ta = RULE_META.talib;
+  if (!ta.available) return html;
+  ta.groups.forEach(g => {
+    const fns = ta.functions.filter(f => f.group === g);
+    html += `<optgroup label="${esc(g)} — TA-Lib ${fns.length}개">` +
+      fns.map(f => {
+        const label = f.display_name ? `${f.name} · ${f.display_name}` : f.name;
+        return `<option value="talib:${esc(f.name)}">${esc(label)}</option>`;
+      }).join("") + `</optgroup>`;
+  });
+  return html;
 }
 
 function talibInfo(name) {
@@ -1002,24 +1020,22 @@ function wireCondRow(row) {
     const indSel = row.querySelector(`[data-f="${side}-ind"]`);
     const priceSel = row.querySelector(`[data-f="${side}-price"]`);
     const constIn = row.querySelector(`[data-f="${side}-const"]`);
+    const taOutSel = row.querySelector(`[data-f="${side}-taout"]`);
     const argsBox = row.querySelector(`[data-f="${side}-args"]`);
 
-    const taGroupSel = row.querySelector(`[data-f="${side}-tagroup"]`);
-    const taFnSel = row.querySelector(`[data-f="${side}-tafn"]`);
-    const taOutSel = row.querySelector(`[data-f="${side}-taout"]`);
-
-    const renderArgs = () => {
-      const names = RULE_META.indicator_args[indSel.value] || [];
-      // 인자 이름은 지표마다 다르다. 서버가 준 목록으로 칸을 만든다.
+    // 기존 13개: 인자 이름만 서버가 주므로 기본값은 여기서 정한다.
+    const renderIndicatorArgs = (name) => {
+      const names = RULE_META.indicator_args[name] || [];
+      taOutSel.style.display = "none";
       argsBox.innerHTML = names.map(n => {
         const def = n === "nbdev" ? 2 : (n === "period" ? 20 : (n === "fast" ? 12 :
           n === "slow" ? 26 : n === "signal" ? 9 : n === "fastk" ? 14 : 3));
         return ` ${esc(n)}<input data-arg="${esc(n)}" size="4" value="${def}">`;
       }).join("");
     };
-    // TA-Lib 쪽은 기본값을 추측하지 않는다. 서버 메타데이터가 실물 기본값을 준다.
-    const renderTalibArgs = () => {
-      const info = talibInfo(taFnSel.value);
+    // TA-Lib: 기본값을 추측하지 않는다. 서버 메타데이터가 실물 기본값을 준다.
+    const renderTalibArgs = (name) => {
+      const info = talibInfo(name);
       if (!info) { argsBox.innerHTML = ""; taOutSel.style.display = "none"; return; }
       // 출력이 여러 개인 함수는 성분을 골라야 한다 (MACD.macdsignal).
       taOutSel.innerHTML = info.outputs.map(o => `<option>${esc(o)}</option>`).join("");
@@ -1034,32 +1050,31 @@ function wireCondRow(row) {
         return ` ${esc(n)}<input data-arg="${esc(n)}" size="5" value="${def}">`;
       }).join("");
     };
-    const renderTalibFns = () => {
-      const list = RULE_META.talib.functions.filter(f => f.group === taGroupSel.value);
-      taFnSel.innerHTML = list.map(f =>
-        `<option value="${esc(f.name)}">${esc(f.name)}</option>`).join("");
-      renderTalibArgs();
+    const renderArgs = () => {
+      const [kind, name] = splitPick(indSel.value);
+      if (kind === "talib") renderTalibArgs(name);
+      else renderIndicatorArgs(name);
     };
     const sync = () => {
       const k = kindSel.value;
-      const isTa = k === "talib";
       indSel.style.display = k === "indicator" ? "" : "none";
-      argsBox.style.display = (k === "indicator" || isTa) ? "" : "none";
+      argsBox.style.display = k === "indicator" ? "" : "none";
       priceSel.style.display = k === "price" ? "" : "none";
       constIn.style.display = k === "const" ? "" : "none";
-      taGroupSel.style.display = isTa ? "" : "none";
-      taFnSel.style.display = isTa ? "" : "none";
-      if (!isTa) taOutSel.style.display = "none";
       if (k === "indicator") renderArgs();
-      else if (isTa) renderTalibFns();
+      else taOutSel.style.display = "none";
     };
     kindSel.onchange = sync;
     indSel.onchange = renderArgs;
-    taGroupSel.onchange = renderTalibFns;
-    taFnSel.onchange = renderTalibArgs;
     sync();
   });
   row.querySelector("[data-del]").onclick = () => row.remove();
+}
+
+// `indicator:rsi` / `talib:CCI` → [종류, 이름].
+function splitPick(value) {
+  const at = value.indexOf(":");
+  return at < 0 ? ["indicator", value] : [value.slice(0, at), value.slice(at + 1)];
 }
 
 function readOperand(row, side) {
@@ -1068,21 +1083,24 @@ function readOperand(row, side) {
     return {kind: "const", value: Number(row.querySelector(`[data-f="${side}-const"]`).value)};
   if (k === "price")
     return {kind: "price", name: row.querySelector(`[data-f="${side}-price"]`).value};
+
   const args = {};
   row.querySelectorAll(`[data-f="${side}-args"] [data-arg]`).forEach(i => {
     args[i.dataset.arg] = Number(i.value);
   });
-  if (k === "talib") {
-    const fn = row.querySelector(`[data-f="${side}-tafn"]`).value;
-    const info = talibInfo(fn);
-    // 출력이 하나면 성분을 붙이지 않는다. 여러 개면 반드시 붙인다 — 서버가
-    // 성분 없는 다중 출력을 거부한다(어느 계열인지 알 수 없으므로).
-    const out = row.querySelector(`[data-f="${side}-taout"]`).value;
-    const name = (info && info.outputs.length > 1) ? fn + "." + out : fn;
-    return {kind: "talib", name, args};
-  }
-  const name = row.querySelector(`[data-f="${side}-ind"]`).value;
-  return {kind: "indicator", name, args};
+  // 목록은 하나지만 서버로는 종류가 갈려 나간다 — 값의 접두사가 그 답이다.
+  const [kind, name] = splitPick(row.querySelector(`[data-f="${side}-ind"]`).value);
+  if (kind !== "talib") return {kind: "indicator", name, args};
+
+  const info = talibInfo(name);
+  // 출력이 하나면 성분을 붙이지 않는다. 여러 개면 반드시 붙인다 — 서버가
+  // 성분 없는 다중 출력을 거부한다(어느 계열인지 알 수 없으므로).
+  const out = row.querySelector(`[data-f="${side}-taout"]`).value;
+  return {
+    kind: "talib",
+    name: (info && info.outputs.length > 1) ? name + "." + out : name,
+    args,
+  };
 }
 
 function readConditions(kind) {

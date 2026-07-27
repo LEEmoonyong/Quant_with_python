@@ -647,14 +647,28 @@ def test_메타는_JSON_으로_나갈_수_있다():
     assert json.loads(blob.decode("utf-8"))["talib"] is not None
 
 
-def test_페이지에_TA_Lib_종류가_있다():
-    """화면 조립 UI 가 새 종류를 알아야 한다."""
+def test_지표_목록이_하나로_합쳐져_있다():
+    """★ 예전에는 종류를 "TA-Lib 함수"로 바꿔야 99개가 나왔다.
+
+    사용자가 그 단계를 못 찾으면 지표가 13개뿐인 것과 같다. 있는 것을 못 찾으면
+    없는 것이다 — 그래서 한 목록에 `<optgroup>` 으로 담는다.
+    """
     from qus.web.page import PAGE_HTML
 
-    assert 'value="talib"' in PAGE_HTML
-    assert "-tagroup" in PAGE_HTML  # 그룹(카테고리) 드롭다운
-    assert "-tafn" in PAGE_HTML  # 함수 드롭다운
-    assert "-taout" in PAGE_HTML  # 출력 성분 드롭다운
+    assert "function indicatorOptions()" in PAGE_HTML
+    assert "<optgroup" in PAGE_HTML
+    # 값 접두사로 종류가 갈린다. 사용자는 그 구분을 몰라도 된다.
+    assert 'value="indicator:${esc(i)}"' in PAGE_HTML
+    assert 'value="talib:${esc(f.name)}"' in PAGE_HTML
+    assert "function splitPick(" in PAGE_HTML
+    assert "-taout" in PAGE_HTML  # 다중 출력 성분은 여전히 따로 고른다
+
+
+def test_종류_드롭다운에_TA_Lib_이_따로_없다():
+    """합쳤으므로 "TA-Lib 함수" 종류는 사라져야 한다 — 두 곳에 있으면 헷갈린다."""
+    from qus.web.page import PAGE_HTML
+
+    assert '<option value="talib">' not in PAGE_HTML
 
 
 def test_화면이_지표와_전략을_구분해_말한다():
