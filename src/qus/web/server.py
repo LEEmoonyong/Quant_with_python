@@ -169,16 +169,19 @@ class DashboardServer:
             valid = ", ".join(t.value for t in Timeframe)
             raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
 
-        with self.repo() as repo:
-            return service.chart(
-                repo,
-                ticker,
-                tf,
-                indicators=NumpyIndicators(),
-                limit=limit,
-                now=self.now(),
-                state_path=self.secrets.state_db_path,
-            )
+        def run() -> dict[str, Any]:
+            with self.repo() as repo:
+                return service.chart(
+                    repo,
+                    ticker,
+                    tf,
+                    indicators=NumpyIndicators(),
+                    limit=limit,
+                    now=self.now(),
+                    state_path=self.secrets.state_db_path,
+                )
+
+        return self._autofetch(ticker, tf, "", run)
 
     # ------------------------------------------------------------------
     # 자동매매 그룹 / 세션
@@ -284,6 +287,36 @@ class DashboardServer:
                 now=self.now(),
             )
 
+    def _autofetch(
+        self,
+        symbol: str,
+        tf: Timeframe,
+        from_date: str,
+        run: Any,  # noqa: ANN401 - () -> dict. 두 번 부를 수 있어야 한다
+    ) -> dict[str, Any]:
+        """봉이 없으면 **받아서 다시 시도한다.**
+
+        차트·백테스트는 저장된 봉만 쓴다는 것이 원래 설계였다(네트워크를 안 탄다).
+        그 결과 새 종목을 보려면 사람이 먼저 데이터 탭에 다녀와야 했고, 그건
+        "고를 수 있는데 안 되는" 상태다. 없으면 받아 온다.
+
+        **한 번만 재시도한다.** 받고도 없으면 그 종목·기간에 데이터가 없는 것이고,
+        무한히 다시 받아도 달라지지 않는다.
+
+        실행 경로(자동매매)는 이 길을 타지 않는다 — 장중에 벤더 REST 를 부르는 것은
+        봉 소스의 일이고(D-008), 여기는 사람이 화면에서 누른 것에만 반응한다.
+        """
+        from qus.core.errors import ConfigError
+
+        try:
+            return run()  # type: ignore[no-any-return]
+        except ConfigError as exc:
+            if getattr(exc, "code", None) != "no_bars":
+                raise
+            log.info("no bars; fetching before retry", symbol=symbol, tf=tf.value)
+            self.sync_bars({"symbol": symbol, "tf": tf.value, "from": from_date})
+            return run()  # type: ignore[no-any-return]
+
     def sync_bars(self, body: dict[str, Any]) -> dict[str, Any]:
         """봉 수집. 화면에서 고른 종목을 차트·백테스트가 쓸 수 있게 한다.
 
@@ -370,16 +403,59 @@ class DashboardServer:
         }
 
     def backtest(self, body: dict[str, Any]) -> dict[str, Any]:
+        """백테스트. `preset` 을 주면 저장된 전략으로 돌고 **결과가 기록된다.**
+
+        기록이 붙어야 그 프리셋이 자동매매 게이트 4를 통과한다 — 전략 만들기는
+        규칙만 저장하므로, 검증은 여기서 일어난다.
+        """
+        preset_name = str(body.get("preset") or "").strip()
+        if preset_name:
+            body = {**body, **_preset_request(preset_name, self.preset_dir)}
+
         request = _parse_backtest(body)
-        with self.repo() as repo:
-            return service.run_backtest(
-                request,
-                repo=repo,
-                settings=self.settings,
-                registry=self.registry,
-                report_dir=self.report_dir,
-                now=self.now(),
-            )
+
+        def run() -> dict[str, Any]:
+            with self.repo() as repo:
+                return service.run_backtest(
+                    request,
+                    repo=repo,
+                    settings=self.settings,
+                    registry={**self.registry, "rule": _RULE_STRATEGY},
+                    report_dir=self.report_dir,
+                    now=self.now(),
+                )
+
+        result = self._autofetch(request.symbol, request.tf, str(body.get("from") or ""), run)
+        if preset_name:
+            service.record_backtest(preset_name, result, directory=self.preset_dir, now=self.now())
+            result = {**result, "preset": preset_name, "validated": True}
+        return result
+
+
+#: 규칙 전략의 클래스 경로. 프리셋 백테스트는 항상 이걸로 돈다.
+_RULE_STRATEGY = ("qus.core.strategy.rules", "RuleStrategy")
+
+
+def _preset_request(name: str, preset_dir: Path) -> dict[str, Any]:
+    """프리셋 이름 → 백테스트 요청 조각.
+
+    규칙·손절·TF 를 프리셋에서 가져온다 — 화면이 규칙을 들고 다니지 않게 하려는
+    것이다. 화면이 옮기면 저장된 것과 돌린 것이 어긋날 수 있다.
+
+    TF 는 프리셋이 정한다(전략의 속성이다). 심볼·기간·자본은 요청이 정한다.
+    """
+    from qus.presets import load
+
+    preset = load(name, preset_dir)
+    return {
+        "strategy": "rule",
+        "tf": preset.timeframe,
+        "params": {
+            "rules": preset.rules,
+            "stop_pct": str(preset.stop_pct),
+            "label": preset.label,
+        },
+    }
 
 
 def _parse_backtest(body: dict[str, Any]) -> service.BacktestRequest:

@@ -56,14 +56,27 @@ class FakeCalendar:
 
 
 class FakeRepo:
-    """봉을 메모리에서 돌려주는 저장소. 닫혔는지 기록한다."""
+    """봉을 메모리에서 돌려주는 저장소. 닫혔는지 기록한다.
+
+    `upsert`/`last_ts` 도 있어야 한다 — 차트·백테스트가 봉이 없으면 **자동으로
+    받아** 저장하려 들기 때문이다. 없으면 그 경로가 `AttributeError` 로 터진다.
+    """
 
     def __init__(self, bars: list[Bar] | None = None) -> None:
-        self._bars = bars or []
+        self._bars = list(bars or [])
         self.closed = False
 
     def load(self, symbol: str, tf: Timeframe, start: datetime, end: datetime) -> list[Bar]:
         return [b for b in self._bars if b.symbol == symbol and b.tf is tf]
+
+    def last_ts(self, symbol: str, tf: Timeframe) -> datetime | None:
+        rows = self.load(symbol, tf, datetime.min, datetime.max)
+        return rows[-1].ts if rows else None
+
+    def upsert(self, bars, source: str) -> int:  # noqa: ANN001
+        stored = list(bars)
+        self._bars.extend(stored)
+        return len(stored)
 
     def close(self) -> None:
         self.closed = True
@@ -135,6 +148,9 @@ def dashboard(tmp_path: Path) -> DashboardServer:
         report_dir=tmp_path / "reports",
         exchanges_path=Path("config/exchanges.yaml"),
         universe_path=Path("config/universe.yaml"),
+        # ★ 봉 자동수집이 **네트워크를 타지 않게** 가짜 벤더를 넣는다. 안 넣으면
+        # 차트·백테스트 테스트가 조용히 yfinance 를 부른다.
+        vendor_factory=lambda tf: FakeVendor(count=0),
         now=lambda: NOW,
     )
 
@@ -457,17 +473,26 @@ def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServe
         dashboard.backtest(body)
 
 
-def test_저장된_봉이_없으면_안내한다(tmp_path: Path, dashboard: DashboardServer):
-    """안내는 하되 **CLI 를 가리키지 않는다.**
+def test_봉이_없으면_받아서_다시_시도한다(tmp_path: Path, dashboard: DashboardServer):
+    """★ 차트·백테스트는 저장된 봉만 쓴다. 없으면 **받아서 다시 시도한다.**
 
-    예전에는 문구가 "`data sync` 로 수집할 것"이었다. 화면에서 종목을 고르게 해
-    놓고 해결책은 터미널에 있다고 말하면 사용자는 화면을 떠나야 한다. 지금은
-    예외에 표식(`code`)을 달아 그 자리에서 받게 한다.
+    사람이 데이터 탭에 먼저 다녀와야 하는 것은 "고를 수 있는데 안 되는" 상태다.
     """
-    dashboard._repo_factory = lambda: FakeRepo([])  # 빈 저장소
+    calls: list = []
+
+    class Vendor(FakeVendor):
+        async def fetch(self, symbol, tf, start, end):  # noqa: ANN001, ANN201
+            calls.append(symbol)
+            return await super().fetch(symbol, tf, start, end)
+
+    dashboard._repo_factory = lambda: FakeRepo([])  # 받아도 비어 있는 저장소
+    dashboard._vendor_factory = lambda tf: Vendor(count=0)
+
+    # 받고도 없으면 그대로 실패한다 — 무한히 다시 받지 않는다.
     with pytest.raises(ConfigError, match="저장된 봉이 없다") as exc:
         dashboard.backtest({"strategy": "sma_cross", "symbol": "ZZZZ", "tf": "1d"})
     assert exc.value.code == "no_bars"
+    assert calls == ["ZZZZ"], "한 번만 받아야 한다"
     assert "data sync" not in str(exc.value)
 
 
@@ -851,7 +876,7 @@ def test_봉이_없다는_안내가_CLI_를_가리키지_않는다():
 
 
 def test_백테스트가_봉_없음_표식을_돌려준다(dashboard: DashboardServer):
-    """실제 HTTP 응답에 표식이 실려야 화면이 버튼을 띄운다."""
+    """받아도 없으면 표식이 실려 나간다 — 화면이 버튼을 띄울 근거다."""
     import urllib.error
 
     with running(dashboard) as base:

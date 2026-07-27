@@ -766,18 +766,34 @@ def list_presets(directory: str | Path) -> list[dict[str, Any]]:
 def create_preset(
     body: Mapping[str, Any],
     *,
-    repo: object,
-    settings: dict[str, Any],
-    report_dir: str | Path,
     directory: str | Path,
     now: datetime,
-    data_dir: str | Path = "data",
+    **_ignored: Any,
 ) -> dict[str, Any]:
-    """전략 프리셋을 만든다. **백테스트를 통과해야 저장된다.**
+    """전략 프리셋을 만든다 — **규칙만 저장한다. 백테스트를 돌리지 않는다.**
 
-    "백테스트를 통해 전략을 생성한다"를 문자 그대로 구현한 것이다 — 검증하지
-    않은 전략이 그룹에 들어가 실계좌로 가는 경로를 막는다. 백테스트가 실패하면
-    (봉이 없거나 규칙이 틀렸거나) 파일은 만들어지지 않는다.
+    ## 왜 검증을 여기서 떼어냈나
+
+    전략 만들기는 "어떤 조건에서 살까"를 적는 곳이다. 종목도 기간도 자본도 그
+    질문의 답이 아니다. 그런데 저장 시점에 백테스트를 돌리려니 그 셋이 전부
+    필요해졌고, 결국 **봉이 없으면 전략을 만들 수조차 없는** 상태가 됐다
+    (5분봉 규칙을 적으려는데 "5m 봉이 저장된 종목이 하나도 없다"로 막혔다).
+
+    ## 안전은 어디서 지키나 — 게이트는 그대로다
+
+    실계좌·모의계좌를 지키는 진짜 관문은 `qus.groups.check_runnable` 의 **게이트 4**
+    ("검증되지 않은 전략이다: 백테스트를 통과한 프리셋만 자동매매에 넣을 수 있다")다.
+    그건 **손대지 않았다.** `Preset.backtest` 가 `None` 이면 자동매매에 못 들어간다.
+
+    | | 무엇이 필요한가 |
+    |---|---|
+    | 전략 **만들기** | 규칙이 파싱되면 된다 |
+    | 전략 **자동매매에 넣기** | 백테스트 기록이 있어야 한다 (게이트 4) |
+
+    검증은 백테스트 탭에서 종목·기간을 골라 돌리면 붙는다 (`record_backtest`).
+
+    규칙 파싱은 여기서도 한다 — 봉이 없어도 할 수 있고, 오타를 지금 잡는 편이
+    낫다. TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 본다.
     """
     from qus.core.strategy.rules import parse_rules
     from qus.presets import Preset, save, validate_name
@@ -788,7 +804,6 @@ def create_preset(
     raw_rules = body.get("rules")
     if not isinstance(raw_rules, Mapping):
         raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
-    # TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 여기서 검증된다(없으면 구조만).
     parse_rules(raw_rules, talib=optional_talib())
 
     raw_tf = str(body.get("timeframe", "")).strip()
@@ -798,79 +813,68 @@ def create_preset(
         valid = ", ".join(t.value for t in Timeframe)
         raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
 
-    # ★ 심볼은 **검증에만** 쓴다.
-    #
-    # 프리셋은 "무엇을 살까"가 아니라 "어떤 조건에서 살까"다. 실제 매매 대상은
-    # 그룹의 티커가 정한다 (D-018 이후 `tickers[].presets` 가 심볼↔전략을 잇는다).
-    # 그래서 화면에서 심볼을 묻지 않고, 저장된 봉에서 하나 골라 백테스트를 돌린다.
-    # **"백테스트를 통과해야 저장"이라는 규약은 그대로 지킨다.**
-    given = [str(s).strip().upper() for s in (body.get("symbols") or []) if str(s).strip()]
-    tickers = tuple(given) if given else (_validation_symbol(data_dir, tf),)
-
-    cash = _money(body.get("cash", "100000"), "cash")
     stop_pct = _money(body.get("stop_pct", "0.05"), "stop_pct")
     if not Decimal(0) < stop_pct < Decimal(1):
         raise ConfigError(f"stop_pct 는 0 초과 1 미만이어야 한다: {stop_pct}")
 
-    start = str(body.get("start") or "").strip()
-    end = str(body.get("end") or "").strip()
-
-    # ★ 저장 전에 백테스트. 첫 심볼로 검증한다(여러 종목이면 대표 하나).
-    params: dict[str, object] = {
-        "rules": dict(raw_rules),
-        "stop_pct": stop_pct,
-        "label": label,
-    }
-    result = run_backtest(
-        BacktestRequest(
-            strategy="rule",
-            symbol=tickers[0],
-            tf=tf,
-            cash=cash,
-            params=params,
-            start=_date(start),
-            end=_date(end),
-        ),
-        repo=repo,
-        settings=settings,
-        registry={"rule": ("qus.core.strategy.rules", "RuleStrategy")},
-        report_dir=report_dir,
-        now=now,
-    )
-
+    # 심볼·자본·기간은 **백테스트의 인자**이지 전략의 속성이 아니다. 화면에서
+    # 묻지 않으며, 백테스트를 돌리면 그때 값이 기록된다.
     preset = Preset(
         name=name,
         label=label,
         rules=dict(raw_rules),
         timeframe=tf.value,
-        symbols=tickers,
-        cash=cash,
+        symbols=(),
+        cash=_money(body.get("cash", "100000"), "cash"),
         stop_pct=stop_pct,
         created_at=now,
-        start=start,
-        end=end,
-        backtest={
-            "symbol": tickers[0],
-            "bars": result["bars"],
-            "fills": result["fills"],
-            "total_return_pct": str(result["total_return_pct"]),
-            "sharpe": result["sharpe"],
-            "max_drawdown": result["max_drawdown"],
-            "win_rate": result["win_rate"],
-            "digest": result["digest"],
-            "report": result["report"],
-            "ran_at": now.isoformat(),
-        },
+        backtest=None,  # ★ 미검증. 게이트 4가 자동매매를 막는다
     )
     path = save(preset, directory)
-    log.info("preset created", name=name, symbols=list(tickers), digest=result["digest"])
-    # 검증에 쓴 심볼을 응답에 싣는다 — 화면이 "이 종목으로 검증했다"를 보여준다.
-    # 사용자가 고르지 않았으므로 무엇으로 돌았는지는 알려 줘야 한다.
-    return {
-        "saved": str(path),
-        "preset": name,
-        "backtest": {**result, "symbol": tickers[0]},
-    }
+    log.info("preset saved (unvalidated)", name=name, timeframe=tf.value)
+    return {"saved": str(path), "preset": name, "validated": False}
+
+
+def record_backtest(
+    name: str,
+    result: Mapping[str, Any],
+    *,
+    directory: str | Path,
+    now: datetime,
+) -> None:
+    """백테스트 결과를 프리셋에 기록한다 — 이걸로 **검증된 프리셋**이 된다.
+
+    게이트 4가 보는 것이 이 값이다. 백테스트를 돌리지 않은 프리셋은 자동매매에
+    들어갈 수 없고, 돌리면 여기서 기록이 붙어 들어갈 수 있게 된다.
+    """
+    from dataclasses import replace
+
+    from qus.presets import load, save
+
+    # `run_backtest` 는 `symbols`(복수)를 준다 — 엔진이 다종목을 다루기 때문이다.
+    # 프리셋은 "무엇으로 검증했나" 하나만 남기면 되므로 첫 번째를 쓴다.
+    symbols = tuple(str(x) for x in result["symbols"])
+    preset = load(name, directory)
+    save(
+        replace(
+            preset,
+            symbols=symbols,
+            backtest={
+                "symbol": symbols[0] if symbols else "",
+                "bars": result["bars"],
+                "fills": result["fills"],
+                "total_return_pct": str(result["total_return_pct"]),
+                "sharpe": result["sharpe"],
+                "max_drawdown": result["max_drawdown"],
+                "win_rate": result["win_rate"],
+                "digest": result["digest"],
+                "report": result["report"],
+                "ran_at": now.isoformat(),
+            },
+        ),
+        directory,
+    )
+    log.info("preset validated", name=name, digest=result["digest"])
 
 
 def delete_preset(name: str, directory: str | Path) -> dict[str, Any]:

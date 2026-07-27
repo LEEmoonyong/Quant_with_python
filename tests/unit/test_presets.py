@@ -183,30 +183,29 @@ def test_빈_디렉터리는_빈_목록(tmp_path: Path):
 
 
 # ----------------------------------------------------------------------
-# ★ 생성은 백테스트를 통과해야 한다 ★
+# ★ 생성은 규칙만 저장한다 — 검증은 백테스트 탭에서 ★
 # ----------------------------------------------------------------------
-def test_생성하면_백테스트가_돌고_결과가_저장된다(tmp_path: Path):
+def test_생성하면_규칙만_저장된다(tmp_path: Path):
+    """예전에는 저장 시점에 백테스트를 돌렸고, 그래서 **봉이 없으면 전략을 만들
+    수조차 없었다.** 지금은 규칙만 저장한다 — 자동매매를 막는 것은 그룹 게이트 4다.
+    """
     result = create(tmp_path)
     saved = load("my-cross", tmp_path / "presets")
 
-    assert saved.backtest is not None, "검증 기록이 없다"
-    assert saved.backtest["fills"] > 0, "체결 0건이면 검증이 의미 없다"
-    assert saved.backtest["digest"] == result["backtest"]["digest"]
+    assert result["validated"] is False
+    assert saved.backtest is None
+    assert saved.rules == BODY["rules"]
     assert saved.label == "내 교차 전략"
 
 
-def test_백테스트가_실패하면_파일이_안_만들어진다(tmp_path: Path):
-    """★ 검증 안 된 전략이 저장되어 그룹에 들어가면 안 된다."""
-    with pytest.raises(ConfigError, match="저장된 봉이 없다"):
-        service.create_preset(
-            BODY,
-            repo=FakeRepo([]),  # 봉 없음
-            settings=SETTINGS,
-            report_dir=tmp_path / "reports",
-            directory=tmp_path / "presets",
-            now=NOW,
-        )
-    assert not (tmp_path / "presets" / "my-cross.yaml").exists()
+def test_봉이_없어도_저장은_된다(tmp_path: Path):
+    """★ 검증 안 된 전략이 **자동매매에 들어가는 것**을 막는 것은 그룹 게이트 4다.
+
+    저장 자체를 막으면 봉이 없을 때 전략을 적을 수조차 없다.
+    """
+    service.create_preset(BODY, directory=tmp_path / "presets", now=NOW)
+    assert (tmp_path / "presets" / "my-cross.yaml").exists()
+    assert load("my-cross", tmp_path / "presets").backtest is None
 
 
 def test_규칙이_틀리면_저장되지_않는다(tmp_path: Path):
@@ -224,7 +223,6 @@ def test_규칙이_틀리면_저장되지_않는다(tmp_path: Path):
         ({"stop_pct": "0"}, "stop_pct"),
         ({"stop_pct": "1"}, "stop_pct"),
         ({"cash": "abc"}, "cash"),
-        ({"start": "07/26"}, "날짜"),
         ({"name": "../evil"}, "프리셋 이름"),
     ],
 )
@@ -236,7 +234,7 @@ def test_잘못된_생성_요청은_거부된다(tmp_path: Path, over, msg):
 def test_검증된_프리셋은_validated_로_표시된다(tmp_path: Path):
     create(tmp_path)
     rows = service.list_presets(tmp_path / "presets")
-    assert rows[0]["validated"] is True
+    assert rows[0]["validated"] is False  # 저장 시점엔 미검증
 
 
 def test_규칙_메타를_알려준다():
@@ -272,7 +270,7 @@ def test_TA_Lib_함수로_만든_프리셋이_저장된다(tmp_path: Path):
 
     out = create(tmp_path, name="cci-dip", rules=_talib_rules(timeperiod=14))
     assert (tmp_path / "presets" / "cci-dip.yaml").exists()
-    assert out["backtest"]["bars"] > 0
+    assert out["validated"] is False  # 저장만 한다. 검증은 백테스트 탭에서
 
 
 def test_TA_Lib_다중_출력_성분도_저장된다(tmp_path: Path):
@@ -300,69 +298,57 @@ def test_다중_출력을_성분_없이_쓰면_저장되지_않는다(tmp_path: 
 
 
 # ----------------------------------------------------------------------
-# 심볼을 묻지 않는다 (검증에만 쓴다)
+# 저장은 검증 없이 — 게이트는 그룹에서 지킨다
 # ----------------------------------------------------------------------
-def test_심볼_없이도_만들어진다(tmp_path: Path, monkeypatch):
-    """★ 전략은 "무엇을 살까"가 아니라 "어떤 조건에서 살까"다.
+def make(tmp_path: Path, **over: object) -> dict:
+    body = {k: v for k, v in BODY.items() if k not in ("symbols", "start", "end")}
+    body.update(over)
+    return service.create_preset(body, directory=tmp_path / "presets", now=NOW)
 
-    실제 매매 종목은 그룹의 티커가 정한다 (D-018). 프리셋의 심볼은 **검증
-    백테스트에만** 쓰이므로 화면에서 물을 이유가 없다.
+
+def test_봉이_하나도_없어도_전략이_만들어진다(tmp_path: Path):
+    """★ 5분봉 규칙을 적으려는데 "5m 봉이 저장된 종목이 하나도 없다"로 막혔다.
+
+    전략 만들기는 "어떤 조건에서 살까"를 적는 곳이다. 종목도 기간도 그 질문의
+    답이 아니므로, 봉이 없다고 규칙을 못 적을 이유가 없다.
     """
-    monkeypatch.setattr(service, "stored_data", lambda d: [{"symbol": "AAPL", "timeframe": "1d"}])
-    body = {k: v for k, v in BODY.items() if k != "symbols"}
-    out = service.create_preset(
-        body,
-        repo=FakeRepo(make_bars()),
-        settings=SETTINGS,
-        report_dir=tmp_path / "reports",
-        directory=tmp_path / "presets",
-        now=NOW,
-        data_dir=tmp_path,
-    )
-    assert out["backtest"]["symbol"] == "AAPL"
+    out = make(tmp_path, timeframe="5m")
+    assert out["validated"] is False
     assert (tmp_path / "presets" / "my-cross.yaml").exists()
 
 
-def test_검증_심볼은_사전순_첫_번째다(tmp_path: Path, monkeypatch):
-    """결정적이어야 한다 — 같은 규칙을 두 번 만들면 같은 심볼로 검증돼야
-    `digest` 를 비교할 수 있다."""
-    monkeypatch.setattr(
-        service,
-        "stored_data",
-        lambda d: [
-            {"symbol": "TSLA", "timeframe": "1d"},
-            {"symbol": "AAPL", "timeframe": "1d"},
-            {"symbol": "ZZZZ", "timeframe": "5m"},  # TF 가 다르면 후보가 아니다
-        ],
-    )
-    body = {k: v for k, v in BODY.items() if k != "symbols"}
-    out = service.create_preset(
-        body,
-        repo=FakeRepo(make_bars()),
-        settings=SETTINGS,
-        report_dir=tmp_path / "reports",
+def test_저장된_전략은_미검증이다(tmp_path: Path):
+    """★ 안전은 여기가 아니라 그룹 게이트 4가 지킨다.
+
+    `backtest is None` 이면 `check_runnable` 이 자동매매를 거부한다.
+    """
+    make(tmp_path)
+    assert load("my-cross", tmp_path / "presets").backtest is None
+
+
+def test_백테스트를_기록하면_검증된다(tmp_path: Path):
+    """백테스트 탭에서 돌리면 이 기록이 붙고, 그때 자동매매에 넣을 수 있게 된다."""
+    make(tmp_path)
+    service.record_backtest(
+        "my-cross",
+        {
+            "symbols": ["TSLA"],
+            "bars": 500,
+            "fills": 12,
+            "total_return_pct": Decimal("3.5"),
+            "sharpe": 0.4,
+            "max_drawdown": -0.1,
+            "win_rate": 0.5,
+            "digest": "abc123",
+            "report": "r.html",
+        },
         directory=tmp_path / "presets",
         now=NOW,
-        data_dir=tmp_path,
     )
-    assert out["backtest"]["symbol"] == "AAPL"
-
-
-def test_저장된_봉이_하나도_없으면_거부된다(tmp_path: Path, monkeypatch):
-    """★ 검증 없이 저장하면 그 프리셋이 그룹에 들어가 실계좌로 가는 경로가 열린다."""
-    monkeypatch.setattr(service, "stored_data", lambda d: [])
-    body = {k: v for k, v in BODY.items() if k != "symbols"}
-    with pytest.raises(ConfigError, match="저장된 종목이 하나도 없다"):
-        service.create_preset(
-            body,
-            repo=FakeRepo(make_bars()),
-            settings=SETTINGS,
-            report_dir=tmp_path / "reports",
-            directory=tmp_path / "presets",
-            now=NOW,
-            data_dir=tmp_path,
-        )
-    assert not (tmp_path / "presets" / "my-cross.yaml").exists()
+    saved = load("my-cross", tmp_path / "presets")
+    assert saved.backtest is not None
+    assert saved.backtest["digest"] == "abc123"
+    assert saved.symbols == ("TSLA",)  # 무엇으로 검증했는지 남는다
 
 
 def test_화면에_심볼_입력칸이_없다():

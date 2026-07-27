@@ -185,22 +185,20 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
 <section id="builder">
   <h2>전략 만들기</h2>
-  <div class="sub">지표를 조합해 진입/청산 규칙을 만들고, <b>백테스트를 통과해야</b>
-    저장된다. 저장된 전략은 모의/실전 탭의 그룹에서 쓴다.</div>
+  <div class="sub">지표를 조합해 진입/청산 규칙을 만든다. <b>저장은 바로 된다</b> —
+    다만 <b>자동매매에 넣으려면 백테스트를 한 번 통과해야 한다</b>(백테스트 탭에서
+    이 전략을 고르고 종목·기간을 정해 실행하면 검증 기록이 붙는다).</div>
   <div class="sub">종류 중 <b>지표</b>는 13개(numpy·TA-Lib 두 구현이 일치),
     <b>TA-Lib 함수</b>는 99개(TA-Lib 설치 필요)다. 지표가 늘어나도
     <b>전략이 저절로 생기지는 않는다</b> — 조건을 조립하는 것이 전략을 만드는 일이다.</div>
 
   <div class="box">
-    <h3>1. 봉 · 자본 · 기간</h3>
-    <div class="sub">심볼은 묻지 않는다 — 전략은 <b>"무엇을 살까"가 아니라
-      "어떤 조건에서 살까"</b>다. 실제 매매 종목은 모의/실전 탭의 그룹에서 정한다.
-      저장을 위한 검증 백테스트는 저장된 봉이 있는 종목으로 자동 실행된다.</div>
+    <h3>1. 봉 · 손절</h3>
+    <div class="sub">여기서는 <b>규칙만</b> 만든다. 종목·기간·자본은 백테스트의
+      인자이지 전략의 속성이 아니므로 묻지 않는다 — 백테스트 탭에서 이 전략을
+      고르고 거기서 정한다. 실제 매매 종목은 모의/실전 탭의 그룹이 정한다.</div>
     <label>TF <select id="bd-tf"></select></label>
-    <label>자본 <input id="bd-cash" value="100000" size="9"></label>
     <label>손절% <input id="bd-stop" value="0.05" size="5"></label>
-    <label>from <input id="bd-from" placeholder="YYYY-MM-DD" size="10"></label>
-    <label>to <input id="bd-to" placeholder="YYYY-MM-DD" size="10"></label>
   </div>
 
   <div class="box">
@@ -221,10 +219,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <div class="box">
-    <h3>4. 이름 짓고 생성</h3>
+    <h3>4. 이름 짓고 저장</h3>
     <label>ID <input id="bd-name" placeholder="my-strategy" size="18"></label>
     <label>표시이름 <input id="bd-label" placeholder="내 전략" size="18"></label>
-    <button id="bd-create">백테스트 후 생성</button>
+    <button id="bd-create">저장</button>
     <span id="bd-status"></span>
     <div class="sub">ID 는 파일명이 된다 (영문 소문자·숫자·-·_).</div>
   </div>
@@ -1143,32 +1141,22 @@ async function loadBuilder() {
 }
 
 async function createPreset() {
-  $("bd-status").textContent = " 백테스트 중…";
+  $("bd-status").textContent = " 저장 중…";
   $("bd-result").innerHTML = "";
   try {
     const r = await api("/api/presets/create", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
         name: $("bd-name").value, label: $("bd-label").value,
-        // symbols 를 보내지 않는다 — 서버가 저장된 봉에서 검증용으로 하나 고른다.
-        timeframe: $("bd-tf").value, cash: $("bd-cash").value,
-        stop_pct: $("bd-stop").value,
-        start: $("bd-from").value, end: $("bd-to").value,
+        // 종목·기간·자본은 백테스트의 인자다. 전략에는 넣지 않는다.
+        timeframe: $("bd-tf").value, stop_pct: $("bd-stop").value,
         rules: {entry: readConditions("entry"), exit: readConditions("exit")},
       })});
-    const b = r.backtest;
-    const pct = (x) => (x * 100).toFixed(2) + "%";
-    $("bd-status").innerHTML = ' <span class="ok">생성됨</span>';
-    $("bd-result").innerHTML = `<div class="box"><b>백테스트 결과</b>
-      <div class="sub">검증에 쓴 종목: ${esc(b.symbol)} (실제 매매 종목은 그룹이 정한다)</div>
-      <div class="kv">
-      <div>구간</div><div>${esc(b.start)} ~ ${esc(b.end)} (${esc(b.bars)}봉)</div>
-      <div>수익률</div><div>${esc(b.total_return_pct)}%</div>
-      <div>체결 / 거부</div><div>${esc(b.fills)} / ${esc(b.rejections)}</div>
-      <div>Sharpe / MDD</div><div>${b.sharpe.toFixed(2)} / ${pct(b.max_drawdown)}</div>
-      <div>digest</div><div>${esc(b.digest)}</div>
-      <div>리포트</div><div><a href="/reports/${encodeURIComponent(b.report)}"
-        target="_blank">${esc(b.report)}</a></div></div></div>`;
+    $("bd-status").innerHTML = ' <span class="ok">저장됨</span>';
+    $("bd-result").innerHTML = `<div class="box">
+      <b>${esc(r.preset)}</b> 저장됨 — 아직 <span class="warn">미검증</span>이다.
+      <div class="sub">자동매매에 넣으려면 <b>백테스트 탭</b>에서 이 전략을 골라
+        종목·기간을 정하고 한 번 실행할 것. 그때 검증 기록이 붙는다.</div></div>`;
     await loadPresets();
   } catch (err) {
     $("bd-status").textContent = "";
@@ -1235,28 +1223,51 @@ $("dl-form").onsubmit = async (e) => {
 
 async function loadBacktest() {
   attachSuggest($("bt-symbol"), false);
-  const list = await api("/api/strategies");
+  const [list, presets] = await Promise.all([
+    api("/api/strategies"), api("/api/presets"),
+  ]);
   const sel = $("bt-strategy");
-  if (!sel.options.length) {
-    sel.innerHTML = list.map(s =>
-      `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
-    fillTfSelect($("bt-tf"), "1d");
-    sel.onchange = () => showParams(list);
-  }
-  showParams(list);
+  // 내가 만든 전략을 먼저 보여준다 — 백테스트 탭에 오는 이유가 대개 그것이다.
+  // 값에 `preset:` 을 붙여 서버가 프리셋으로 알아본다(규칙을 화면이 들고 다니지
+  // 않는다 — 옮기면 저장된 것과 돌린 것이 어긋날 수 있다).
+  const presetOpts = presets.length
+    ? `<optgroup label="내 전략 ${presets.length}개">` + presets.map(p =>
+        `<option value="preset:${esc(p.name)}">${esc(p.label || p.name)} (${esc(p.timeframe)})` +
+        `${p.backtest ? "" : " · 미검증"}</option>`).join("") + `</optgroup>`
+    : "";
+  sel.innerHTML = presetOpts + `<optgroup label="코드 전략">` + list.map(s =>
+    `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("") + `</optgroup>`;
+  if (!$("bt-tf").options.length) fillTfSelect($("bt-tf"), "1d");
+  sel.onchange = () => showParams(list, presets);
+  showParams(list, presets);
 }
-function showParams(list) {
-  const s = list.find(x => x.name === $("bt-strategy").value);
-  if (!s) return;
-  $("bt-params-hint").innerHTML = s.error
-    ? `<span class="err">${esc(s.error)}</span>`
-    : "받는 파라미터: " + (s.params || []).map(p =>
-        `${esc(p.name)}:${esc(p.type)}=${esc(p.default)}`).join(" · ");
+function showParams(list, presets) {
+  const value = $("bt-strategy").value;
+  const box = $("bt-params-hint");
+  // 프리셋은 규칙·손절·TF 를 서버가 프리셋 파일에서 읽는다. 화면이 넘길 것이 없다.
+  if (value.startsWith("preset:")) {
+    const name = value.slice("preset:".length);
+    const p = (presets || []).find(x => x.name === name);
+    $("bt-tf").value = p ? p.timeframe : $("bt-tf").value;
+    $("bt-params").value = "";
+    $("bt-params").disabled = true;
+    box.textContent = p && p.backtest
+      ? "검증된 전략이다. 다시 돌리면 기록이 갱신된다."
+      : "아직 미검증이다 — 여기서 한 번 돌리면 자동매매에 넣을 수 있게 된다.";
+    return;
+  }
+  $("bt-params").disabled = false;
+  const found = (list || []).find(s => s.name === value);
+  box.textContent = found && found.params
+    ? "받는 파라미터: " + found.params.map(p =>
+        `${p.name}:${p.type}${p.required ? " (필수)" : "=" + fmt(p.default)}`).join(" · ")
+    : "";
 }
 $("bt-form").onsubmit = async (e) => {
   e.preventDefault();
   $("bt-status").textContent = " 실행 중…";
   $("bt-result").innerHTML = "";
+  const pick = $("bt-strategy").value;
   let params = {};
   const raw = $("bt-params").value.trim();
   if (raw) {
@@ -1271,10 +1282,17 @@ $("bt-form").onsubmit = async (e) => {
     const r = await api("/api/backtest", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        strategy: $("bt-strategy").value, symbol: $("bt-symbol").value,
+        // `preset:` 이면 전략 이름 대신 프리셋 이름을 보낸다 — 규칙은 서버가
+        // 프리셋 파일에서 읽고, 성공하면 검증 기록을 붙인다.
+        ...(pick.startsWith("preset:")
+              ? {preset: pick.slice("preset:".length)}
+              : {strategy: pick, params}),
+        symbol: $("bt-symbol").value,
         tf: $("bt-tf").value, cash: $("bt-cash").value,
-        from: $("bt-from").value, to: $("bt-to").value, params})});
-    $("bt-status").textContent = " 완료";
+        from: $("bt-from").value, to: $("bt-to").value})});
+    $("bt-status").innerHTML = r.validated
+      ? ' 완료 · <span class="ok">이 전략이 검증됐다 (자동매매에 넣을 수 있다)</span>'
+      : " 완료";
     const pct = (x) => (x * 100).toFixed(2) + "%";
     $("bt-result").innerHTML = `
       <div class="kv">
