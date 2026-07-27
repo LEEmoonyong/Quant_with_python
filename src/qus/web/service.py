@@ -479,7 +479,7 @@ async def account(
     if requested_env not in ("paper", "live"):
         raise ConfigError(f"env 는 paper 또는 live 여야 한다: {requested_env!r}")
 
-    empty: dict[str, Any] = {"positions": [], "cash": [], "totals": []}
+    empty: dict[str, Any] = {"positions": [], "cash": [], "totals": [], "orderable": None}
     if requested_env != kis_env:
         return {
             "available": False,
@@ -526,6 +526,7 @@ async def account(
         "env": requested_env,
         "as_of": rows[0].as_of if rows else None,
         "cash": _cash_view(cash_rows),
+        "orderable": await _orderable_view(broker),
         "positions": positions,
         "totals": _totals(rows),
         "engine": engine_view(state_path, rows),
@@ -534,6 +535,39 @@ async def account(
 
 #: 이 시스템의 기준 통화. 0 이어도 화면에서 지우지 않는다 (US 전용, SPEC §1).
 _BASE_CURRENCY = "USD"
+
+#: 주문가능금액 조회의 **기준 종목·단가**. API 가 요구해서 넣을 뿐이다.
+#:
+#: 실측(2026-07-28)으로 AAPL@200 / AAPL@400 / MSFT@500 셋 다 금액이 같았다
+#: (99335.56). 즉 금액은 계좌 단위이고 종목·단가는 "몇 주"를 계산하기 위한
+#: 입력이다. 우리는 금액만 보여주므로 무엇을 넣든 결과가 같다 — 그래도 값을
+#: 고정해 둬야 화면의 숫자가 조회 때마다 흔들리지 않는다.
+_ORDERABLE_REF_SYMBOL = "AAPL"
+_ORDERABLE_REF_PRICE = Decimal(100)
+
+
+async def _orderable_view(broker: Any) -> dict[str, Any] | None:  # noqa: ANN401
+    """ "지금 얼마까지 살 수 있나" (§17-B). 실패하면 `None` — 화면은 계속 뜬다.
+
+    ★ 이것이 사용자가 "잔고"라고 부르는 숫자다. 예수금(§17-A)이 아니다.
+    원화 통합증거금 계좌는 외화예수금이 0 이어도 10만 달러를 살 수 있다.
+
+    조회 하나가 실패했다고 예수금·보유종목까지 사라지면 안 되므로 넓게 잡는다.
+    `orderable` 이 없는 브로커(테스트용 가짜 등)도 조용히 넘어간다.
+    """
+    query = getattr(broker, "orderable", None)
+    if query is None:
+        return None
+    try:
+        got = await query(symbol=_ORDERABLE_REF_SYMBOL, price=_ORDERABLE_REF_PRICE)
+    except Exception as exc:  # noqa: BLE001 - 이 조회 하나로 계좌 화면을 죽이지 않는다
+        log.warning("orderable amount query failed", error=str(exc))
+        return None
+    return {
+        "amount": got.amount,
+        "currency": got.currency,
+        "exchange_rate": got.exchange_rate,
+    }
 
 
 def _cash_view(cash_rows: list[Any]) -> list[dict[str, Any]]:
@@ -1044,10 +1078,29 @@ def record_backtest(
 
     게이트 4가 보는 것이 이 값이다. 백테스트를 돌리지 않은 프리셋은 자동매매에
     들어갈 수 없고, 돌리면 여기서 기록이 붙어 들어갈 수 있게 된다.
+
+    ## ★ 체결이 0 이면 검증이 아니다 (실측 2026-07-28) ★
+
+    진입과 청산 조건이 **같은** 전략이 173봉을 돌아 **0 체결**로 끝났는데 그대로
+    "검증됨"이 됐고, 자동매매 그룹에 들어가 2시간 동안 주문을 한 건도 내지 않았다.
+    사용자는 "5분봉 MACD 인데 신호가 한 번도 안 나오는 게 말이 되냐"고 물었다 —
+    말이 됐다. 그 전략은 애초에 살 수 없는 전략이었고, **백테스트가 그걸 이미
+    보여줬는데 우리가 통과시켰다.**
+
+    한 번도 사고팔지 않은 백테스트는 그 전략에 대해 아무것도 증명하지 않는다.
+    수익률 0%·샤프 0 은 "손익이 없었다"가 아니라 "거래가 없었다"는 뜻이다.
     """
     from dataclasses import replace
 
     from qus.presets import load, save
+
+    if int(result["fills"]) <= 0:
+        raise ConfigError(
+            f"체결이 한 건도 없는 백테스트다 ({result['bars']}봉, 0체결). "
+            "검증으로 인정하지 않는다 — 한 번도 사고팔지 않은 결과는 이 전략에 대해 "
+            "아무것도 증명하지 않는다. 진입 조건이 실제로 참이 되는지, 진입과 청산이 "
+            "같은 조건은 아닌지 확인할 것"
+        )
 
     # `run_backtest` 는 `symbols`(복수)를 준다 — 엔진이 다종목을 다루기 때문이다.
     # 프리셋은 "무엇으로 검증했나" 하나만 남기면 되므로 첫 번째를 쓴다.

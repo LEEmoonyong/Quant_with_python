@@ -398,3 +398,85 @@ async def test_알_수_없는_환경은_거부한다(env: str, tmp_path: Path):
             broker, requested_env=env, kis_env="paper", state_path=tmp_path / "n.sqlite"
         )
     assert broker.calls == []
+
+
+# ======================================================================
+# 주문가능금액 — ★ 예수금이 0 이어도 살 수 있다 ★
+# ======================================================================
+def orderable(amount: str = "99335.56") -> codec.OrderableCash:
+    return codec.OrderableCash(
+        amount=D(amount),
+        currency="USD",
+        max_qty=D("491"),
+        exchange_rate=D("1465.4"),
+        reference_symbol="AAPL",
+        reference_price=D("100"),
+    )
+
+
+class CashBroker(FakeBroker):
+    """주문가능금액까지 답하는 브로커."""
+
+    def __init__(self, *args, orderable_result=None, **kw) -> None:  # noqa: ANN002, ANN003
+        super().__init__(*args, **kw)
+        self._orderable = orderable_result if orderable_result is not None else orderable()
+
+    async def orderable(self, *, symbol: str, price):  # noqa: ANN001, ANN202
+        self.calls.append(f"orderable:{symbol}")
+        if isinstance(self._orderable, Exception):
+            raise self._orderable
+        return self._orderable
+
+
+async def test_예수금이_0이어도_주문가능금액을_보여준다(tmp_path: Path):
+    """★ 실측 ★ 이 계좌는 외화예수금 0 인데 실제로는 $99,335.56 을 살 수 있다.
+
+    예수금만 보여주면 "잔고가 0"으로 읽힌다 — 실제로 그렇게 보고됐다.
+    """
+    broker = CashBroker([], [_zero("USD")])
+
+    result = await service.account(
+        broker, requested_env="paper", kis_env="paper", state_path=tmp_path / "n.sqlite"
+    )
+
+    assert result["cash"][0]["deposit"] == D(0)
+    assert result["orderable"]["amount"] == D("99335.56")
+    assert result["orderable"]["currency"] == "USD"
+
+
+async def test_주문가능금액_조회가_실패해도_나머지는_보인다(tmp_path: Path):
+    """이 조회 하나 때문에 예수금·보유종목까지 사라지면 안 된다."""
+    broker = CashBroker([row("AAPL")], [usd()], orderable_result=RuntimeError("psamount 없음"))
+
+    result = await service.account(
+        broker, requested_env="paper", kis_env="paper", state_path=tmp_path / "n.sqlite"
+    )
+
+    assert result["available"] is True
+    assert result["orderable"] is None
+    assert result["positions"][0]["symbol"] == "AAPL"
+    assert result["cash"][0]["deposit"] == D("5000")
+
+
+async def test_주문가능금액을_모르는_브로커여도_죽지_않는다(tmp_path: Path):
+    """`orderable` 이 없는 가짜/구버전 브로커에도 화면이 떠야 한다."""
+    result = await service.account(
+        FakeBroker([row("AAPL")], [usd()]),
+        requested_env="paper",
+        kis_env="paper",
+        state_path=tmp_path / "n.sqlite",
+    )
+
+    assert result["available"] is True
+    assert result["orderable"] is None
+
+
+async def test_환경이_다르면_주문가능금액도_묻지_않는다(tmp_path: Path):
+    broker = CashBroker([row("AAPL")], [usd()])
+
+    result = await service.account(
+        broker, requested_env="live", kis_env="paper", state_path=tmp_path / "n.sqlite"
+    )
+
+    assert result["orderable"] is None
+    assert broker.calls == []

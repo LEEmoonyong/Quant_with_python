@@ -284,6 +284,29 @@ status_name, ord_tmd)로. `odno==""` 인 빈 행은 건너뛴다. reconciliation
 
 → **결정: `cash()` 는 A(present-balance output2)로 구현.** task 5 에서.
 
+### ★ B 실측 — 금액은 종목·단가와 무관하다 (모의계좌, 2026-07-28)
+
+같은 계좌에 세 번 물었다:
+
+| 요청 | `ovrs_ord_psbl_amt` | `ord_psbl_frcr_amt` | `max_ord_psbl_qty` |
+|---|---|---|---|
+| AAPL @ 200 | 99335.56 | 99335.56 | 491 |
+| AAPL @ 400 | 99335.56 | 99335.56 | 245 |
+| MSFT @ 500 | 99335.56 | 99335.56 | 196 |
+
+- **금액은 셋 다 같고 수량만 달라진다.** 즉 `*_amt` 는 **계좌 단위**이고, 종목·단가는
+  "몇 주"를 계산하기 위한 입력일 뿐이다. `exrt`=1465.4, `tr_crcy_cd`=USD.
+- `ord_psbl_frcr_amt` 와 `ovrs_ord_psbl_amt` 는 값이 같았다. 코드는 `ovrs_ord_psbl_amt` 를 쓴다.
+- 전체 output 키: `echm_af_ord_psbl_amt, echm_af_ord_psbl_qty, exrt, frcr_ord_psbl_amt1,
+  max_ord_psbl_qty, ord_psbl_frcr_amt, ord_psbl_qty, ovrs_max_ord_psbl_qty,
+  ovrs_ord_psbl_amt, sll_ruse_psbl_amt, tr_crcy_cd`.
+  (`frcr_ord_psbl_amt1`=211224.35 은 의미 미확정 — **쓰지 않는다.**)
+
+**★ 그래서 화면은 A 와 B 를 둘 다 보여준다.** 이 계좌는 원화 통합증거금이라
+A 의 외화예수금(`frcr_dncl_amt_2`)·사용가능(`frcr_use_psbl_amt`)이 **둘 다 0** 인데
+B 의 주문가능금액은 **$99,335.56** 이다. A 만 보여줬더니 "잔고가 0으로 나온다"는
+보고를 받았다(2026-07-28). 사람이 "잔고"라고 부르는 것은 B 다.
+
 ## 18. 웹소켓 실시간 §1-4 — 확정 (실측 2026-07-24)
 
 **공통 프레임**: 수신은 파이프 `|` 로 `{암호화플래그}|{tr_id}|{건수}|{body}`. `body` 는 `^` 구분 문자열(건수만큼 반복).

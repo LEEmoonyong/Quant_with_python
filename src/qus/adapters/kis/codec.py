@@ -37,6 +37,7 @@ PATH_CANCEL = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
 PATH_BALANCE = "/uapi/overseas-stock/v1/trading/inquire-balance"
 PATH_CCNL = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
 PATH_PRESENT_BALANCE = "/uapi/overseas-stock/v1/trading/inquire-present-balance"
+PATH_PSAMOUNT = "/uapi/overseas-stock/v1/trading/inquire-psamount"
 
 
 class UsExchange(StrEnum):
@@ -76,6 +77,7 @@ _CANCEL_TR_ID: dict[KisEnv, str] = {"live": "TTTT1004U", "paper": "VTTT1004U"}
 _BALANCE_TR_ID: dict[KisEnv, str] = {"live": "TTTS3012R", "paper": "VTTS3012R"}
 _CCNL_TR_ID: dict[KisEnv, str] = {"live": "TTTS3035R", "paper": "VTTS3035R"}
 _PRESENT_BAL_TR_ID: dict[KisEnv, str] = {"live": "CTRP6504R", "paper": "VTRP6504R"}
+_PSAMOUNT_TR_ID: dict[KisEnv, str] = {"live": "TTTS3007R", "paper": "VTTS3007R"}
 
 #: 도메인 주문유형 → `ORD_DVSN`. 둘 다 지정가(00)로 나간다.
 #: MARKETABLE_LIMIT 은 호가 조회로 지정가를 만들어 제출하므로 KIS 에는 지정가다 (§3-6).
@@ -112,6 +114,10 @@ def executions_tr_id(env: KisEnv) -> str:
 
 def present_balance_tr_id(env: KisEnv) -> str:
     return _PRESENT_BAL_TR_ID[env]
+
+
+def psamount_tr_id(env: KisEnv) -> str:
+    return _PSAMOUNT_TR_ID[env]
 
 
 def _num(value: Decimal) -> str:
@@ -612,6 +618,51 @@ class CurrencyCash:
     exchange_rate: Decimal  # frst_bltn_exrt 최초고시환율
 
 
+@dataclass(frozen=True, slots=True)
+class OrderableCash:
+    """ "지금 얼마까지 살 수 있나" (§17-B `inquire-psamount`).
+
+    ## 왜 예수금과 따로 있나 (★ 실측 2026-07-28 ★)
+
+    이 계좌는 **원화 통합증거금**이라 외화예수금(§17-A)이 0 이다. 그런데 실제
+    주문가능금액은 **$99,335.56** 이었다. 예수금만 보여주면 "돈이 하나도 없다"로
+    읽히지만 사실은 10만 달러 가까이 살 수 있다 — 이 둘은 다른 숫자다.
+
+    ## 종목·단가는 API 가 요구해서 넣을 뿐이다
+
+    같은 계좌에 AAPL@200 / AAPL@400 / MSFT@500 로 세 번 물어보니 `amount` 는
+    **셋 다 99335.56 으로 같았고** `max_qty` 만 491/245/196 으로 달라졌다.
+    즉 금액은 계좌 단위이고, 종목·단가는 "몇 주"를 계산하기 위한 입력이다.
+    그래서 `reference_symbol`/`reference_price` 를 같이 들고 다닌다 —
+    `max_qty` 는 그 기준에서만 의미가 있다.
+    """
+
+    amount: Decimal  # ovrs_ord_psbl_amt 해외주문가능금액 (계좌 단위)
+    currency: str  # tr_crcy_cd
+    max_qty: Decimal  # max_ord_psbl_qty — reference_price 기준일 때만 의미 있다
+    exchange_rate: Decimal  # exrt
+    reference_symbol: str
+    reference_price: Decimal
+
+
+def decode_psamount(resp: dict[str, object], *, symbol: str, price: Decimal) -> OrderableCash:
+    """`/inquire-psamount` 응답을 `OrderableCash` 로 (§17-B).
+
+    금액은 `ovrs_ord_psbl_amt`(해외주문가능금액)를 쓴다. 실측에서
+    `ord_psbl_frcr_amt`(주문가능외화금액)와 값이 같았지만, 주문을 제한하는 쪽의
+    이름을 고른다.
+    """
+    output = raise_for_status(resp)
+    return OrderableCash(
+        amount=_optional_decimal(output.get("ovrs_ord_psbl_amt"), "ovrs_ord_psbl_amt"),
+        currency=str(output.get("tr_crcy_cd", "")).strip(),
+        max_qty=_optional_decimal(output.get("max_ord_psbl_qty"), "max_ord_psbl_qty"),
+        exchange_rate=_optional_decimal(output.get("exrt"), "exrt"),
+        reference_symbol=symbol,
+        reference_price=price,
+    )
+
+
 def decode_cash_detail(resp: dict[str, object]) -> list[CurrencyCash]:
     """`/inquire-present-balance` 의 `output2` 를 통화별 상세로 (§17-A).
 
@@ -703,6 +754,23 @@ def present_balance_query(*, cano: str, acnt_prdt_cd: str) -> dict[str, str]:
         "NATN_CD": "000",  # 전체 국가
         "TR_MKET_CD": "00",  # 전체 시장
         "INQR_DVSN_CD": "00",  # 전체
+    }
+
+
+def psamount_query(
+    *, cano: str, acnt_prdt_cd: str, exchange_code: str, symbol: str, price: Decimal
+) -> dict[str, str]:
+    """`/inquire-psamount` Query (§17-B). 종목·단가가 **필수**다.
+
+    단가는 `_num` 으로 평문화한다 — 주문 인코딩과 같은 규약이다. `1E+2` 를 보내면
+    KIS 가 읽지 못한다.
+    """
+    return {
+        "CANO": cano,
+        "ACNT_PRDT_CD": acnt_prdt_cd,
+        "OVRS_EXCG_CD": exchange_code,
+        "OVRS_ORD_UNPR": _num(price),
+        "ITEM_CD": symbol,
     }
 
 

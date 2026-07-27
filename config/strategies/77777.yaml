@@ -1,0 +1,46 @@
+name: '77777'
+label: '77777'
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: <
+    right:
+      kind: const
+      value: 30
+  exit:
+  - left:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: <
+    right:
+      kind: const
+      value: 30
+timeframe: 5m
+symbols:
+- AAPL
+cash: '100000'
+stop_pct: '0.05'
+created_at: '2026-07-27T14:09:14.063284+00:00'
+start: ''
+end: ''
+backtest:
+  symbol: AAPL
+  bars: 173
+  fills: 0
+  total_return_pct: '0'
+  sharpe: 0.0
+  max_drawdown: 0.0
+  win_rate: 0.0
+  digest: e3b0c44298fc1c14
+  report: AAPL_rule_5m.html
+  ran_at: '2026-07-27T14:09:28.458220+00:00'

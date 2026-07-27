@@ -98,6 +98,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   .down { color: #1a56c0; }
   tr.total td { border-top: 2px solid #8888; font-weight: bold; }
   button.mini { font-size: 11px; padding: 1px 6px; margin-left: 6px; cursor: pointer; }
+  /* 계좌에서 가장 먼저 봐야 할 숫자 — 실제로 살 수 있는 돈. */
+  .big { font-size: 15px; margin-bottom: 8px; }
+  .big b { font-size: 19px; }
+  .big .sub { display: inline; margin-left: 8px; }
   form { font-size: 12px; margin-bottom: 10px; }
   label { display: inline-block; margin: 0 10px 6px 0; }
   input, select { font-family: inherit; font-size: 12px; padding: 2px 4px; }
@@ -529,11 +533,24 @@ function cashBox(a) {
   const usd = a.cash.find(c => c.currency === "USD");
   const zeroUsd = usd && Number(usd.deposit) === 0 && Number(usd.available) === 0;
   const note = zeroUsd
-    ? `<div class="sub"><b>USD 가 0 이어도 주문은 될 수 있다.</b> 이 계좌가 원화
-       통합증거금이면 외화예수금은 0 이고, 주문가능금액은 원화 자산에서 환산된다
-       (KIS_NOTES §5). 여기 숫자는 <b>외화</b> 기준이다.</div>`
+    ? `<div class="sub">이 표는 <b>외화</b> 기준이다. 계좌가 원화 통합증거금이면
+       외화예수금은 0 이고, 실제로 살 수 있는 돈은 <b>맨 위의 주문가능금액</b>이다
+       (KIS_NOTES §5).</div>`
     : "";
-  return table + note;
+  return orderableBox(a.orderable) + table + note;
+}
+
+// ★ 사용자가 "잔고"라고 부르는 숫자. 예수금이 아니라 이것이다.
+//   외화예수금 0 · 주문가능금액 $99,335 인 계좌를 보고 "잔고가 0으로 나온다"는
+//   보고를 받았다 — 큰 글씨로 맨 위에 둔다.
+function orderableBox(o) {
+  if (!o) {
+    return `<div class="sub">주문가능금액을 조회하지 못했다.
+      아래 예수금은 외화 기준이라 실제 매수 여력과 다를 수 있다.</div>`;
+  }
+  return `<div class="big">주문가능금액
+    <b>${esc(trim(o.amount))} ${esc(o.currency)}</b>
+    <span class="sub">환율 ${esc(trim(o.exchange_rate))}</span></div>`;
 }
 
 function engineBox(e) {

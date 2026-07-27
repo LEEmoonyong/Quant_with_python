@@ -1233,3 +1233,15 @@ def test_전략_이름의_HTML_은_이스케이프된다():
     )
     assert "<b>" not in html
     assert "&lt;b&gt;&amp;hi&lt;/b&gt;" in html
+
+
+def test_계좌_화면이_주문가능금액을_먼저_보여준다():
+    """★ 실측 보고 ★ 외화예수금 0 · 주문가능금액 $99,335 인 계좌를 보고
+    "잔고가 0으로 나온다"는 보고를 받았다. 사람이 "잔고"라고 부르는 숫자는
+    예수금이 아니라 주문가능금액이므로, 그것을 맨 위에 크게 둔다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "주문가능금액" in PAGE_HTML
+    assert "orderableBox(a.orderable)" in PAGE_HTML
+    # 조회 실패해도 화면이 그 사실을 말해야 한다
+    assert "주문가능금액을 조회하지 못했다" in PAGE_HTML

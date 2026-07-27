@@ -215,6 +215,32 @@ class KisRestClient:
         )
         return codec.decode_cash_detail(resp)
 
+    async def orderable(
+        self, *, symbol: str, price: Decimal, exchange_code: str
+    ) -> codec.OrderableCash:
+        """지금 **얼마까지 살 수 있나** (§17-B).
+
+        `cash()` 와 다른 숫자다. 원화 통합증거금 계좌는 외화예수금이 0 이어도
+        주문가능금액이 10만 달러일 수 있다(실측 2026-07-28). 예수금만 보고
+        "돈이 없다"고 판단하면 안 되는 이유가 그것이다.
+
+        종목·단가는 API 가 요구해서 넣는다. 금액 자체는 계좌 단위이며(실측: 종목·
+        단가를 바꿔도 같았다) 수량(`max_qty`)만 그 단가에 따라 달라진다.
+        """
+        resp, _ = await self._get(
+            codec.PATH_PSAMOUNT,
+            codec.psamount_tr_id(self._env),
+            codec.psamount_query(
+                cano=self._cano,
+                acnt_prdt_cd=self._prdt,
+                exchange_code=exchange_code,
+                symbol=symbol,
+                price=price,
+            ),
+            tr_cont="",
+        )
+        return codec.decode_psamount(resp, symbol=symbol, price=price)
+
     # ------------------------------------------------------------------
     # 주문 전송 (§12·§16) — ★ UNKNOWN 경로를 먼저 읽을 것 ★
     # ------------------------------------------------------------------

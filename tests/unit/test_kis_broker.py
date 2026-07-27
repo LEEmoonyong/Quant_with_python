@@ -38,6 +38,7 @@ class FakeRest:
         self._cash_detail: list[codec.CurrencyCash] = []
         self.balance_detail_calls = 0
         self.cash_detail_calls = 0
+        self.orderable_calls: list[tuple] = []
 
     async def submit(self, order: Order, *, exchange: codec.UsExchange) -> Order:
         self.submit_calls.append(order)
@@ -64,6 +65,17 @@ class FakeRest:
     async def cash_detail(self) -> list[codec.CurrencyCash]:
         self.cash_detail_calls += 1
         return list(self._cash_detail)
+
+    async def orderable(self, *, symbol, price, exchange_code):  # noqa: ANN001, ANN202
+        self.orderable_calls.append((symbol, price, exchange_code))
+        return codec.OrderableCash(
+            amount=Decimal("99335.56"),
+            currency="USD",
+            max_qty=Decimal("491"),
+            exchange_rate=Decimal("1465.4"),
+            reference_symbol=symbol,
+            reference_price=price,
+        )
 
 
 @pytest.fixture
@@ -469,3 +481,24 @@ async def test_계좌_조회는_주문_상태를_바꾸지_않는다(state: Sqli
     assert (await broker.get_order("c1")).status is OrderStatus.UNKNOWN
     with pytest.raises(BrokerError, match="UNKNOWN"):
         await broker.submit(make_order(cid="c2"))
+
+
+async def test_orderable_은_거래소를_해석해_넘긴다(state: SqliteStateStore) -> None:
+    """★ 거래소 코드를 추측하지 않는다 (Phase 4-1 ④-a). 주문과 같은 매핑을 쓴다."""
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest, resolve_exchange=lambda _s: codec.UsExchange.NYSE)
+
+    got = await broker.orderable(symbol="KO", price=Decimal("70"))
+
+    assert got.amount == Decimal("99335.56")
+    assert rest.orderable_calls == [("KO", Decimal("70"), "NYSE")]
+
+
+async def test_orderable_은_매핑에_없는_심볼을_거부한다(state: SqliteStateStore) -> None:
+    broker = KISBroker(
+        rest=FakeRest(),  # type: ignore[arg-type]
+        state=state,
+        now=lambda: NOW,
+    )  # resolve_exchange 없음
+    with pytest.raises(ConfigError, match="resolve_exchange"):
+        await broker.orderable(symbol="AAPL", price=Decimal("100"))

@@ -213,6 +213,18 @@ class KISBroker:
         """통화별 예수금·사용가능·출금가능·환율 (§17-A). 화면용."""
         return await self._rest.cash_detail()
 
+    async def orderable(self, *, symbol: str, price: Decimal) -> codec.OrderableCash:
+        """지금 얼마까지 살 수 있나 (§17-B). **예수금과 다른 숫자다.**
+
+        거래소는 주문과 **같은 매핑**으로 해석한다 — 여기만 기본값을 쓰면 그 값이
+        맞는지 아무도 확인하지 않게 된다 (Phase 4-1 ④-a).
+        """
+        return await self._rest.orderable(
+            symbol=symbol,
+            price=price,
+            exchange_code=codec.order_exchange_code(self._exchange(symbol)),
+        )
+
     def on_fill(self, handler: Callable[[Fill], Awaitable[None]]) -> None:
         self._fill_handlers.append(handler)
 

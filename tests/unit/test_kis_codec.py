@@ -661,3 +661,69 @@ def test_decode_price_tick_zero_price_raises() -> None:
 def test_decode_price_tick_short_payload_raises() -> None:
     with pytest.raises(BrokerError):
         codec.decode_price_tick(["a", "b"], received_at=AS_OF)
+
+
+# ----------------------------------------------------------------------
+# 주문가능금액 → OrderableCash (§17-B) — 계좌에 "얼마까지 살 수 있나"
+# ----------------------------------------------------------------------
+def _psamount_resp() -> dict[str, object]:
+    """실측 응답 (모의계좌, 2026-07-28, AAPL@200)."""
+    return {
+        "rt_cd": "0",
+        "msg_cd": "x",
+        "msg1": "y",
+        "output": {
+            "tr_crcy_cd": "USD",
+            "ord_psbl_frcr_amt": "99335.56",
+            "ovrs_ord_psbl_amt": "99335.56",
+            "max_ord_psbl_qty": "491",
+            "exrt": "1465.4000000000",
+        },
+    }
+
+
+def test_decode_psamount() -> None:
+    got = codec.decode_psamount(_psamount_resp(), symbol="AAPL", price=Decimal("200"))
+    assert got.amount == Decimal("99335.56")
+    assert got.currency == "USD"
+    assert got.max_qty == Decimal("491")
+    assert got.exchange_rate == Decimal("1465.4000000000")
+    assert got.reference_symbol == "AAPL"
+    assert got.reference_price == Decimal("200")
+
+
+def test_decode_psamount_propagates_failure() -> None:
+    with pytest.raises(BrokerError):
+        codec.decode_psamount(
+            {"rt_cd": "1", "msg_cd": "E", "msg1": "f"}, symbol="AAPL", price=Decimal("200")
+        )
+
+
+def test_psamount_query() -> None:
+    q = codec.psamount_query(
+        cano=CANO,
+        acnt_prdt_cd=PRDT,
+        exchange_code="NASD",
+        symbol="AAPL",
+        price=Decimal("200"),
+    )
+    assert q == {
+        "CANO": CANO,
+        "ACNT_PRDT_CD": PRDT,
+        "OVRS_EXCG_CD": "NASD",
+        "OVRS_ORD_UNPR": "200",
+        "ITEM_CD": "AAPL",
+    }
+
+
+def test_psamount_query_는_단가를_지수표기로_보내지_않는다() -> None:
+    """`1E+2` 를 보내면 KIS 가 못 읽는다 (주문 인코딩과 같은 규약)."""
+    q = codec.psamount_query(
+        cano=CANO, acnt_prdt_cd=PRDT, exchange_code="NASD", symbol="AAPL", price=Decimal("100")
+    )
+    assert q["OVRS_ORD_UNPR"] == "100"
+
+
+def test_psamount_tr_id() -> None:
+    assert codec.psamount_tr_id("paper") == "VTTS3007R"
+    assert codec.psamount_tr_id("live") == "TTTS3007R"

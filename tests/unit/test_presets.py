@@ -355,3 +355,87 @@ def test_화면에_심볼_입력칸이_없다():
     from qus.web.page import PAGE_HTML
 
     assert "bd-symbols" not in PAGE_HTML
+
+
+# ----------------------------------------------------------------------
+# 0 체결 백테스트는 검증이 아니다 (실측 2026-07-28)
+# ----------------------------------------------------------------------
+def _bt_result(fills: int, symbols=("AAPL",)) -> dict:  # noqa: ANN001
+    return {
+        "symbols": list(symbols),
+        "bars": 173,
+        "fills": fills,
+        "total_return_pct": "0",
+        "sharpe": 0.0,
+        "max_drawdown": 0.0,
+        "win_rate": 0.0,
+        "digest": "e3b0c44298fc1c14",
+        "report": "AAPL_rule_5m.html",
+    }
+
+
+def _save_unvalidated(directory: Path, name: str = "zero") -> None:
+    from qus.presets import Preset, save
+
+    save(
+        Preset(
+            name=name,
+            label=name,
+            rules={
+                "entry": [
+                    {
+                        "left": {"kind": "indicator", "name": "rsi", "args": {"period": 14}},
+                        "op": "<",
+                        "right": {"kind": "const", "value": 30},
+                    }
+                ],
+                "exit": [
+                    {
+                        "left": {"kind": "indicator", "name": "rsi", "args": {"period": 14}},
+                        "op": ">",
+                        "right": {"kind": "const", "value": 70},
+                    }
+                ],
+            },
+            timeframe="5m",
+            symbols=(),
+            cash=Decimal("100000"),
+            stop_pct=Decimal("0.05"),
+            created_at=datetime(2026, 7, 28, tzinfo=UTC),
+        ),
+        directory,
+    )
+
+
+def test_체결이_0이면_검증으로_치지_않는다(tmp_path: Path):
+    """★ 실측 ★ 진입·청산 조건이 같은 전략이 173봉 0체결로 돌았는데 '검증됨'이
+    됐고, 그대로 자동매매 그룹에 들어가 2시간 동안 주문을 한 건도 내지 않았다.
+
+    **한 번도 사고팔지 않은 백테스트는 그 전략에 대해 아무것도 증명하지 않는다.**
+    게이트 4가 보는 것이 이 기록이므로, 여기서 막지 않으면 게이트가 통과시킨다.
+    """
+    from qus.core.errors import ConfigError
+    from qus.presets import load
+    from qus.web import service
+
+    _save_unvalidated(tmp_path)
+    with pytest.raises(ConfigError, match="체결이 한 건도"):
+        service.record_backtest(
+            "zero", _bt_result(fills=0), directory=tmp_path, now=datetime(2026, 7, 28, tzinfo=UTC)
+        )
+
+    assert load("zero", tmp_path).backtest is None, "거부됐는데 기록이 남으면 안 된다"
+
+
+def test_체결이_있으면_검증된다(tmp_path: Path):
+    from qus.presets import load
+    from qus.web import service
+
+    _save_unvalidated(tmp_path)
+    service.record_backtest(
+        "zero", _bt_result(fills=4), directory=tmp_path, now=datetime(2026, 7, 28, tzinfo=UTC)
+    )
+
+    saved = load("zero", tmp_path)
+    assert saved.backtest is not None
+    assert saved.backtest["fills"] == 4

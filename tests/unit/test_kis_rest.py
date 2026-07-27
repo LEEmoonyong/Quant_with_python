@@ -348,3 +348,56 @@ async def test_rate_limit_raises_and_degrades() -> None:
 
     # 즉시 재시도하지 않고(1회 요청) 버킷을 낮춘다.
     assert limiter.degraded == 1
+
+
+# ----------------------------------------------------------------------
+# orderable — "얼마까지 살 수 있나" (§17-B)
+# ----------------------------------------------------------------------
+def psamount_page() -> dict:
+    return {
+        "rt_cd": "0",
+        "msg_cd": "x",
+        "msg1": "y",
+        "output": {
+            "tr_crcy_cd": "USD",
+            "ovrs_ord_psbl_amt": "99335.56",
+            "max_ord_psbl_qty": "491",
+            "exrt": "1465.4000000000",
+        },
+    }
+
+
+async def test_orderable_decodes() -> None:
+    handler = Handler(httpx.Response(200, json=psamount_page()))
+
+    got = await make_client(handler).orderable(
+        symbol="AAPL", price=Decimal("200"), exchange_code="NASD"
+    )
+
+    assert got.amount == Decimal("99335.56")
+    assert got.max_qty == Decimal("491")
+    assert got.reference_symbol == "AAPL"
+    assert got.reference_price == Decimal("200")
+    req = handler.requests[0]
+    assert req.url.path == codec.PATH_PSAMOUNT
+    assert req.headers["tr_id"] == "VTTS3007R"  # 모의
+    assert req.url.params["ITEM_CD"] == "AAPL"
+    assert req.url.params["OVRS_ORD_UNPR"] == "200"
+    assert req.url.params["OVRS_EXCG_CD"] == "NASD"
+
+
+async def test_orderable_passes_rate_limiter() -> None:
+    limiter = SpyLimiter()
+    handler = Handler(httpx.Response(200, json=psamount_page()))
+    await make_client(handler, limiter=limiter).orderable(
+        symbol="AAPL", price=Decimal("200"), exchange_code="NASD"
+    )
+    assert limiter.acquired == 1
+
+
+async def test_orderable_propagates_failure() -> None:
+    resp = httpx.Response(200, json={"rt_cd": "1", "msg_cd": "E", "msg1": "실패"})
+    with pytest.raises(BrokerError):
+        await make_client(Handler(resp)).orderable(
+            symbol="AAPL", price=Decimal("200"), exchange_code="NASD"
+        )
