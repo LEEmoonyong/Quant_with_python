@@ -205,6 +205,10 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
   <div class="box">
     <h3>2. 진입 조건 (전부 만족해야 매수)</h3>
+    <div class="sub">한 줄은 <b>왼쪽 [연산자] 오른쪽</b> 비교다. 양쪽 모두 지표·가격·상수
+      중에서 고른다 — 흔한 형태는 <code>RSI &lt; 30</code>(지표↔상수),
+      <code>SMA(20) cross_above SMA(60)</code>(지표↔지표),
+      <code>종가 &gt; SMA(200)</code>(가격↔지표)이다.</div>
     <div id="bd-entry"></div>
     <button type="button" data-add-cond="entry">+ 조건 추가</button>
   </div>
@@ -966,15 +970,20 @@ function operandFields(side) {
   //
   // 값에 종류를 접두사로 넣어(`indicator:rsi` / `talib:CCI`) 서버로 보낼 때
   // 갈린다 — 사용자는 그 구분을 몰라도 된다.
+  // 오른쪽 기본값은 **상수**다. 양쪽 다 지표로 두면 `adx < adx` 로 시작하는데,
+  // 그건 항상 거짓이라 **절대 걸리지 않는 규칙**이고 "지표를 두 개 골라야 하나"로
+  // 읽힌다. 가장 흔한 조건은 `지표 < 상수`(RSI < 30)다.
+  const right = side === "r";
   return `<select data-f="${side}-kind">
-      <option value="indicator">지표</option>
+      <option value="indicator"${right ? "" : " selected"}>지표</option>
       <option value="price">가격</option>
-      <option value="const">상수</option>
+      <option value="const"${right ? " selected" : ""}>상수</option>
     </select>
     <select data-f="${side}-ind">${indicatorOptions()}</select>
     <select data-f="${side}-price" style="display:none">${RULE_META.prices.map(p =>
       `<option>${esc(p)}</option>`).join("")}</select>
-    <input data-f="${side}-const" size="6" value="0" style="display:none">
+    <input data-f="${side}-const" size="6" value="${right ? 30 : 0}"
+      style="display:${right ? "" : "none"}">
     <select data-f="${side}-taout" style="display:none"></select>
     <span data-f="${side}-args"></span>`;
 }

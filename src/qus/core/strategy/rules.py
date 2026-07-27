@@ -329,11 +329,21 @@ def parse_condition(
     left, right = raw.get("left"), raw.get("right")
     if not isinstance(left, Mapping) or not isinstance(right, Mapping):
         raise StrategyError(f"조건에 left/right 가 필요하다: {raw!r}")
-    return Condition(
+    condition = Condition(
         left=parse_operand(left, talib=talib),
         op=op,
         right=parse_operand(right, talib=talib),
     )
+    # ★ 양쪽이 완전히 같으면 **절대 걸리지 않거나 항상 걸리는** 조건이다
+    # (`adx(20) < adx(20)` 은 언제나 거짓, `>=` 는 언제나 참). 화면 기본값을
+    # 그대로 두고 저장하면 나오는 모양이라 실제로 만들어진다. 조용히 안 되는
+    # 전략을 만들지 않는다.
+    if condition.left == condition.right:
+        raise StrategyError(
+            f"양쪽이 같은 조건이다: {condition.describe()}. "
+            "자기 자신과 비교하면 결과가 늘 같아 신호가 나지 않는다"
+        )
+    return condition
 
 
 def parse_rules(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None) -> RuleSpec:

@@ -310,3 +310,24 @@ def test_빌더로_만든_규칙이_SmaCross_와_같은_거래를_낸다():
         f"  Rule    : fills={built.fill_count} digest={built.digest()}"
     )
     assert built.final_equity == hand.final_equity
+
+
+def test_양쪽이_같은_조건은_거부된다():
+    """★ `adx(20) < adx(20)` 은 언제나 거짓이라 **절대 걸리지 않는 규칙**이다.
+
+    화면 기본값을 그대로 두고 저장하면 나오던 모양이라 실제로 만들어졌다.
+    조용히 안 되는 전략을 만들지 않는다.
+    """
+    same = ind("adx", period=20)
+    with pytest.raises(StrategyError, match="양쪽이 같은"):
+        parse_condition(cond(same, "<", ind("adx", period=20)))
+
+
+def test_인자가_다르면_통과한다():
+    """`sma(20) > sma(60)` 은 정상이다 — 이름이 같아도 인자가 다르면 다른 계열이다."""
+    c = parse_condition(cond(ind("sma", period=20), ">", ind("sma", period=60)))
+    assert c.left != c.right
+
+
+def test_종류가_다르면_통과한다():
+    parse_condition(cond(price("close"), ">", ind("sma", period=200)))

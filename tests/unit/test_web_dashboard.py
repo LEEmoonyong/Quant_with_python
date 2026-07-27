@@ -873,3 +873,18 @@ def test_화면이_봉_없음에_받기_버튼을_띄운다():
     assert 'err.code !== "no_bars"' in PAGE_HTML
     # 차트와 백테스트 양쪽에서 쓴다
     assert PAGE_HTML.count("noBarsBox(err)") == 2
+
+
+def test_조건의_오른쪽_기본값은_상수다():
+    """★ 양쪽 다 지표로 두면 `adx < adx` 로 시작한다 — 절대 걸리지 않는 규칙이고
+    "지표를 두 개 골라야 하나"로 읽힌다. 흔한 조건은 `지표 < 상수`(RSI < 30)다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'const"${right ? " selected" : ""}' in PAGE_HTML
+    assert 'const" size="6" value="${right ? 30 : 0}"' in PAGE_HTML
+
+
+def test_조건_한_줄이_무엇인지_화면이_말한다():
+    from qus.web.page import PAGE_HTML
+
+    assert "왼쪽 [연산자] 오른쪽" in PAGE_HTML
