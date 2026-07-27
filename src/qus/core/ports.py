@@ -37,8 +37,10 @@ class MarketDataFeed(Protocol):
     def is_delayed(self) -> bool:
         """지연 시세면 True.
 
-        LiveEngine 은 intraday 전략에서 True 면 실행을 거부한다.
-        지연 시세로 분봉 매매를 하면 이미 지나간 가격에 주문하는 셈이다 (KIS_NOTES §3).
+        **장중(M1~H1) 세션은 이 값이 True 면 시작되지 않는다.** 지연 시세로 분봉
+        매매를 하면 이미 지나간 가격에 주문하는 셈이다 (KIS_NOTES §3).
+        강제하는 곳은 `qus.cli._make_bar_source` 다 — 거기가 TF 와 피드가 만나는
+        유일한 자리다. 일봉/주봉은 실시간 틱을 쓰지 않으므로 이 값과 무관하다 (D-008).
         """
         ...
 

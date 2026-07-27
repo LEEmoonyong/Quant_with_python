@@ -870,6 +870,21 @@ def _make_bar_source(
     from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
 
     if tf.is_intraday():
+        # ★ 지연 시세로 분봉 매매를 하지 않는다.
+        #
+        # `ports.MarketDataFeed.is_delayed` 가 "intraday 는 거부한다"고 적어 둔 규칙인데
+        # **그 값을 읽는 코드가 없었다**(실측 2026-07-27). 지금은 Alpaca 가 False 라
+        # 드러나지 않지만, Phase 5 에서 시세를 KIS 로 바꾸면 신청 상태에 따라 지연
+        # 시세가 오고 그때 조용히 분봉 매매가 돈다 — 이미 지나간 가격에 주문하는
+        # 셈이다 (KIS_NOTES §3).
+        #
+        # 속성이 없는 피드(리플레이 등)는 막지 않는다. 모르는 것을 지연으로 보면
+        # 정상 실행을 거부하게 된다.
+        if getattr(feed, "is_delayed", False):
+            raise ConfigError(
+                f"지연 시세로는 {tf.value} 매매를 할 수 없다. 이미 지나간 가격에 "
+                "주문하게 된다 (KIS_NOTES §3) — 실시간 시세를 쓰거나 일봉으로 돌릴 것"
+            )
         return TickAggregatedBarSource(feed, calendar=session_calendar)  # type: ignore[arg-type]
 
     # 지역 import 규약은 이 파일의 나머지와 같다 — CLI 를 import 하는 것만으로
