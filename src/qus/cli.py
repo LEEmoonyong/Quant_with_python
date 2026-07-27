@@ -831,6 +831,53 @@ def _resolve_paper_strategy(
     return CompositeStrategy(strategies, timeframe=args.tf)
 
 
+def _make_bar_source(
+    tf: Timeframe,
+    feed: object,
+    secrets: Secrets,
+    settings: Mapping[str, object],
+    session_calendar: MarketCalendar | None,
+) -> object:
+    """타임프레임에 맞는 `BarSource` 를 만든다 — **D-008 의 이원화**.
+
+    | TF | 소스 | 봉이 만들어지는 시점 |
+    |---|---|---|
+    | M1~H1 | `TickAggregatedBarSource` | 봉 경계 도달 시 (틱 집계) |
+    | D1/W1 | `ScheduledBarSource` | 정규장 마감 + `data.daily_bar_delay_min` |
+
+    ★ 이 분기가 없던 동안 **일봉 그룹이 틱으로 일봉을 만들고 있었다**(실측
+    2026-07-26). D-008 이 ★가장 중요★ 로 표시하며 금지한 바로 그 동작이다.
+    틱으로 집계한 D1 은 백테스트가 쓰는 수정종가 기반 D1 과 다르므로, 백테스트가
+    가리킨 파라미터가 실전으로 옮겨지지 않는다.
+
+    D1 경로는 캘린더를 **반드시** 요구한다(폐장 시각을 알아야 조회 시점을 정한다).
+    `market.session` 설정과 무관하게 만드는 이유가 그것이다 — 그 설정은 "장중 봉을
+    정규장 틱만으로 만들 것인가"(D-016)이지 "일봉을 언제 받을 것인가"가 아니다.
+    """
+    from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
+
+    if tf.is_intraday():
+        return TickAggregatedBarSource(feed, calendar=session_calendar)  # type: ignore[arg-type]
+
+    # 지역 import 규약은 이 파일의 나머지와 같다 — CLI 를 import 하는 것만으로
+    # pandas_market_calendars·httpx 가 딸려 오지 않게 한다.
+    from qus.adapters.calendar.pmc_calendar import PmcCalendar
+    from qus.adapters.data.scheduled_bar_source import ScheduledBarSource
+    from qus.config import load_calendar_exchange
+
+    calendar = session_calendar or PmcCalendar(load_calendar_exchange(settings))
+    data = settings.get("data")
+    delay = 30
+    if isinstance(data, dict):
+        delay = int(data.get("daily_bar_delay_min", 30))
+    return ScheduledBarSource(
+        calendar=calendar,
+        vendor=_create_vendor(_vendor_name(settings, tf), secrets),
+        repository=_make_duckdb_repo(),
+        daily_bar_delay_min=delay,
+    )
+
+
 def _build_paper(
     args: argparse.Namespace, secrets: Secrets, settings: Mapping[str, Any]
 ) -> PaperSession:
@@ -841,7 +888,6 @@ def _build_paper(
     from qus.adapters.broker.kis_broker import KISBroker
     from qus.adapters.calendar.pmc_calendar import PmcCalendar
     from qus.adapters.data.alpaca_feed import AlpacaFeed
-    from qus.adapters.data.tick_bar_source import TickAggregatedBarSource
     from qus.adapters.data.vendor_rest import AlpacaVendor
     from qus.adapters.indicators.numpy_set import NumpyIndicators
     from qus.adapters.kis.auth import ApprovalManager, TokenManager
@@ -927,7 +973,7 @@ def _build_paper(
     feed = AlpacaFeed(
         secrets.alpaca_api_key, secrets.alpaca_api_secret, feed=secrets.alpaca_data_feed
     )
-    bar_source = TickAggregatedBarSource(feed, calendar=session_calendar)
+    bar_source = _make_bar_source(args.tf, feed, secrets, settings, session_calendar)
 
     approval = ApprovalManager(
         base_url=rest_base, app_key=secrets.app_key, app_secret=secrets.app_secret
