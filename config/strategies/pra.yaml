@@ -1,0 +1,35 @@
+name: pra
+label: PRA
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: <
+    right:
+      kind: price
+      name: close
+  exit: []
+timeframe: 15m
+symbols:
+- AAPL
+cash: '100000'
+stop_pct: '0.05'
+created_at: '2026-07-27T17:01:24.770254+00:00'
+start: ''
+end: ''
+backtest:
+  symbol: AAPL
+  bars: 510
+  fills: 496
+  total_return_pct: '432.8859700'
+  sharpe: -2.260874500076832
+  max_drawdown: -1.2425275177402102
+  win_rate: 0.0
+  digest: 4db274c2111360eb
+  report: AAPL_rule_15m.html
+  ran_at: '2026-07-27T17:06:03.144557+00:00'

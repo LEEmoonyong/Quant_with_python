@@ -439,3 +439,46 @@ def test_체결이_있으면_검증된다(tmp_path: Path):
     saved = load("zero", tmp_path)
     assert saved.backtest is not None
     assert saved.backtest["fills"] == 4
+
+
+def test_자산이_음수가_된_백테스트는_검증으로_치지_않는다(tmp_path: Path):
+    """★ 실측 2026-07-28 ★ MDD -124.25% 인 결과가 '검증됨'으로 저장됐다.
+
+    낙폭이 -100% 를 넘는다는 것은 **자산이 0 아래로 내려갔다**는 뜻이다. 현금
+    계좌에서 일어날 수 없는 일이고, 실제로 그 백테스트는 현금이 -$1,787만까지
+    갔다(10만 달러 계좌로 1,842만 달러어치를 들고 있었다).
+
+    시뮬 브로커는 매수여력을 **일부러** 검사하지 않는다("리스크 계층의 책임",
+    `sim_broker` docstring). 그런데 백테스트에는 그 리스크 계층이 없다. 그 구멍이
+    막히기 전까지, 최소한 **불가능한 결과가 검증을 통과하지는 않게** 한다.
+    """
+    from qus.core.errors import ConfigError
+    from qus.presets import load
+    from qus.web import service
+
+    _save_unvalidated(tmp_path)
+    result = _bt_result(fills=496)
+    result["max_drawdown"] = -1.2425275177402102
+
+    with pytest.raises(ConfigError, match="자산이 0 아래"):
+        service.record_backtest(
+            "zero", result, directory=tmp_path, now=datetime(2026, 7, 28, tzinfo=UTC)
+        )
+
+    assert load("zero", tmp_path).backtest is None
+
+
+def test_낙폭이_100퍼센트_미만이면_검증된다(tmp_path: Path):
+    """-99% 는 처참하지만 가능한 결과다. 가능한 것을 막지 않는다."""
+    from qus.presets import load
+    from qus.web import service
+
+    _save_unvalidated(tmp_path)
+    result = _bt_result(fills=10)
+    result["max_drawdown"] = -0.99
+
+    service.record_backtest(
+        "zero", result, directory=tmp_path, now=datetime(2026, 7, 28, tzinfo=UTC)
+    )
+
+    assert load("zero", tmp_path).backtest is not None
