@@ -5,12 +5,12 @@ cash: '100000'
 tickers:
 - symbol: AAPL
   presets:
-  - pra
+  - macd-x-15m
   timeframe: 15m
   order_type: MARKETABLE_LIMIT
-  start: '2026-07-26'
-  end: '2026-07-26'
-  weight_pct: '20'
+  start: '2026-07-30'
+  end: '2026-08-07'
+  weight_pct: '1'
   entry:
     count: 1
     trigger: signal
@@ -24,12 +24,12 @@ tickers:
     step_pct: '1'
 - symbol: MSFT
   presets:
-  - pra
+  - macd-x-15m
   timeframe: 15m
   order_type: MARKETABLE_LIMIT
-  start: '2026-07-26'
-  end: '2026-07-26'
-  weight_pct: '20'
+  start: '2026-07-30'
+  end: '2026-08-07'
+  weight_pct: '1'
   entry:
     count: 1
     trigger: signal
@@ -43,12 +43,12 @@ tickers:
     step_pct: '2'
 - symbol: TSLA
   presets:
-  - pra
+  - macd-x-15m
   timeframe: 15m
   order_type: MARKETABLE_LIMIT
-  start: '2026-07-26'
-  end: '2026-07-30'
-  weight_pct: '20'
+  start: '2026-07-30'
+  end: '2026-08-07'
+  weight_pct: '1'
   entry:
     count: 1
     trigger: signal
@@ -62,12 +62,12 @@ tickers:
     step_pct: '0'
 - symbol: META
   presets:
-  - pra
+  - macd-x-15m
   timeframe: 15m
   order_type: MARKETABLE_LIMIT
-  start: '2026-07-26'
-  end: '2026-07-30'
-  weight_pct: '20'
+  start: '2026-07-30'
+  end: '2026-08-07'
+  weight_pct: '1'
   entry:
     count: 1
     trigger: signal
@@ -81,12 +81,12 @@ tickers:
     step_pct: '0'
 - symbol: AMZN
   presets:
-  - pra
+  - macd-x-15m
   timeframe: 15m
   order_type: MARKETABLE_LIMIT
-  start: '2026-07-26'
-  end: '2026-07-30'
-  weight_pct: '20'
+  start: '2026-07-30'
+  end: '2026-08-07'
+  weight_pct: '1'
   entry:
     count: 1
     trigger: signal
@@ -98,5 +98,5 @@ tickers:
     count: 1
     trigger: signal
     step_pct: '0'
-created_at: '2026-07-27T17:20:40.302515+00:00'
+created_at: '2026-07-30T15:35:45.282308+00:00'
 enabled: true
