@@ -1245,3 +1245,22 @@ def test_계좌_화면이_주문가능금액을_먼저_보여준다():
     assert "orderableBox(a.orderable)" in PAGE_HTML
     # 조회 실패해도 화면이 그 사실을 말해야 한다
     assert "주문가능금액을 조회하지 못했다" in PAGE_HTML
+
+
+def test_종료일_안내가_실제_동작과_맞는다():
+    """★ 실측 ★ 화면이 "하루만 돌리려면 시작·종료를 같은 날로" 라고 안내했는데,
+    그렇게 만든 그룹은 **단 하루도 매수하지 못한다** (종료일부터 새 진입이 막힌다).
+    사용자가 안내대로 설정하고 하루를 날렸다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "하루만 돌리려면 시작·종료를 같은 날로" not in PAGE_HTML, "틀린 안내가 남아 있다"
+    assert "종료일은" in PAGE_HTML and "정리하는 날" in PAGE_HTML
+    assert "다음 날" in PAGE_HTML
+
+
+def test_확인_창이_오늘_매수_가능한지_알려준다():
+    """게이트 통과 = 오늘 매수 가능, 이 아니다. 그 차이를 화면이 말해야 한다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "c.entry_open" in PAGE_HTML
+    assert "오늘 새로 매수할 수 있는 티커가 없다" in PAGE_HTML

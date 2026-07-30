@@ -45,7 +45,10 @@ GROUP_FORM = """  <details><summary>그룹 만들기 / 수정</summary>
         <label>시작 <input name="start" type="date"></label>
         <label>종료 <input name="end" type="date"></label>
         <label>비율% <input name="weight_pct" value="20" size="4"></label>
-        <div class="sub">하루만 돌리려면 시작·종료를 같은 날로. 기간은 필수다.</div>
+        <div class="sub"><b>종료일은 "정리하는 날"이다 — 그날부터는 새로 사지 않고,
+          보유가 있으면 청산한다.</b> 그래서 시작·종료를 <b>같은 날로 두면 단 하루도
+          매수하지 못한다.</b> 하루만 매매하려면 종료일을 그 <b>다음 날</b>로.
+          기간은 필수다.</div>
       </fieldset>
 
       <fieldset><legend>티커별 설정</legend>
@@ -731,9 +734,19 @@ async function loadGroups(env) {
       // 여기까지 왔다면 설치는 확인된 상태다 — 다른 기계로 옮길 때 필요한 정보다.
       const needs = (c.requires_talib && c.requires_talib.length)
         ? `\nTA-Lib 필요: ${c.requires_talib.join(", ")}` : "";
+      // ★ 게이트를 통과했다고 오늘 매수가 되는 것은 아니다. 종료일부터는 새 진입이
+      //   막히는데 게이트는 종료일을 포함해 통과시킨다 — 그 차이를 여기서 말한다.
+      //   말하지 않으면 "시작은 됐는데 하루 종일 아무 일도 없는" 상태가 된다.
+      const open = c.entry_open || [];
+      const entry = open.length
+        ? `\n오늘 매수 가능: ${open.join(", ")}`
+        : `\n\n※ 오늘 새로 매수할 수 있는 티커가 없다 (종료일이 지났거나 오늘이다).` +
+          `\n   종료일은 정리하는 날이라 그날부터는 새로 사지 않는다.` +
+          `\n   계속 매매하려면 종료일을 미룰 것.`;
       alert(`돌릴 수 있다\n\n환경: ${c.env}\n실전: ${c.is_live}\n` +
             `티커: ${c.symbols.join(", ")}\n거래소: ${JSON.stringify(c.exchanges)}\n` +
-            `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}` + needs);
+            `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}` +
+            entry + needs);
     } catch (err) { alert("돌릴 수 없다\\n\\n" + err.message); }
   });
 

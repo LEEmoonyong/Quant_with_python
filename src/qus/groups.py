@@ -678,4 +678,14 @@ def check_runnable(
         "window": f"{group.start} ~ {group.end}",
         "single_day": group.is_single_day(),
         "days_left": (group.end - today).days,
+        # ★ 오늘 **새로 매수할 수 있는** 티커 (실측 2026-07-30).
+        #
+        # 게이트 4는 `start <= today <= end` 로 종료일을 포함해 통과시키는데,
+        # `SignalPlanner.apply_window` 는 **종료일부터** 새 진입을 막는다(설계이자
+        # 테스트로 못 박힌 동작 — 종료일은 정리하는 날이다). 두 판정이 어긋나므로
+        # "세션은 떴는데 하루 종일 아무 주문도 안 나가는" 상태가 만들어진다.
+        #
+        # 막지는 않는다 — 보유가 있으면 그 세션이 청산을 해야 한다. 대신 말해 준다.
+        "entry_open": [t.symbol for t in group.tickers if today < t.end],
+        "entry_closed": [t.symbol for t in group.tickers if today >= t.end],
     }

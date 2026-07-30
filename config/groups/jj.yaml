@@ -1,0 +1,102 @@
+name: jj
+label: JJ
+env: paper
+cash: '100000'
+tickers:
+- symbol: AAPL
+  presets:
+  - pra
+  timeframe: 15m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-26'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 2
+    trigger: drawdown
+    step_pct: '1'
+- symbol: MSFT
+  presets:
+  - pra
+  timeframe: 15m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-26'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 2
+    trigger: drawdown
+    step_pct: '2'
+- symbol: TSLA
+  presets:
+  - pra
+  timeframe: 15m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+- symbol: META
+  presets:
+  - pra
+  timeframe: 15m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+- symbol: AMZN
+  presets:
+  - pra
+  timeframe: 15m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+created_at: '2026-07-27T17:20:40.302515+00:00'
+enabled: true

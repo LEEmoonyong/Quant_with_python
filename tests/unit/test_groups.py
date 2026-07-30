@@ -552,3 +552,46 @@ def test_talib_installed_는_실제_import_를_시도한다():
     except ImportError:
         expected = False
     assert talib_installed() is expected
+
+
+# ----------------------------------------------------------------------
+# 오늘 새로 매수할 수 있는 티커 — "시작은 되는데 아무 일도 없는" 상태 방지
+# ----------------------------------------------------------------------
+def test_요약이_오늘_진입_가능한_티커를_알려준다(tmp_path: Path):
+    """★ 실측 2026-07-30 ★ 종료일이 오늘인 그룹을 시작했더니 세션은 떴는데
+    매수 신호가 전부 사라졌다 — `apply_window` 는 **종료일부터** 새 진입을
+    막기 때문이다(설계이자 테스트로 못 박힌 동작).
+
+    그런데 게이트 4는 `start <= today <= end` 로 **종료일을 포함**해 통과시킨다.
+    그래서 "시작은 됐는데 하루 종일 아무 일도 없는" 상태가 만들어진다.
+    막지는 않는다(보유가 있으면 청산해야 하므로). 대신 **말해 준다.**
+    """
+    make_preset(tmp_path)
+    # 종료일이 오늘 = 오늘은 새로 살 수 없다
+    g = group(start=(TODAY - timedelta(days=3)).isoformat(), end=TODAY.isoformat())
+    summary = run_check(tmp_path, g=g)
+
+    assert summary["entry_open"] == []
+    assert sorted(summary["entry_closed"]) == ["AAPL", "MSFT"]
+
+
+def test_기간이_남아_있으면_진입_가능으로_나온다(tmp_path: Path):
+    make_preset(tmp_path)
+    g = group(start=TODAY.isoformat(), end=(TODAY + timedelta(days=2)).isoformat())
+    summary = run_check(tmp_path, g=g)
+
+    assert sorted(summary["entry_open"]) == ["AAPL", "MSFT"]
+    assert summary["entry_closed"] == []
+
+
+def test_하루짜리_그룹은_하루도_매수하지_못한다(tmp_path: Path):
+    """★ 화면이 "하루만 돌리려면 시작·종료를 같은 날로" 라고 안내했지만,
+    그렇게 만들면 **단 하루도 새로 살 수 없다.** 종료일이 곧 정리하는 날이라서다.
+
+    이 테스트는 그 사실을 못 박는다 — 동작을 바꾸려면 여기가 먼저 깨져야 한다.
+    """
+    make_preset(tmp_path)
+    g = group(start=TODAY.isoformat(), end=TODAY.isoformat())
+    summary = run_check(tmp_path, g=g)
+
+    assert summary["entry_open"] == [], "종료일에는 새 진입이 막힌다"

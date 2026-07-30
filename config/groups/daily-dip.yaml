@@ -1,15 +1,102 @@
 name: daily-dip
 label: 하루짜리 눌림목
 env: paper
-presets:
-- rsi-dip
-symbols:
-- AAPL
-- MSFT
-order_type: MARKETABLE_LIMIT
 cash: '100000'
-timeframe: 1d
-start: '2026-07-26'
-end: '2026-07-26'
-created_at: '2026-07-26T04:46:40.790100+00:00'
+tickers:
+- symbol: AAPL
+  presets:
+  - rsi-dip
+  timeframe: 5m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-26'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 2
+    trigger: drawdown
+    step_pct: '1'
+- symbol: MSFT
+  presets:
+  - rsi-dip
+  timeframe: 5m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-26'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 2
+    trigger: drawdown
+    step_pct: '2'
+- symbol: TSLA
+  presets:
+  - rsi-dip
+  timeframe: 5m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+- symbol: META
+  presets:
+  - rsi-dip
+  timeframe: 5m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+- symbol: AMZN
+  presets:
+  - rsi-dip
+  timeframe: 5m
+  order_type: MARKETABLE_LIMIT
+  start: '2026-07-26'
+  end: '2026-07-30'
+  weight_pct: '20'
+  entry:
+    count: 1
+    trigger: signal
+    step_pct: '0'
+  exit:
+    stop: true
+    strategy: true
+    end_of_window: true
+    count: 1
+    trigger: signal
+    step_pct: '0'
+created_at: '2026-07-27T17:18:57.984739+00:00'
 enabled: true
