@@ -115,6 +115,8 @@ class KISBroker:
         self._fill_handlers: list[Callable[[Fill], Awaitable[None]]] = []
         self._unknown_misses: dict[str, int] = {}
         self._pos_mismatch_streak = 0
+        #: 마지막으로 본 불일치 내용. 같은 내용이면 로그를 줄인다(아래 참고).
+        self._last_mismatch: tuple[tuple[tuple[str, Decimal], ...], ...] | None = None
         self._lock = asyncio.Lock()  # 상태 전이 직렬화
 
     # ------------------------------------------------------------------
@@ -369,16 +371,33 @@ class KISBroker:
             remote_map = {s: q for s, q in remote_map.items() if s in symbols}
         if local_map == remote_map:
             self._pos_mismatch_streak = 0
+            self._last_mismatch = None
             return True
+
         self._pos_mismatch_streak += 1
-        log.warning(
-            "position mismatch",
-            streak=self._pos_mismatch_streak,
-            local=local_map,
-            remote=remote_map,
-        )
-        if self._pos_mismatch_streak >= self._drift_limit:
-            log.error("position drift alert", streak=self._pos_mismatch_streak)
+        # ★ 같은 불일치를 30초마다 영원히 떠들지 않는다 (실측 2026-07-31).
+        #
+        # 엔진이 모르는 1주가 계좌에 있었더니 20분 만에 `position drift alert` 가
+        # 42줄 쌓였다. 불일치는 **저절로 해소되지 않는 종류**가 있다(사람이 낸 수동
+        # 주문, 세션 밖에서 난 체결). 그때 이 로그가 콘솔을 덮으면 진짜 사건 —
+        # 첫 체결, 재연결 실패 — 이 묻힌다. 파일 로그도 없으니 더 그렇다.
+        #
+        # 규칙: **내용이 바뀌면 즉시, 같은 내용이면 점점 조용히.** 입을 닫지는
+        # 않는다 — 불일치가 남아 있다는 사실 자체는 계속 알려야 한다.
+        current = (tuple(sorted(local_map.items())), tuple(sorted(remote_map.items())))
+        changed = current != self._last_mismatch
+        self._last_mismatch = current
+        if changed:
+            self._pos_mismatch_streak = 1  # 새 사건이므로 처음부터 센다
+        if changed or _is_alert_milestone(self._pos_mismatch_streak):
+            log.warning(
+                "position mismatch",
+                streak=self._pos_mismatch_streak,
+                local=local_map,
+                remote=remote_map,
+            )
+            if self._pos_mismatch_streak >= self._drift_limit:
+                log.error("position drift alert", streak=self._pos_mismatch_streak)
         return False
 
     # ------------------------------------------------------------------
@@ -403,6 +422,20 @@ class KISBroker:
             ):
                 return o
         return None
+
+
+def _is_alert_milestone(streak: int) -> bool:
+    """같은 불일치를 몇 번째마다 다시 알릴 것인가 — 1, 10, 100, 1000…
+
+    30초 주기로 보면 첫 경보 → 5분 뒤 → 50분 뒤 → 8시간 뒤다. 처음은 즉시 알고,
+    오래 남은 불일치는 존재만 확인시켜 준다.
+    """
+    if streak < 1:
+        return False
+    milestone = 1
+    while milestone < streak:
+        milestone *= 10
+    return milestone == streak
 
 
 def _qty_map(positions: list[Position]) -> dict[str, Decimal]:

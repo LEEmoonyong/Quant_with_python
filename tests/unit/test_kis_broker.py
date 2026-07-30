@@ -502,3 +502,72 @@ async def test_orderable_은_매핑에_없는_심볼을_거부한다(state: Sqli
     )  # resolve_exchange 없음
     with pytest.raises(ConfigError, match="resolve_exchange"):
         await broker.orderable(symbol="AAPL", price=Decimal("100"))
+
+
+# ----------------------------------------------------------------------
+# 불일치 경보는 반복해서 떠들지 않는다 (실측 2026-07-31)
+# ----------------------------------------------------------------------
+def _alerts(entries: list[dict]) -> list[dict]:
+    """`position drift alert` 만 골라낸다. structlog 은 표준 logging 을 타지 않아
+    `caplog` 으로는 안 잡힌다 — `structlog.testing.capture_logs` 를 쓴다."""
+    return [e for e in entries if e.get("event") == "position drift alert"]
+
+
+def _holding(qty: str) -> list[Position]:
+    return [Position(symbol="AAPL", qty=Decimal(qty), avg_price=Decimal(300), opened_at=NOW)]
+
+
+async def test_같은_불일치는_계속_경보하지_않는다(state: SqliteStateStore) -> None:
+    """★ 실측 ★ 계좌에 엔진이 모르는 1주가 있었더니 30초마다 `position drift alert`
+    가 영원히 찍혔다. 20분 만에 42줄이다 — 파일 로그도 없는 상태에서 콘솔이
+    그 한 줄로 덮이면 진짜 사건(첫 체결, 재연결 실패)이 묻힌다.
+
+    처음은 크게 알리고, **같은 내용이면 조용해진다.**
+    """
+    from structlog.testing import capture_logs
+
+    rest = FakeRest()
+    rest._positions = _holding("1")
+    broker, _ = make_broker(state, rest, drift_limit=1)
+
+    with capture_logs() as entries:
+        for _ in range(40):
+            assert await broker.reconcile_positions([], symbols={"AAPL"}) is False
+
+    assert 1 <= len(_alerts(entries)) <= 3, f"40회 대조에 경보 {len(_alerts(entries))}번"
+
+
+async def test_불일치_내용이_바뀌면_즉시_다시_알린다(state: SqliteStateStore) -> None:
+    """조용해지는 것과 **입을 닫는 것**은 다르다. 새 정보는 바로 말해야 한다."""
+    from structlog.testing import capture_logs
+
+    rest = FakeRest()
+    rest._positions = _holding("1")
+    broker, _ = make_broker(state, rest, drift_limit=1)
+
+    with capture_logs() as entries:
+        for _ in range(20):
+            await broker.reconcile_positions([], symbols={"AAPL"})
+        before = len(_alerts(entries))
+        rest._positions = _holding("5")  # 수량이 바뀌었다 = 새 정보
+        await broker.reconcile_positions([], symbols={"AAPL"})
+
+    assert len(_alerts(entries)) == before + 1, "내용이 바뀌었는데 조용하다"
+
+
+async def test_일치하면_다음_불일치는_다시_시끄럽다(state: SqliteStateStore) -> None:
+    """한 번 맞았다가 다시 틀어지는 것은 새 사건이다."""
+    from structlog.testing import capture_logs
+
+    rest = FakeRest()
+    rest._positions = _holding("1")
+    broker, _ = make_broker(state, rest, drift_limit=1)
+
+    with capture_logs() as entries:
+        for _ in range(20):
+            await broker.reconcile_positions([], symbols={"AAPL"})
+        assert await broker.reconcile_positions(_holding("1"), symbols={"AAPL"}) is True
+        before = len(_alerts(entries))
+        await broker.reconcile_positions([], symbols={"AAPL"})  # 다시 불일치
+
+    assert len(_alerts(entries)) == before + 1, "일치 뒤의 불일치는 새 사건이다"
