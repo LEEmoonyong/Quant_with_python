@@ -1,0 +1,54 @@
+name: macd-x-15m
+label: MACD 교차 (임시)
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: macd.line
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: cross_above
+    right:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+  exit:
+  - left:
+      kind: indicator
+      name: macd.line
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+    op: cross_below
+    right:
+      kind: indicator
+      name: macd.signal
+      args:
+        fast: 12
+        slow: 26
+        signal: 9
+timeframe: 15m
+symbols:
+- AAPL
+cash: '100000'
+stop_pct: '0.03'
+created_at: '2026-07-30T15:31:17.641919+00:00'
+start: ''
+end: ''
+backtest:
+  symbol: AAPL
+  bars: 527
+  fills: 40
+  total_return_pct: '0.1364700'
+  sharpe: 0.410010859801574
+  max_drawdown: -0.015733706748723653
+  win_rate: 0.2
+  digest: 97d7cad0a0947d08
+  report: AAPL_rule_15m.html
+  ran_at: '2026-07-30T15:31:30.172205+00:00'
