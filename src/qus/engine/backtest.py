@@ -179,7 +179,13 @@ class BacktestEngine:
                 # 5. 마감된 봉에서만 신호를 낸다 (Strategy ABC 가 is_final 을 강제한다)
                 #    매매 기간이 끝난 티커는 여기서 청산 신호로 갈아끼워진다.
                 #    LiveEngine 과 **같은 자리**여야 두 경로가 같은 날 청산한다.
-                signals = self._planner.apply_window(bar, ctx, self._strategy.on_bar(bar, ctx))
+                signals = self._planner.apply_window(
+                    bar,
+                    ctx,
+                    # 손절·익절·트레일링이 먼저다. 걸리면 전략 신호를 청산으로
+                    # 갈아끼운다 — **두 엔진이 같은 자리에서** 부른다(대칭성).
+                    self._planner.apply_protective(bar, ctx, self._strategy.on_bar(bar, ctx)),
+                )
                 # 6. 사이징 → 주문. 체결은 다음 봉이다
                 for signal in signals:
                     planned = self._planner.plan(signal, bar, ctx, seq)

@@ -43,12 +43,12 @@ start: ''
 end: ''
 backtest:
   symbol: AAPL
-  bars: 527
-  fills: 40
-  total_return_pct: '0.1364700'
-  sharpe: 0.410010859801574
-  max_drawdown: -0.015733706748723653
-  win_rate: 0.2
-  digest: 97d7cad0a0947d08
+  bars: 66
+  fills: 2
+  total_return_pct: '0.3071700'
+  sharpe: 11.374891691661006
+  max_drawdown: -0.0014021183694927775
+  win_rate: 1.0
+  digest: ddf62d5bd5576657
   report: AAPL_rule_15m.html
-  ran_at: '2026-07-30T15:31:30.172205+00:00'
+  ran_at: '2026-08-01T14:05:02.132100+00:00'

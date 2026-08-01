@@ -256,7 +256,13 @@ class LiveEngine:
             ctx = self._context(bar, history, marks)
             # 매매 기간이 끝난 티커는 청산 신호로 갈아끼워진다.
             # BacktestEngine 과 **같은 자리**다 (대칭성, ARCHITECTURE §8).
-            signals = self._planner.apply_window(bar, ctx, self._strategy.on_bar(bar, ctx))
+            signals = self._planner.apply_window(
+                bar,
+                ctx,
+                # 손절·익절·트레일링이 먼저다. 걸리면 전략 신호를 청산으로
+                # 갈아끼운다 — **두 엔진이 같은 자리에서** 부른다(대칭성).
+                self._planner.apply_protective(bar, ctx, self._strategy.on_bar(bar, ctx)),
+            )
             for signal in signals:
                 planned = self._planner.plan(signal, bar, ctx, self._seq)
                 if isinstance(planned, PlanRejected):

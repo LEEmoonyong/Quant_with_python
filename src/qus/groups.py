@@ -30,7 +30,7 @@
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -138,15 +138,36 @@ class ExitSpec:
     end_of_window: bool = True
     """티커 종료일 폐장 전 전량 청산."""
 
+    stop_pct: Decimal | None = None
+    """손절 비율. `0.05` = 평단에서 5% 내리면 전량 청산.
+
+    ★ `stop=True` 여도 이 값이 없으면 **아무 일도 일어나지 않는다.** 예전에는
+    체크박스만 있고 비율이 없어서 손절이 통째로 동작하지 않았다(실측 2026-08-02).
+    기존 그룹이 조용히 손절을 얻지 않도록 기본값을 만들지 않는다 — 대신
+    `check_runnable` 이 "켜져 있는데 비율이 없다"를 경고로 알려준다.
+    """
+
+    take_profit_pct: Decimal | None = None
+    """익절 비율. 평단 대비."""
+
+    trailing_pct: Decimal | None = None
+    """트레일링 스톱 비율. **보유 중 고점** 대비."""
+
     scale: ScaleSpec = field(default_factory=ScaleSpec)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "stop": self.stop,
             "strategy": self.strategy,
             "end_of_window": self.end_of_window,
             **self.scale.to_dict(),
         }
+        # 돈·비율은 문자열로 (D-007). 없는 값은 아예 싣지 않는다.
+        for key in ("stop_pct", "take_profit_pct", "trailing_pct"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = str(value)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +203,10 @@ class TickerConfig:
             exit=self.exit.scale.to_rule(),
             window_end=self.end,
             exit_on_window_end=self.exit.end_of_window,
+            # 손절은 체크박스가 꺼져 있으면 비율이 있어도 쓰지 않는다.
+            stop_pct=self.exit.stop_pct if self.exit.stop else None,
+            take_profit_pct=self.exit.take_profit_pct,
+            trailing_pct=self.exit.trailing_pct,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -362,12 +387,29 @@ def _build_scale(raw: object, where: str) -> ScaleSpec:
     return ScaleSpec(count=count, trigger=trigger, step_pct=step_pct)
 
 
+def _optional_pct(raw: object, where: str) -> Decimal | None:
+    """비율을 `Decimal` 로. 비어 있으면 `None`(= 그 조건을 쓰지 않는다).
+
+    범위 검사는 `SymbolPlan.__post_init__` 이 한다 — 규칙이 한 곳에만 있어야
+    설정 경로가 늘어도 갈리지 않는다.
+    """
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return Decimal(str(raw).strip())
+    except InvalidOperation:
+        raise ConfigError(f"{where} 가 숫자가 아니다: {raw!r}") from None
+
+
 def _build_exit(raw: object, where: str) -> ExitSpec:
     data = raw if isinstance(raw, dict) else {}
     spec = ExitSpec(
         stop=bool(data.get("stop", True)),
         strategy=bool(data.get("strategy", True)),
         end_of_window=bool(data.get("end_of_window", True)),
+        stop_pct=_optional_pct(data.get("stop_pct"), f"{where}.exit.stop_pct"),
+        take_profit_pct=_optional_pct(data.get("take_profit_pct"), f"{where}.exit.take_profit_pct"),
+        trailing_pct=_optional_pct(data.get("trailing_pct"), f"{where}.exit.trailing_pct"),
         scale=_build_scale(data, f"{where}.exit"),
     )
     if not (spec.stop or spec.strategy or spec.end_of_window):
@@ -686,6 +728,12 @@ def check_runnable(
         # "세션은 떴는데 하루 종일 아무 주문도 안 나가는" 상태가 만들어진다.
         #
         # 막지는 않는다 — 보유가 있으면 그 세션이 청산을 해야 한다. 대신 말해 준다.
+        # ★ 켜져 있지만 동작하지 않는 보호 청산 (실측 2026-08-02).
+        #   `stop=True` 인데 비율이 없으면 손절은 아무 일도 하지 않는다. 예전에는
+        #   그 상태가 화면 어디에도 안 보였고, 사람은 손절이 걸려 있다고 믿었다.
+        "stop_without_pct": [
+            t.symbol for t in group.tickers if t.exit.stop and t.exit.stop_pct is None
+        ],
         "entry_open": [t.symbol for t in group.tickers if today < t.end],
         "entry_closed": [t.symbol for t in group.tickers if today >= t.end],
     }

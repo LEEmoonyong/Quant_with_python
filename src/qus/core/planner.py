@@ -24,6 +24,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
+from qus.core.errors import ValidationError
 from qus.core.models import Bar, Fill, Order, OrderType, Side, Signal
 from qus.core.sizing import size_by_weight
 from qus.core.strategy.context import StrategyContext
@@ -123,6 +124,30 @@ class SymbolPlan:
     exit_on_window_end: bool = True
     """종료일에 남은 보유를 전량 청산할지. 끄면 사람이 직접 판다."""
 
+    # -- 보호 청산 --------------------------------------------------------
+    # 전략이 팔라고 하지 않아도 파는 조건들. **셋 다 None 이면 아무 일도 없다**
+    # — 기존 그룹이 조용히 새 동작을 얻으면 안 된다.
+    stop_pct: Decimal | None = None
+    """손절: 평단 대비 이만큼 내리면 전량 청산. `0.05` = 5%."""
+
+    take_profit_pct: Decimal | None = None
+    """익절: 평단 대비 이만큼 오르면 전량 청산."""
+
+    trailing_pct: Decimal | None = None
+    """트레일링 스톱: **보유 중 고점** 대비 이만큼 내리면 전량 청산."""
+
+    def __post_init__(self) -> None:
+        for name in ("stop_pct", "take_profit_pct", "trailing_pct"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, Decimal):
+                raise ValidationError(f"{name} 은 Decimal 이어야 한다: {value!r}")
+            # 0 이면 진입 즉시 청산이고, 1 이상이면 영원히 안 걸린다(손절 기준).
+            # 둘 다 설정한 사람의 의도가 아니다.
+            if not (Decimal(0) < value < Decimal(1)):
+                raise ValidationError(f"{name} 은 0 과 1 사이여야 한다 (0.05 = 5%): {value}")
+
 
 @dataclass(slots=True)
 class _ScaleState:
@@ -150,6 +175,19 @@ _NO_PLAN = SymbolPlan()
 #: 매도는 분할하지 않고 전량 나간다. 문자열 비교지만 만드는 곳과 읽는 곳이 같은
 #: 모듈이라 어긋날 수 없고, 리포트에 그대로 실려 "왜 팔았나"의 답이 된다.
 WINDOW_EXIT_REASON = "window_end: 매매 기간 종료로 전량 청산"
+
+#: 보호 청산(손절·익절·트레일링)의 사유 **접두사**. 뒤에 어느 조건이 걸렸는지 붙는다.
+#: `WINDOW_EXIT_REASON` 과 같은 취지로, 이 사유가 붙은 매도는 **분할을 무시하고 전량**이다.
+PROTECTIVE_EXIT_REASON = "protective_exit"
+
+
+def _is_full_liquidation(reason: str) -> bool:
+    """이 사유의 매도는 **분할하지 않고 전량**인가.
+
+    기간 종료 청산과 보호 청산이 그렇다. 손절인데 3분의 1만 팔면 손절이 아니고,
+    기간이 끝났는데 잔량을 남기면 청산이 아니다.
+    """
+    return reason == WINDOW_EXIT_REASON or reason.startswith(PROTECTIVE_EXIT_REASON)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +223,8 @@ class SignalPlanner:
         # 심볼별 실행 설정. 없는 심볼은 엔진 기본값으로 돈다(= 예전 동작).
         self._plans: dict[str, SymbolPlan] = dict(plans or {})
         self._states: dict[str, _ScaleState] = {}
+        #: 트레일링 스톱의 기준 — 보유 중 만난 최고가. 보유가 사라지면 지운다.
+        self._peaks: dict[str, Decimal] = {}
 
     def plan(
         self, signal: Signal, bar: Bar, ctx: StrategyContext, seq: int
@@ -223,7 +263,7 @@ class SignalPlanner:
                     rule="no_position",
                     detail="보유가 없어 매도 신호를 주문으로 만들지 않는다",
                 )
-            if plan.exit.count <= 1 or signal.reason == WINDOW_EXIT_REASON:
+            if plan.exit.count <= 1 or _is_full_liquidation(signal.reason):
                 # 분할 없음(예전 동작) 또는 기간 종료 청산 — 어느 쪽이든 전량이다.
                 # 기간이 끝났는데 3분의 1만 팔고 남기면 그건 청산이 아니다.
                 return position.qty
@@ -245,6 +285,71 @@ class SignalPlanner:
         return qty
 
     # -- 매매 기간 --------------------------------------------------------
+    # -- 보호 청산 --------------------------------------------------------
+    def apply_protective(
+        self, bar: Bar, ctx: StrategyContext, signals: list[Signal]
+    ) -> list[Signal]:
+        """손절·익절·트레일링을 판정해, 걸리면 **전략 신호를 청산으로 갈아끼운다.**
+
+        ## 왜 전략이 아니라 여기인가
+
+        전략은 "언제 사고 언제 파나"를 말하고, 손절은 "얼마나 잃으면 그만두나"를
+        말한다. 후자는 전략마다 다시 짤 것이 아니라 실행 설정이다. 그리고 두
+        엔진이 **같은 자리에서** 불러야 대칭이 유지된다 (ARCHITECTURE §8) —
+        `apply_window` 와 나란히 두는 이유다.
+
+        ## 봉 안의 순서는 모른다
+
+        고가와 저가 중 무엇이 먼저였는지 마감 봉으로는 알 수 없다. 그래서 손절과
+        익절이 같은 봉에서 모두 닿으면 **손절을 택한다.** 모르는 것을 유리하게
+        가정하면 백테스트가 실제보다 좋아 보이고, 그 전략이 실전에 들어간다.
+
+        ## 손절가에 체결되지 않는다
+
+        신호는 마감 봉에서 나고 주문은 다음 봉 시가에 나간다 (D-008). 갭이 뜨면
+        손절선보다 나쁘게 체결된다. 백테스트도 같은 모델이라 실전과 어긋나지는
+        않지만, "5% 손절이니 최대 5% 손실"이라고 읽으면 안 된다.
+        """
+        plan = self._plans.get(bar.symbol, _NO_PLAN)
+        position = ctx.position_of(bar.symbol)
+        if position is None or position.qty <= 0:
+            # 보유가 없으면 트레일링 기준도 의미가 없다. 다음 진입 때 새로 센다.
+            self._peaks.pop(bar.symbol, None)
+            return signals
+        if plan.stop_pct is None and plan.take_profit_pct is None and plan.trailing_pct is None:
+            return signals
+
+        peak = max(self._peaks.get(bar.symbol, bar.high), bar.high)
+        self._peaks[bar.symbol] = peak
+
+        avg = position.avg_price
+        hit = None
+        # 순서가 곧 우선순위다. 손절을 맨 앞에 둔다.
+        if plan.stop_pct is not None:
+            line = avg * (Decimal(1) - plan.stop_pct)
+            if bar.low <= line:
+                hit = f"손절 {plan.stop_pct * 100}% (평단 {avg} → {line})"
+        if hit is None and plan.trailing_pct is not None:
+            line = peak * (Decimal(1) - plan.trailing_pct)
+            if bar.low <= line:
+                hit = f"트레일링 {plan.trailing_pct * 100}% (고점 {peak} → {line})"
+        if hit is None and plan.take_profit_pct is not None:
+            line = avg * (Decimal(1) + plan.take_profit_pct)
+            if bar.high >= line:
+                hit = f"익절 {plan.take_profit_pct * 100}% (평단 {avg} → {line})"
+
+        if hit is None:
+            return signals
+        # 걸렸으면 전략이 무슨 말을 했든 판다. 손절 중에 "더 사라"를 실행하지 않는다.
+        return [
+            Signal(
+                symbol=bar.symbol,
+                side=Side.SELL,
+                strength=1.0,
+                reason=f"{PROTECTIVE_EXIT_REASON}: {hit}",
+            )
+        ]
+
     def apply_window(self, bar: Bar, ctx: StrategyContext, signals: list[Signal]) -> list[Signal]:
         """전략이 낸 신호에 티커 매매 기간을 적용한다.
 
