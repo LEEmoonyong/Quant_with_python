@@ -1252,7 +1252,14 @@ function operandFields(side) {
 function indicatorOptions() {
   // 그룹은 `<optgroup>` 으로 나눈다 — 112개를 평평하게 늘어놓으면 못 찾는다.
   const ind = RULE_META.indicators;
-  let html = `<optgroup label="지표 ${ind.length}개 (numpy·TA-Lib 값 일치)">` +
+  // 구간 항목을 맨 앞에 둔다 — 돌파 전략의 재료이고, TA-Lib 99개에 묻히면 못 찾는다.
+  const win = RULE_META.windows || [];
+  let html = win.length
+    ? `<optgroup label="구간 ${win.length}개 (직전 N봉, 현재 봉 제외)">` +
+      win.map(w => `<option value="window:${esc(w)}">${esc(w)} — 직전 N봉의 ` +
+        `${w === "highest" ? "최고가" : "최저가"}</option>`).join("") + `</optgroup>`
+    : "";
+  html += `<optgroup label="지표 ${ind.length}개 (numpy·TA-Lib 값 일치)">` +
     ind.map(i => `<option value="indicator:${esc(i)}">${esc(i)}</option>`).join("") +
     `</optgroup>`;
   const ta = RULE_META.talib;
@@ -1296,8 +1303,10 @@ function wireCondRow(row) {
     const argsBox = row.querySelector(`[data-f="${side}-args"]`);
 
     // 기존 13개: 인자 이름만 서버가 주므로 기본값은 여기서 정한다.
+    // 구간 항목(`window:highest`)도 인자가 `period` 하나뿐이라 같은 경로를 쓴다.
     const renderIndicatorArgs = (name) => {
-      const names = RULE_META.indicator_args[name] || [];
+      const names = (RULE_META.indicator_args[name]
+        || (RULE_META.window_args || {})[name] || []);
       taOutSel.style.display = "none";
       argsBox.innerHTML = names.map(n => {
         const def = n === "nbdev" ? 2 : (n === "period" ? 20 : (n === "fast" ? 12 :
@@ -1362,6 +1371,7 @@ function readOperand(row, side) {
   });
   // 목록은 하나지만 서버로는 종류가 갈려 나간다 — 값의 접두사가 그 답이다.
   const [kind, name] = splitPick(row.querySelector(`[data-f="${side}-ind"]`).value);
+  if (kind === "window") return {kind: "window", name, args};
   if (kind !== "talib") return {kind: "indicator", name, args};
 
   const info = talibInfo(name);

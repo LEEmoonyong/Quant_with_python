@@ -81,7 +81,25 @@ _INDICATORS: dict[str, tuple[str, ...]] = {
 _PRICES: frozenset[str] = frozenset({"open", "high", "low", "close", "volume"})
 
 #: 피연산자 종류.
-_KINDS: frozenset[str] = frozenset({"indicator", "price", "const", "talib"})
+_KINDS: frozenset[str] = frozenset({"indicator", "price", "const", "talib", "window"})
+
+#: 구간 피연산자 — **현재 봉을 제외한** 직전 N봉의 최고/최저.
+#:
+#: `talib:MAX` 로 대신할 수 없다. 그쪽은 현재 봉을 **포함**해 계산하므로
+#: `close > MAX(close, 20)` 이 결코 참이 되지 않는다 — 종가가 자기 자신을 포함한
+#: 최댓값보다 클 수 없기 때문이다. 돌파를 표현하려면 현재 봉을 빼야 한다.
+#:
+#: 정의는 자바 `Indicators.highest(bars, i - period, i)` 와 같다 (toExclusive = i).
+#: `highest` 는 `high` 의 최댓값, `lowest` 는 `low` 의 최솟값이다.
+_WINDOWS: frozenset[str] = frozenset({"highest", "lowest"})
+
+#: 구간 피연산자의 최소 기간. 1 이면 "직전 한 봉"이라 돌파의 뜻이 없다(자바도 2 이상).
+_MIN_WINDOW_PERIOD = 2
+
+#: 피연산자 계열의 타입. **앞쪽에 `None` 이 올 수 있다** — 봉이 모자란 구간이다.
+#: 지표는 그 구간을 NaN 으로 채우고(`_at` 이 걸러낸다), 구간 항목은 `None` 을 쓴다.
+#: 둘 다 "아직 값이 없다"는 같은 뜻이고 `_at` 이 한 곳에서 처리한다.
+_Series = Sequence[Decimal | None] | Sequence[float] | Sequence[Decimal]
 
 #: 지원하는 비교/교차 연산자.
 _OPERATORS: frozenset[str] = frozenset({"<", "<=", ">", ">=", "cross_above", "cross_below"})
@@ -252,6 +270,24 @@ def parse_operand(raw: Mapping[str, object], *, talib: TalibFunctionSet | None =
         return Operand(kind="const", value=value)
 
     name = str(raw.get("name", "")).strip().lower()
+    if kind == "window":
+        if name not in _WINDOWS:
+            raise StrategyError(
+                f"모르는 구간 항목이다: {name!r} (가능: {', '.join(sorted(_WINDOWS))})"
+            )
+        raw_args = raw.get("args")
+        window_args = raw_args if isinstance(raw_args, dict) else {}
+        if "period" not in window_args:
+            raise StrategyError(f"{name} 에는 period 가 필요하다: {raw!r}")
+        period = window_args["period"]
+        if not isinstance(period, int | float) or isinstance(period, bool):
+            raise StrategyError(f"{name}.period 는 숫자여야 한다: {period!r}")
+        if int(period) != period or int(period) < _MIN_WINDOW_PERIOD:
+            raise StrategyError(
+                f"{name}.period 는 {_MIN_WINDOW_PERIOD} 이상의 정수여야 한다: {period!r}"
+            )
+        return Operand(kind="window", name=name, args={"period": int(period)})
+
     if kind == "price":
         if name not in _PRICES:
             raise StrategyError(
@@ -393,6 +429,9 @@ def operand_warmup(operand: Operand, *, talib: TalibFunctionSet | None = None) -
             )
         func, _ = split_talib_name(operand.name)
         return talib.lookback(func, operand.args)
+    if operand.kind == "window":
+        # 직전 N봉을 보려면 현재 봉까지 N+1 개가 필요하다.
+        return int(operand.args["period"]) + 1
     if operand.kind != "indicator":
         return 1
     a = operand.args
@@ -421,7 +460,29 @@ def spec_warmup(spec: RuleSpec, *, talib: TalibFunctionSet | None = None) -> int
     return need + 2
 
 
-def _series(operand: Operand, ctx: StrategyContext) -> Sequence[Decimal] | Sequence[float]:
+def _window_series(operand: Operand, ctx: StrategyContext) -> _Series:
+    """직전 N봉의 최고/최저 계열. **현재 봉은 빼고** 센다.
+
+    자바 `Indicators.highest(bars, i - period, i)` 와 같은 구간이다. 값이 없는
+    앞부분(봉이 모자란 구간)은 `None` 이라 비교가 False 가 된다 — 워밍업이 이미
+    막지만, 계산 자체가 터지지는 않게 한다.
+
+    가격에서 뽑으므로 `Decimal` 이다. float 로 바꾸지 않는다 (D-007).
+    """
+    period = int(operand.args["period"])
+    highest = operand.name == "highest"
+    values: list[Decimal | None] = []
+    for i in range(len(ctx.history)):
+        window = ctx.history[max(0, i - period) : i]
+        if not window:
+            values.append(None)
+            continue
+        picked = max(b.high for b in window) if highest else min(b.low for b in window)
+        values.append(picked)
+    return values
+
+
+def _series(operand: Operand, ctx: StrategyContext) -> _Series:
     """피연산자를 히스토리와 같은 길이의 계열로 만든다.
 
     가격은 `Decimal`, 지표는 `float` 인 채로 둔다 — 섞지 않고 **비교만** 하므로
@@ -433,6 +494,8 @@ def _series(operand: Operand, ctx: StrategyContext) -> Sequence[Decimal] | Seque
         return [getattr(bar, operand.name) for bar in ctx.history]
     if operand.kind == "talib":
         return _talib_series(operand, ctx)
+    if operand.kind == "window":
+        return _window_series(operand, ctx)
 
     ind = ctx.indicators
     a = operand.args
@@ -507,7 +570,7 @@ def _talib_series(operand: Operand, ctx: StrategyContext) -> Sequence[float]:
     return series[outputs.index(output)]
 
 
-def _at(series: Sequence[Decimal] | Sequence[float], back: int) -> Decimal | float | None:
+def _at(series: _Series, back: int) -> Decimal | float | None:
     """끝에서 `back` 번째 값. 없거나 NaN 이면 `None`(워밍업 구간)."""
     if len(series) <= back:
         return None
@@ -659,4 +722,7 @@ def available_indicators() -> dict[str, list[str]]:
         "indicator_args": {k: list(v) for k, v in sorted(_INDICATORS.items())},  # type: ignore[dict-item]
         "prices": sorted(_PRICES),
         "operators": sorted(_OPERATORS),
+        # 구간 항목 — 현재 봉을 제외한 직전 N봉의 최고/최저. 돌파 전략의 재료다.
+        "windows": sorted(_WINDOWS),
+        "window_args": {name: ["period"] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
     }
