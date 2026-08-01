@@ -1067,6 +1067,120 @@ def create_preset(
     return {"saved": str(path), "preset": name, "validated": False}
 
 
+def _reject_worthless_backtest(bars: int, fills: int) -> None:
+    """한 번도 사고팔지 않은 결과는 검증이 아니다 (실측 2026-07-28).
+
+    진입과 청산 조건이 **같은** 전략이 173봉을 0체결로 끝냈는데 "검증됨"이 됐고,
+    그대로 자동매매에 들어가 2시간 동안 주문을 한 건도 내지 않았다. 백테스트가
+    이미 답을 보여줬는데 우리가 삼킨 것이다.
+    """
+    if fills <= 0:
+        raise ConfigError(
+            f"체결이 한 건도 없는 백테스트다 ({bars}봉, 0체결). "
+            "검증으로 인정하지 않는다 — 한 번도 사고팔지 않은 결과는 이 전략에 대해 "
+            "아무것도 증명하지 않는다. 진입 조건이 실제로 참이 되는지, 진입과 청산이 "
+            "같은 조건은 아닌지 확인할 것"
+        )
+
+
+def _reject_impossible_drawdown(drawdown: float) -> None:
+    """낙폭이 -100% 를 넘으면 **자산이 0 아래**로 내려갔다는 뜻이다 (실측 2026-07-28).
+
+    현금 계좌에서 나올 수 없다. 그 백테스트는 현금이 -$1,787만까지 갔고 10만 달러
+    계좌로 1,842만 달러어치를 들고 있었다 — 청산 규칙이 없는 전략이 매 봉 매수
+    신호를 냈고 아무도 막지 않았다(백테스트에 리스크 계층이 없다).
+    """
+    if drawdown <= -1.0:
+        raise ConfigError(
+            f"자산이 0 아래로 내려간 백테스트다 (최대낙폭 {drawdown * 100:.2f}%). "
+            "현금 계좌에서 나올 수 없는 결과이므로 검증으로 인정하지 않는다 — "
+            "없는 돈으로 사들인 것이다. 청산 규칙이 있는지, 진입 신호가 매 봉 "
+            "반복되지는 않는지 확인할 것"
+        )
+
+
+def _num(raw: object, field: str) -> Decimal:
+    """사람이 손으로 친 숫자를 `Decimal` 로. 비었거나 숫자가 아니면 거부한다."""
+    if raw is None or str(raw).strip() == "":
+        raise ConfigError(f"{field} 는 필수다")
+    try:
+        return Decimal(str(raw).strip())
+    except InvalidOperation:
+        raise ConfigError(f"{field} 가 숫자가 아니다: {raw!r}") from None
+
+
+def import_backtest(
+    name: str,
+    body: Mapping[str, Any],
+    *,
+    directory: str | Path,
+    now: datetime,
+) -> dict[str, Any]:
+    """**자바에서 본 검증 결과**를 프리셋에 붙인다 (D-019 워크플로).
+
+    전략은 자바에서 고르고 집행은 파이썬이 한다. 그런데 게이트 4는 "백테스트
+    기록이 있는 프리셋만" 자동매매에 넣는다 — 실계좌를 지키는 마지막 관문이다.
+    그 관문을 열지 않고 통과시키는 방법이 이것이다: **사람이 옮겨 적는다.**
+
+    ## 손으로 친 값이라 더 엄격하다
+
+    우리 엔진이 계산한 값이 아니다. 오타 하나가 검증을 통과시킨다. 그래서
+    파이썬 백테스트와 **같은 가드**를 그대로 쓰고(0체결·자산 음수), 자리를 바꿔
+    적는 흔한 실수(봉 수 < 체결 수)도 막는다.
+
+    ## 낙폭은 퍼센트로 받는다
+
+    화면에 `-8.5%` 로 보이는 값을 그대로 친다. 소수(-0.085)로 받으면 -85% 를
+    -0.85% 로 오해해 통과시킨다. 저장은 파이썬 백테스트와 같은 소수 단위로 해서
+    화면이 한 벌로 그린다.
+    """
+    from dataclasses import replace
+
+    from qus.presets import load, save
+
+    preset = load(name, directory)  # 없으면 예외 — 그대로 올린다
+
+    symbol = str(body.get("symbol", "")).strip().upper()
+    if not symbol:
+        raise ConfigError("symbol 은 필수다 — 무엇으로 검증했는지 모르는 기록은 인정하지 않는다")
+
+    bars = int(_num(body.get("bars"), "bars"))
+    fills = int(_num(body.get("fills"), "fills"))
+    _reject_worthless_backtest(bars, fills)
+    if fills > bars:
+        raise ConfigError(
+            f"체결({fills})이 봉 수({bars})보다 많다. 옮겨 적을 때 자리를 바꾸지 않았는지 확인할 것"
+        )
+
+    drawdown_pct = _num(body.get("max_drawdown_pct"), "max_drawdown_pct")
+    _reject_impossible_drawdown(float(drawdown_pct) / 100.0)
+
+    start = str(body.get("start", "")).strip()
+    end = str(body.get("end", "")).strip()
+    record: dict[str, Any] = {
+        # ★ 출처. 이 숫자가 우리 엔진에서 나온 것이 아님을 나중에도 알아야 한다.
+        "source": "java",
+        "symbol": symbol,
+        "bars": bars,
+        "fills": fills,
+        "total_return_pct": str(_num(body.get("total_return_pct"), "total_return_pct")),
+        "max_drawdown": float(drawdown_pct) / 100.0,
+        "ran_at": now.isoformat(),
+    }
+    if str(body.get("win_rate_pct", "")).strip():
+        record["win_rate"] = float(_num(body["win_rate_pct"], "win_rate_pct")) / 100.0
+    if str(body.get("sharpe", "")).strip():
+        record["sharpe"] = float(_num(body["sharpe"], "sharpe"))
+    if start or end:
+        record["period"] = f"{start}~{end}"
+    if str(body.get("note", "")).strip():
+        record["note"] = str(body["note"]).strip()
+
+    save(replace(preset, symbols=(symbol,), backtest=record), directory)
+    log.warning("preset validated from java result", name=name, symbol=symbol, fills=fills)
+    return {"preset": name, "validated": True, "source": "java", "backtest": record}
+
+
 def record_backtest(
     name: str,
     result: Mapping[str, Any],
@@ -1094,13 +1208,7 @@ def record_backtest(
 
     from qus.presets import load, save
 
-    if int(result["fills"]) <= 0:
-        raise ConfigError(
-            f"체결이 한 건도 없는 백테스트다 ({result['bars']}봉, 0체결). "
-            "검증으로 인정하지 않는다 — 한 번도 사고팔지 않은 결과는 이 전략에 대해 "
-            "아무것도 증명하지 않는다. 진입 조건이 실제로 참이 되는지, 진입과 청산이 "
-            "같은 조건은 아닌지 확인할 것"
-        )
+    _reject_worthless_backtest(int(result["bars"]), int(result["fills"]))
 
     # ★ 낙폭이 -100% 를 넘으면 **자산이 0 아래로 내려갔다**는 뜻이다 (실측 2026-07-28).
     #   현금 계좌에서 일어날 수 없다. 실제로 그 백테스트는 현금이 -$1,787만까지 갔고
@@ -1111,14 +1219,7 @@ def record_backtest(
     #   `sim_broker` docstring). 그런데 백테스트에는 그 리스크 계층이 없다
     #   (`BacktestEngine(risk=None)`). 그 비대칭이 진짜 결함이고 별도로 고쳐야 한다.
     #   여기서는 최소한 **불가능한 결과가 자동매매로 넘어가지 않게** 막는다.
-    drawdown = float(result["max_drawdown"])
-    if drawdown <= -1.0:
-        raise ConfigError(
-            f"자산이 0 아래로 내려간 백테스트다 (최대낙폭 {drawdown * 100:.2f}%). "
-            "현금 계좌에서 나올 수 없는 결과이므로 검증으로 인정하지 않는다 — "
-            "없는 돈으로 사들인 것이다. 청산 규칙이 있는지, 진입 신호가 매 봉 "
-            "반복되지는 않는지 확인할 것"
-        )
+    _reject_impossible_drawdown(float(result["max_drawdown"]))
 
     # `run_backtest` 는 `symbols`(복수)를 준다 — 엔진이 다종목을 다루기 때문이다.
     # 프리셋은 "무엇으로 검증했나" 하나만 남기면 되므로 첫 번째를 쓴다.

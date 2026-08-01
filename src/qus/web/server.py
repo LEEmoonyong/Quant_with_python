@@ -76,6 +76,9 @@ POST_ROUTES = frozenset(
         "/api/order/submit",
         "/api/presets/create",
         "/api/presets/delete",
+        # 자바에서 본 검증 결과를 프리셋에 붙인다. 게이트 4를 **열지 않고** 통과시키는
+        # 유일한 경로다 — 주문을 내지는 않지만 자동매매 자격을 준다.
+        "/api/presets/import-backtest",
         "/api/groups/save",
         "/api/groups/delete",
         "/api/groups/check",
@@ -725,6 +728,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.dash.sync_bars(body))
             elif route == "/api/presets/create":
                 self._json(self.dash.create_preset(body))
+            elif route == "/api/presets/import-backtest":
+                name = str(body.get("preset") or body.get("name") or "").strip()
+                self._json(
+                    service.import_backtest(
+                        name, body, directory=self.dash.preset_dir, now=self.dash.now()
+                    )
+                )
             elif route == "/api/presets/delete":
                 name = str(body.get("name", "")).strip()
                 self._json(service.delete_preset(name, self.dash.preset_dir))

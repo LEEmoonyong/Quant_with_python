@@ -276,6 +276,31 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     <span id="bt-status"></span>
   </form>
   <div id="bt-params-hint" class="sub"></div>
+
+  <h2>자바 검증 결과 가져오기</h2>
+  <div class="sub">전략을 <b>자바 프로그램에서 고르고</b> 집행만 여기서 할 때 쓴다.
+    자동매매는 <b>백테스트 기록이 있는 전략만</b> 받으므로(게이트 4), 자바에서 본
+    성적을 옮겨 적어 그 자격을 준다. <b>게이트를 여는 것이 아니다</b> — 기록에
+    출처가 <code>java</code> 로 남는다.</div>
+  <form id="imp-form">
+    <label>전략 <select id="imp-preset"></select></label>
+    <label>심볼 <input id="imp-symbol" size="7" placeholder="AAPL"></label>
+    <label>봉 수 <input id="imp-bars" size="7" placeholder="17383"></label>
+    <label>체결 <input id="imp-fills" size="6" placeholder="1473"></label>
+    <label>수익률% <input id="imp-ret" size="6" placeholder="12.34"></label>
+    <label>MDD% <input id="imp-mdd" size="6" placeholder="-8.5"></label>
+    <label>승률% <input id="imp-win" size="5" placeholder="43.2"></label>
+    <label>샤프 <input id="imp-sharpe" size="5" placeholder="1.15"></label>
+    <br>
+    <label>기간 <input id="imp-start" type="date"></label>
+    <label>~ <input id="imp-end" type="date"></label>
+    <label>메모 <input id="imp-note" size="28" placeholder="자바 워크포워드 통과 등"></label>
+    <button type="submit">가져오기</button>
+    <span id="imp-status"></span>
+  </form>
+  <div class="sub">★ <b>MDD 와 수익률은 화면에 보이는 퍼센트 그대로</b> 적는다
+    (-8.5%면 <code>-8.5</code>). 체결이 0이거나 MDD 가 -100% 이하면 거부된다 —
+    손으로 옮겨 적는 값이라 오타 하나가 검증을 통과시킨다.</div>
   <div id="bt-result"></div>
 </section>
 
@@ -896,6 +921,15 @@ function tickerRow(presets) {
       <label><input type="checkbox" data-t="strategy" checked> 전략</label>
       <label><input type="checkbox" data-t="end_of_window" checked> 종료일 청산</label>
     </div>
+    <div>
+      <label>손절% <input data-t="stop_pct" size="4" placeholder="예: 5"></label>
+      <label>익절% <input data-t="take_profit_pct" size="4" placeholder="비우면 안 씀"></label>
+      <label>트레일링% <input data-t="trailing_pct" size="4" placeholder="고점 대비"></label>
+    </div>
+    <div class="sub"><b>비율을 비우면 그 조건은 동작하지 않는다</b> — 체크만 해서는
+      아무 일도 일어나지 않는다. 손절·트레일링은 저가가, 익절은 고가가 선에 닿으면
+      <b>전량</b> 판다. 신호는 마감 봉에서 나고 체결은 다음 봉 시가라
+      <b>선 가격에 정확히 체결되지는 않는다</b>(갭이 뜨면 더 나쁘게).</div>
   </div>`;
 }
 
@@ -977,6 +1011,14 @@ function fillTickerRow(row, t) {
   set("entry_step", entry.step_pct);
   set("exit_count", exit.count); set("exit_trigger", exit.trigger);
   set("exit_step", exit.step_pct);
+  // 저장은 소수, 화면은 퍼센트 (0.05 -> 5)
+  [["stop_pct", "stop_pct"], ["take_profit_pct", "take_profit_pct"],
+   ["trailing_pct", "trailing_pct"]].forEach(([key, from]) => {
+    const el = row.querySelector(`[data-t="${key}"]`);
+    if (el && exit[from] !== undefined && exit[from] !== null && exit[from] !== "") {
+      el.value = trim(String(Number(exit[from]) * 100));
+    }
+  });
   ["stop", "strategy", "end_of_window"].forEach(k => {
     const el = row.querySelector(`[data-t="${k}"]`);
     if (el && exit[k] !== undefined) el.checked = !!exit[k];
@@ -1002,6 +1044,13 @@ function readTickers(form) {
       exit: {...scale("exit"), stop: on("stop"), strategy: on("strategy"),
              end_of_window: on("end_of_window")},
     };
+    // 보호 청산 비율은 **퍼센트로 입력받아 소수로 보낸다** (5 -> 0.05).
+    // 화면은 사람이 읽는 단위, 저장은 계산 단위. 섞이면 5% 가 500% 가 된다.
+    [["stop_pct", "stop_pct"], ["take_profit_pct", "take_profit_pct"],
+     ["trailing_pct", "trailing_pct"]].forEach(([key, out]) => {
+      const raw = v(key);
+      if (raw) t.exit[out] = String(Number(raw) / 100);
+    });
     // 빈 칸은 아예 보내지 않는다 — 서버가 defaults 로 채운다.
     ["weight_pct", "timeframe", "order_type", "start", "end"].forEach(k => {
       if (v(k)) t[k] = v(k);
@@ -1440,6 +1489,11 @@ async function loadBacktest() {
   const [list, presets] = await Promise.all([
     api("/api/strategies"), api("/api/presets"),
   ]);
+  // 자바 결과 가져오기 — 대상 전략 목록. 검증 여부를 붙여 "덮어쓰는 것"임을 알린다.
+  $("imp-preset").innerHTML = presets.length
+    ? presets.map(p => `<option value="${esc(p.name)}">${esc(p.label || p.name)}` +
+        ` (${esc(p.timeframe)})${p.backtest ? " · 검증됨" : " · 미검증"}</option>`).join("")
+    : '<option disabled>전략이 없다 — "전략 만들기" 탭에서 먼저 만들 것</option>';
   const sel = $("bt-strategy");
   // 내가 만든 전략을 먼저 보여준다 — 백테스트 탭에 오는 이유가 대개 그것이다.
   // 값에 `preset:` 을 붙여 서버가 프리셋으로 알아본다(규칙을 화면이 들고 다니지
@@ -1627,6 +1681,32 @@ async function loadReports() {
       `<a href="/reports/${encodeURIComponent(name)}" target="_blank">${esc(name)}</a>`;
   });
 }
+
+// -- 자바 검증 결과 가져오기 ------------------------------------------
+// 게이트 4를 **열지 않고** 통과시키는 유일한 경로다. 값은 사람이 옮겨 적으므로
+// 서버가 다시 검사한다(0체결·MDD -100% 이하·봉수보다 많은 체결).
+$("imp-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const st = $("imp-status");
+  st.textContent = " 가져오는 중…";
+  const val = (id) => $(id).value.trim();
+  try {
+    const r = await api("/api/presets/import-backtest", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        preset: val("imp-preset"), symbol: val("imp-symbol"),
+        bars: val("imp-bars"), fills: val("imp-fills"),
+        total_return_pct: val("imp-ret"), max_drawdown_pct: val("imp-mdd"),
+        win_rate_pct: val("imp-win"), sharpe: val("imp-sharpe"),
+        start: val("imp-start"), end: val("imp-end"), note: val("imp-note"),
+      })});
+    st.innerHTML = ` <span class="ok">${esc(r.preset)} 검증됨 (출처 ${esc(r.source)})` +
+      ` — 자동매매에 넣을 수 있다</span>`;
+    loadBacktest();
+  } catch (err) {
+    st.innerHTML = ` <span class="err">${esc(err.message)}</span>`;
+  }
+};
 
 const LOADERS = {
   live: () => loadTradeTab("live"), paper: () => loadTradeTab("paper"),
