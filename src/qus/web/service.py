@@ -10,7 +10,8 @@
 import asyncio
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+
+# from dataclasses import dataclass  # [막아둠] BacktestRequest 가 쓰던 것
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -747,119 +748,131 @@ def _order_row(order: object) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
-# 백테스트 (유일하게 무언가를 만드는 동작)
+# [막아둠] 백테스트 실행
 # ----------------------------------------------------------------------
-@dataclass(frozen=True, slots=True)
-class BacktestRequest:
-    """대시보드가 받은 백테스트 요청. 문자열 파싱은 서버 계층이 끝낸 뒤 여기 온다."""
-
-    strategy: str
-    symbol: str
-    tf: Timeframe
-    cash: Decimal
-    params: dict[str, object]
-    start: datetime | None = None
-    end: datetime | None = None
-
-
-def run_backtest(
-    request: BacktestRequest,
-    *,
-    repo: object,
-    settings: dict[str, Any],
-    registry: dict[str, tuple[str, str]],
-    report_dir: str | Path,
-    now: datetime,
-) -> dict[str, Any]:
-    """저장된 봉으로 백테스트를 돌리고 지표 + 리포트 경로를 돌려준다.
-
-    **`cli._cmd_backtest` 와 같은 엔진·같은 체결 모델을 쓴다** (D-012 의 취지).
-    화면용으로 따로 계산하지 않는다 — 그러면 CLI 와 대시보드의 숫자가 갈린다.
-    """
-    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
-    from qus.adapters.indicators.numpy_set import NumpyIndicators
-    from qus.core.clock import ensure_utc, floor_to_timeframe
-    from qus.engine.backtest import BacktestEngine
-    from qus.research.report import build_metrics, render_html
-
-    if request.strategy not in registry:
-        raise ConfigError(
-            f"알 수 없는 전략이다: {request.strategy!r} ({' | '.join(sorted(registry))})"
-        )
-
-    start = request.start or datetime(1970, 1, 1, tzinfo=UTC)
-    # 진행 중인 봉은 넣지 않는다 (규칙 5). CLI 와 같은 규약.
-    end = request.end or floor_to_timeframe(ensure_utc(now), request.tf)
-
-    bars = repo.load(request.symbol, request.tf, start, end)  # type: ignore[attr-defined]
-    if not bars:
-        raise no_bars_error(request.symbol, request.tf, f"{start.date()}~{end.date()}")
-
-    import importlib
-
-    module_path, cls_name = registry[request.strategy]
-    strategy_cls = getattr(importlib.import_module(module_path), cls_name)
-    talib_functions = optional_talib()
-    # 워밍업 계산용이다. TA-Lib 함수를 쓴 규칙은 이걸 주지 않으면 생성 시점에
-    # 실패한다 — 잘못된 워밍업을 가진 전략이 엔진까지 흘러가지 않게 한다.
-    # 받는 전략만 넘긴다 (`Strategy.wants_talib_functions`).
-    extra: dict[str, object] = {}
-    if getattr(strategy_cls, "wants_talib_functions", False):
-        extra["talib_functions"] = talib_functions
-    if getattr(strategy_cls, "wants_chart_patterns", False):
-        extra["chart_patterns"] = _chart_patterns()
-    strategy = strategy_cls(params=request.params, timeframe=request.tf, **extra)
-
-    result = BacktestEngine(
-        strategy,
-        SimBroker(costs=SimCosts.from_settings(settings)),
-        NumpyIndicators(),
-        initial_cash=request.cash,
-        # 캔들 전략(D-015)이 대시보드에서도 돌아야 한다. TA-Lib 이 없으면 None 이고
-        # 그 전략만 `require_candles()` 에서 명확히 실패한다.
-        candles=_optional_candles(),  # type: ignore[arg-type]
-        talib_functions=talib_functions,
-        patterns=_chart_patterns(),
-    ).run(bars)
-
-    metrics = build_metrics(result)
-    out_dir = Path(report_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"{request.symbol}_{request.strategy}_{request.tf.value}.html"
-    html = render_html(result, metrics, out_dir / filename)
-
-    log.info(
-        "dashboard backtest",
-        strategy=request.strategy,
-        symbol=request.symbol,
-        tf=request.tf.value,
-        bars=len(bars),
-        fills=result.fill_count,
-        digest=result.digest(),
-    )
-    return {
-        "strategy": result.strategy,
-        "symbols": list(result.symbols),
-        "timeframe": request.tf.value,
-        "bars": len(bars),
-        "start": bars[0].ts,
-        "end": bars[-1].ts,
-        "initial_cash": result.initial_cash,
-        "final_equity": result.final_equity,
-        "total_return_pct": result.total_return_pct,
-        "realized_pnl": result.realized_pnl,
-        "fills": result.fill_count,
-        "rejections": len(result.rejections),
-        "digest": result.digest(),
-        # 통계는 float 다 (D-007). 표시용이라 그대로 보낸다.
-        "cagr": metrics.cagr,
-        "sharpe": metrics.sharpe,
-        "max_drawdown": metrics.max_drawdown,
-        "win_rate": metrics.win_rate,
-        "trade_count": metrics.trade_count,
-        "report": html.name,
-        "rejection_rules": _count_rules(result.rejections),
-    }
+# 전략 탐색·검증은 자바 프로그램이 한다. 여기 남겨두면 체결 모델이 갈려서
+# "자바에서 본 것"과 "파이썬이 실행하는 것"이 달라진다.
+#
+# **게이트 4는 그대로다** — 검증 기록이 없는 프리셋은 자동매매에 못 들어간다.
+# 이제 그 기록을 자바가 채운다 (`import_backtest`, 아래에 살아 있다).
+#
+# 지우지 않았다. 주석만 걷어내면 복구된다.
+#
+# # ----------------------------------------------------------------------
+# # 백테스트 (유일하게 무언가를 만드는 동작)
+# # ----------------------------------------------------------------------
+# @dataclass(frozen=True, slots=True)
+# class BacktestRequest:
+#     """대시보드가 받은 백테스트 요청. 문자열 파싱은 서버 계층이 끝낸 뒤 여기 온다."""
+#
+#     strategy: str
+#     symbol: str
+#     tf: Timeframe
+#     cash: Decimal
+#     params: dict[str, object]
+#     start: datetime | None = None
+#     end: datetime | None = None
+#
+#
+# def run_backtest(
+#     request: BacktestRequest,
+#     *,
+#     repo: object,
+#     settings: dict[str, Any],
+#     registry: dict[str, tuple[str, str]],
+#     report_dir: str | Path,
+#     now: datetime,
+# ) -> dict[str, Any]:
+#     """저장된 봉으로 백테스트를 돌리고 지표 + 리포트 경로를 돌려준다.
+#
+#     **`cli._cmd_backtest` 와 같은 엔진·같은 체결 모델을 쓴다** (D-012 의 취지).
+#     화면용으로 따로 계산하지 않는다 — 그러면 CLI 와 대시보드의 숫자가 갈린다.
+#     """
+#     from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+#     from qus.adapters.indicators.numpy_set import NumpyIndicators
+#     from qus.core.clock import ensure_utc, floor_to_timeframe
+#     from qus.engine.backtest import BacktestEngine
+#     from qus.research.report import build_metrics, render_html
+#
+#     if request.strategy not in registry:
+#         raise ConfigError(
+#             f"알 수 없는 전략이다: {request.strategy!r} ({' | '.join(sorted(registry))})"
+#         )
+#
+#     start = request.start or datetime(1970, 1, 1, tzinfo=UTC)
+#     # 진행 중인 봉은 넣지 않는다 (규칙 5). CLI 와 같은 규약.
+#     end = request.end or floor_to_timeframe(ensure_utc(now), request.tf)
+#
+#     bars = repo.load(request.symbol, request.tf, start, end)  # type: ignore[attr-defined]
+#     if not bars:
+#         raise no_bars_error(request.symbol, request.tf, f"{start.date()}~{end.date()}")
+#
+#     import importlib
+#
+#     module_path, cls_name = registry[request.strategy]
+#     strategy_cls = getattr(importlib.import_module(module_path), cls_name)
+#     talib_functions = optional_talib()
+#     # 워밍업 계산용이다. TA-Lib 함수를 쓴 규칙은 이걸 주지 않으면 생성 시점에
+#     # 실패한다 — 잘못된 워밍업을 가진 전략이 엔진까지 흘러가지 않게 한다.
+#     # 받는 전략만 넘긴다 (`Strategy.wants_talib_functions`).
+#     extra: dict[str, object] = {}
+#     if getattr(strategy_cls, "wants_talib_functions", False):
+#         extra["talib_functions"] = talib_functions
+#     if getattr(strategy_cls, "wants_chart_patterns", False):
+#         extra["chart_patterns"] = _chart_patterns()
+#     strategy = strategy_cls(params=request.params, timeframe=request.tf, **extra)
+#
+#     result = BacktestEngine(
+#         strategy,
+#         SimBroker(costs=SimCosts.from_settings(settings)),
+#         NumpyIndicators(),
+#         initial_cash=request.cash,
+#         # 캔들 전략(D-015)이 대시보드에서도 돌아야 한다. TA-Lib 이 없으면 None 이고
+#         # 그 전략만 `require_candles()` 에서 명확히 실패한다.
+#         candles=_optional_candles(),  # type: ignore[arg-type]
+#         talib_functions=talib_functions,
+#         patterns=_chart_patterns(),
+#     ).run(bars)
+#
+#     metrics = build_metrics(result)
+#     out_dir = Path(report_dir)
+#     out_dir.mkdir(parents=True, exist_ok=True)
+#     filename = f"{request.symbol}_{request.strategy}_{request.tf.value}.html"
+#     html = render_html(result, metrics, out_dir / filename)
+#
+#     log.info(
+#         "dashboard backtest",
+#         strategy=request.strategy,
+#         symbol=request.symbol,
+#         tf=request.tf.value,
+#         bars=len(bars),
+#         fills=result.fill_count,
+#         digest=result.digest(),
+#     )
+#     return {
+#         "strategy": result.strategy,
+#         "symbols": list(result.symbols),
+#         "timeframe": request.tf.value,
+#         "bars": len(bars),
+#         "start": bars[0].ts,
+#         "end": bars[-1].ts,
+#         "initial_cash": result.initial_cash,
+#         "final_equity": result.final_equity,
+#         "total_return_pct": result.total_return_pct,
+#         "realized_pnl": result.realized_pnl,
+#         "fills": result.fill_count,
+#         "rejections": len(result.rejections),
+#         "digest": result.digest(),
+#         # 통계는 float 다 (D-007). 표시용이라 그대로 보낸다.
+#         "cagr": metrics.cagr,
+#         "sharpe": metrics.sharpe,
+#         "max_drawdown": metrics.max_drawdown,
+#         "win_rate": metrics.win_rate,
+#         "trade_count": metrics.trade_count,
+#         "report": html.name,
+#         "rejection_rules": _count_rules(result.rejections),
+#     }
+#
 
 
 def list_groups(directory: str | Path, *, preset_dir: str | Path) -> list[dict[str, Any]]:

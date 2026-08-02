@@ -329,26 +329,32 @@ def test_빈_값은_빈_문자열로_남는다():
     assert _parse_params(["note="]) == {"note": ""}
 
 
-def test_알_수_없는_전략은_거부된다():
-    from qus.cli import build_parser
-    from qus.core.errors import ConfigError as _ConfigError
-
-    args = build_parser().parse_args(
-        ["backtest", "--strategy", "없는전략", "--symbol", "AAPL", "--tf", "1d"]
-    )
-    from qus.cli import _cmd_backtest
-
-    with pytest.raises(_ConfigError, match="알 수 없는 전략"):
-        _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))
-
-
-def test_저장된_봉이_없으면_명확히_실패한다():
-    """조용히 빈 결과를 내면 '전략이 신호를 안 냈다' 와 구별되지 않는다."""
-    from qus.cli import _cmd_backtest, build_parser
-    from qus.core.errors import ConfigError as _ConfigError
-
-    args = build_parser().parse_args(
-        ["backtest", "--strategy", "sma_cross", "--symbol", "ZZZZ", "--tf", "1d"]
-    )
-    with pytest.raises(_ConfigError, match="저장된 봉이 없다"):
-        _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))
+# [막아둠] backtest 명령 테스트 2개.
+#
+# `_cmd_backtest` 와 backtest 서브커맨드를 주석 처리했으므로 여기도 함께 막는다.
+# 위의 `_parse_params` 테스트들은 `paper` 도 쓰는 것이라 그대로 둔다.
+#
+# 되살릴 때: `src/qus/cli.py` 의 주석을 걷고 아래 주석도 걷으면 된다.
+# def test_알_수_없는_전략은_거부된다():
+#     from qus.cli import build_parser
+#     from qus.core.errors import ConfigError as _ConfigError
+#
+#     args = build_parser().parse_args(
+#         ["backtest", "--strategy", "없는전략", "--symbol", "AAPL", "--tf", "1d"]
+#     )
+#     from qus.cli import _cmd_backtest
+#
+#     with pytest.raises(_ConfigError, match="알 수 없는 전략"):
+#         _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))
+#
+#
+# def test_저장된_봉이_없으면_명확히_실패한다():
+#     """조용히 빈 결과를 내면 '전략이 신호를 안 냈다' 와 구별되지 않는다."""
+#     from qus.cli import _cmd_backtest, build_parser
+#     from qus.core.errors import ConfigError as _ConfigError
+#
+#     args = build_parser().parse_args(
+#         ["backtest", "--strategy", "sma_cross", "--symbol", "ZZZZ", "--tf", "1d"]
+#     )
+#     with pytest.raises(_ConfigError, match="저장된 봉이 없다"):
+#         _cmd_backtest(args, make_context(FakeRepo(), FakeVendor()))

@@ -136,32 +136,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    backtest = commands.add_parser(
-        "backtest",
-        help="저장된 봉으로 전략을 백테스트하고 리포트를 만든다",
-    )
-    backtest.add_argument("--strategy", required=True, help="전략 이름 (sma_cross | rsi_reversion)")
-    backtest.add_argument("--symbol", required=True, help="종목 (예: AAPL)")
-    backtest.add_argument("--tf", required=True, type=_parse_timeframe, help="타임프레임 (예: 1d)")
-    backtest.add_argument("--from", dest="from_date", type=_parse_date, help="시작일 (UTC 자정)")
-    backtest.add_argument("--to", dest="to_date", type=_parse_date, help="종료일 (미포함)")
-    backtest.add_argument(
-        "--cash", type=Decimal, default=Decimal("100000"), help="초기 자산 USD (기본 100000)"
-    )
-    backtest.add_argument(
-        "--param",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help="전략 파라미터. 여러 번 쓸 수 있다 (예: --param fast=20 --param slow=60)",
-    )
-    backtest.add_argument(
-        "--report",
-        type=Path,
-        default=Path("./reports"),
-        help="리포트 HTML 을 쓸 디렉터리 (기본: ./reports)",
-    )
-
+    # [막아둠] backtest 서브커맨드. 아래 `_cmd_backtest` 와 짝이다.
+    #
+    # 파서에서 빼므로 `cli backtest` 는 "invalid choice" 로 거부된다 — 명령이
+    # 남아 있는데 안 도는 것보다, 없다고 말하는 편이 낫다.
+    #     backtest = commands.add_parser(
+    #         "backtest",
+    #         help="저장된 봉으로 전략을 백테스트하고 리포트를 만든다",
+    #     )
+    #     backtest.add_argument("--strategy", required=True, help="전략 이름 (sma_cross | rsi_reversion)")  # noqa: E501
+    #     backtest.add_argument("--symbol", required=True, help="종목 (예: AAPL)")
+    #     backtest.add_argument("--tf", required=True, type=_parse_timeframe, help="타임프레임 (예: 1d)")  # noqa: E501
+    #     backtest.add_argument("--from", dest="from_date", type=_parse_date, help="시작일 (UTC 자정)")  # noqa: E501
+    #     backtest.add_argument("--to", dest="to_date", type=_parse_date, help="종료일 (미포함)")
+    #     backtest.add_argument(
+    #         "--cash", type=Decimal, default=Decimal("100000"), help="초기 자산 USD (기본 100000)"
+    #     )
+    #     backtest.add_argument(
+    #         "--param",
+    #         action="append",
+    #         default=[],
+    #         metavar="KEY=VALUE",
+    #         help="전략 파라미터. 여러 번 쓸 수 있다 (예: --param fast=20 --param slow=60)",
+    #     )
+    #     backtest.add_argument(
+    #         "--report",
+    #         type=Path,
+    #         default=Path("./reports"),
+    #         help="리포트 HTML 을 쓸 디렉터리 (기본: ./reports)",
+    #     )
+    #
     paper = commands.add_parser(
         "paper",
         help="모의투자 계좌로 실시간 페이퍼 트레이딩 (KIS_ENV=paper 필수)",
@@ -618,66 +622,74 @@ def _instantiate_strategy(name: str, params: Sequence[str], tf: Timeframe) -> St
     return strategy
 
 
-def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
-    # 무거운 것들은 이 명령에서만 필요하다. data sync 가 지연 없이 뜨게 지역 import.
-    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
-    from qus.adapters.indicators.numpy_set import NumpyIndicators
-    from qus.engine.backtest import BacktestEngine
-    from qus.research.report import build_metrics, render_html
-
-    name: str = args.strategy
-    # 전략 이름은 봉을 읽기 전에 검증한다 — 오타면 데이터 조회로 시간 끌 이유가 없다.
-    if name not in _STRATEGIES:
-        raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
-
-    tf: Timeframe = args.tf
-    symbol: str = args.symbol.strip().upper()
-    start = args.from_date or datetime(1970, 1, 1, tzinfo=UTC)
-    # 진행 중인 봉은 백테스트에 넣지 않는다 (규칙 5).
-    end = args.to_date or floor_to_timeframe(ensure_utc(ctx.now()), tf)
-
-    bars = ctx.repo.load(symbol, tf, start, end)
-    if not bars:
-        raise ConfigError(
-            f"저장된 봉이 없다: {symbol} {tf.value} {start.date()}~{end.date()} "
-            "(먼저 `data sync` 로 수집할 것)"
-        )
-
-    strategy = _instantiate_strategy(name, args.param, tf)
-
-    result = BacktestEngine(
-        strategy,
-        SimBroker(costs=SimCosts.from_settings(ctx.settings)),
-        NumpyIndicators(),
-        initial_cash=args.cash,
-        candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
-        talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
-        patterns=_make_patterns(),  # type: ignore[arg-type]  # 선택 포트가 아니다
-    ).run(bars)
-
-    metrics = build_metrics(result)
-    out_dir: Path = args.report
-    out_dir.mkdir(parents=True, exist_ok=True)
-    html = render_html(result, metrics, out_dir / f"{symbol}_{name}_{tf.value}.html")
-
-    ctx.out.write(
-        "\n".join(
-            [
-                f"{name} {symbol} {tf.value}  bars={len(bars)}  "
-                f"{bars[0].ts.date()}~{bars[-1].ts.date()}",
-                f"  fills          {result.fill_count}  (rejections {len(result.rejections)})",
-                f"  equity         ${result.initial_cash} -> ${result.final_equity:.2f}",
-                f"  total return   {result.total_return_pct:.2f}%",
-                f"  CAGR / Sharpe  {metrics.cagr:.2%} / {metrics.sharpe:.2f}",
-                f"  MDD / win rate {metrics.max_drawdown:.2%} / {metrics.win_rate:.1%}",
-                f"  digest         {result.digest()}",
-                f"  report         {html}",
-                "",
-            ]
-        )
-    )
-    ctx.out.flush()
-    return 0
+# [막아둠] 백테스트 명령.
+#
+# 전략 탐색·검증은 자바 프로그램이 한다. 여기 남겨두면 체결 모델이 갈려서
+# "자바에서 본 것"과 "파이썬이 실행하는 것"이 달라진다.
+#
+# 지우지 않았다 — 주석만 걷어내면 복구된다. 리포트·시뮬 브로커·엔진도 각
+# 파일에서 같은 방식으로 막아뒀다.
+# def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
+#     # 무거운 것들은 이 명령에서만 필요하다. data sync 가 지연 없이 뜨게 지역 import.
+#     from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+#     from qus.adapters.indicators.numpy_set import NumpyIndicators
+#     from qus.engine.backtest import BacktestEngine
+#     from qus.research.report import build_metrics, render_html
+#
+#     name: str = args.strategy
+#     # 전략 이름은 봉을 읽기 전에 검증한다 — 오타면 데이터 조회로 시간 끌 이유가 없다.
+#     if name not in _STRATEGIES:
+#         raise ConfigError(f"알 수 없는 전략이다: {name!r} ({' | '.join(sorted(_STRATEGIES))})")
+#
+#     tf: Timeframe = args.tf
+#     symbol: str = args.symbol.strip().upper()
+#     start = args.from_date or datetime(1970, 1, 1, tzinfo=UTC)
+#     # 진행 중인 봉은 백테스트에 넣지 않는다 (규칙 5).
+#     end = args.to_date or floor_to_timeframe(ensure_utc(ctx.now()), tf)
+#
+#     bars = ctx.repo.load(symbol, tf, start, end)
+#     if not bars:
+#         raise ConfigError(
+#             f"저장된 봉이 없다: {symbol} {tf.value} {start.date()}~{end.date()} "
+#             "(먼저 `data sync` 로 수집할 것)"
+#         )
+#
+#     strategy = _instantiate_strategy(name, args.param, tf)
+#
+#     result = BacktestEngine(
+#         strategy,
+#         SimBroker(costs=SimCosts.from_settings(ctx.settings)),
+#         NumpyIndicators(),
+#         initial_cash=args.cash,
+#         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
+#         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
+#         patterns=_make_patterns(),  # type: ignore[arg-type]  # 선택 포트가 아니다
+#     ).run(bars)
+#
+#     metrics = build_metrics(result)
+#     out_dir: Path = args.report
+#     out_dir.mkdir(parents=True, exist_ok=True)
+#     html = render_html(result, metrics, out_dir / f"{symbol}_{name}_{tf.value}.html")
+#
+#     ctx.out.write(
+#         "\n".join(
+#             [
+#                 f"{name} {symbol} {tf.value}  bars={len(bars)}  "
+#                 f"{bars[0].ts.date()}~{bars[-1].ts.date()}",
+#                 f"  fills          {result.fill_count}  (rejections {len(result.rejections)})",
+#                 f"  equity         ${result.initial_cash} -> ${result.final_equity:.2f}",
+#                 f"  total return   {result.total_return_pct:.2f}%",
+#                 f"  CAGR / Sharpe  {metrics.cagr:.2%} / {metrics.sharpe:.2f}",
+#                 f"  MDD / win rate {metrics.max_drawdown:.2%} / {metrics.win_rate:.1%}",
+#                 f"  digest         {result.digest()}",
+#                 f"  report         {html}",
+#                 "",
+#             ]
+#         )
+#     )
+#     ctx.out.flush()
+#     return 0
+#
 
 
 # ----------------------------------------------------------------------
@@ -1394,8 +1406,9 @@ def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None)
         # 유효 설정을 시작 시 한 번 남긴다. 비밀은 이미 마스킹돼 있다 (D-005).
         log.info("effective config", log_file=str(log_path or "-"), **dict(ctx.effective_config))
 
-        if args.command == "backtest":
-            return _cmd_backtest(args, ctx)
+        # [막아둠] 백테스트는 자바가 한다. `_cmd_backtest` 와 함께 막았다.
+        #         if args.command == "backtest":
+        #             return _cmd_backtest(args, ctx)
         if args.command == "paper":
             return _cmd_paper(args, ctx)
         if args.command == "web":

@@ -39,7 +39,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal  # InvalidOperation 은 [막아둠] _parse_backtest 가 쓰던 것
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -70,7 +70,8 @@ MAX_DRAIN_BYTES = 4 * 1024 * 1024
 #: 있는가"의 답이다. 늘릴 때 반드시 그 질문을 먼저 할 것.
 POST_ROUTES = frozenset(
     {
-        "/api/backtest",
+        # [막아둠] "/api/backtest" — 백테스트는 자바가 한다. 목록에서 뺐으므로
+        # 그 경로로 온 POST 는 404 다. 검증 결과는 아래 import-backtest 로 들어온다.
         "/api/symbols/add",
         "/api/order/preview",
         "/api/order/submit",
@@ -444,103 +445,116 @@ class DashboardServer:
             "config": service.effective_config(self.secrets),
         }
 
-    def backtest(self, body: dict[str, Any]) -> dict[str, Any]:
-        """백테스트. `preset` 을 주면 저장된 전략으로 돌고 **결과가 기록된다.**
+    # [막아둠] 백테스트 실행.
+    #
+    # 여기서 프리셋에 검증 기록을 붙였고(게이트 4의 근거), 그 기록은 이제
+    # 자바에서 온다 — `/api/presets/import-backtest`. `record_backtest` 는
+    # 그대로 살아 있고 자바 경로가 부른다.
 
-        기록이 붙어야 그 프리셋이 자동매매 게이트 4를 통과한다 — 전략 만들기는
-        규칙만 저장하므로, 검증은 여기서 일어난다.
-        """
-        preset_name = str(body.get("preset") or "").strip()
-        if preset_name:
-            body = {**body, **_preset_request(preset_name, self.preset_dir)}
 
-        request = _parse_backtest(body)
-
-        def run() -> dict[str, Any]:
-            with self.repo() as repo:
-                return service.run_backtest(
-                    request,
-                    repo=repo,
-                    settings=self.settings,
-                    registry={**self.registry, "rule": _RULE_STRATEGY},
-                    report_dir=self.report_dir,
-                    now=self.now(),
-                )
-
-        result = self._autofetch(request.symbol, request.tf, str(body.get("from") or ""), run)
-        if preset_name:
-            service.record_backtest(preset_name, result, directory=self.preset_dir, now=self.now())
-            result = {**result, "preset": preset_name, "validated": True}
-        return result
-
+#     def backtest(self, body: dict[str, Any]) -> dict[str, Any]:
+#         """백테스트. `preset` 을 주면 저장된 전략으로 돌고 **결과가 기록된다.**
+#
+#         기록이 붙어야 그 프리셋이 자동매매 게이트 4를 통과한다 — 전략 만들기는
+#         규칙만 저장하므로, 검증은 여기서 일어난다.
+#         """
+#         preset_name = str(body.get("preset") or "").strip()
+#         if preset_name:
+#             body = {**body, **_preset_request(preset_name, self.preset_dir)}
+#
+#         request = _parse_backtest(body)
+#
+#         def run() -> dict[str, Any]:
+#             with self.repo() as repo:
+#                 return service.run_backtest(
+#                     request,
+#                     repo=repo,
+#                     settings=self.settings,
+#                     registry={**self.registry, "rule": _RULE_STRATEGY},
+#                     report_dir=self.report_dir,
+#                     now=self.now(),
+#                 )
+#
+#         result = self._autofetch(request.symbol, request.tf, str(body.get("from") or ""), run)
+#         if preset_name:
+#             service.record_backtest(preset_name, result, directory=self.preset_dir, now=self.now())  # noqa: E501
+#             result = {**result, "preset": preset_name, "validated": True}
+#         return result
+#
 
 #: 규칙 전략의 클래스 경로. 프리셋 백테스트는 항상 이걸로 돈다.
 _RULE_STRATEGY = ("qus.core.strategy.rules", "RuleStrategy")
-
-
-def _preset_request(name: str, preset_dir: Path) -> dict[str, Any]:
-    """프리셋 이름 → 백테스트 요청 조각.
-
-    규칙·손절·TF 를 프리셋에서 가져온다 — 화면이 규칙을 들고 다니지 않게 하려는
-    것이다. 화면이 옮기면 저장된 것과 돌린 것이 어긋날 수 있다.
-
-    TF 는 프리셋이 정한다(전략의 속성이다). 심볼·기간·자본은 요청이 정한다.
-    """
-    from qus.presets import load
-
-    preset = load(name, preset_dir)
-    return {
-        "strategy": "rule",
-        "tf": preset.timeframe,
-        "params": {
-            "rules": preset.rules,
-            "stop_pct": str(preset.stop_pct),
-            "label": preset.label,
-        },
-    }
-
-
-def _parse_backtest(body: dict[str, Any]) -> service.BacktestRequest:
-    """요청 본문 → `BacktestRequest`. 잘못된 입력은 여기서 도메인 예외로 바꾼다."""
-    from qus.core.errors import ConfigError
-
-    strategy = str(body.get("strategy", "")).strip()
-    symbol = str(body.get("symbol", "")).strip().upper()
-    if not strategy or not symbol:
-        raise ConfigError("strategy 와 symbol 은 필수다")
-
-    raw_tf = str(body.get("tf", "")).strip()
-    try:
-        tf = Timeframe(raw_tf)
-    except ValueError:
-        valid = ", ".join(t.value for t in Timeframe)
-        raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
-
-    raw_cash = body.get("cash", "100000")
-    try:
-        # float 를 거치지 않는다 — 돈이 되는 숫자다 (D-007).
-        cash = Decimal(str(raw_cash))
-    except InvalidOperation:
-        raise ConfigError(f"cash 가 숫자가 아니다: {raw_cash!r}") from None
-    if cash <= 0:
-        raise ConfigError(f"cash 는 0보다 커야 한다: {cash}")
-
-    # `or {}` 를 쓰지 않는다 — 빈 리스트 같은 falsy 오입력이 조용히 {} 로 둔갑한다.
-    params = body.get("params")
-    if params is None:
-        params = {}
-    if not isinstance(params, dict):
-        raise ConfigError(f'params 는 객체여야 한다 (예: {{"fast": 10}}): {params!r}')
-
-    return service.BacktestRequest(
-        strategy=strategy,
-        symbol=symbol,
-        tf=tf,
-        cash=cash,
-        params=dict(params),
-        start=_parse_dt(body.get("from")),
-        end=_parse_dt(body.get("to")),
-    )
+# [막아둠] 백테스트 요청을 만드는 부분들. `Dashboard.backtest` 와 짝이다.
+#
+# `_preset_request` 는 프리셋에서 규칙을 꺼내 백테스트 요청으로 바꾸던 것이고,
+# `_parse_backtest` 는 그 요청을 검증하던 것이다. 백테스트가 없으면 둘 다
+# 부를 곳이 없다.
+#
+#
+# def _preset_request(name: str, preset_dir: Path) -> dict[str, Any]:
+#     """프리셋 이름 → 백테스트 요청 조각.
+#
+#     규칙·손절·TF 를 프리셋에서 가져온다 — 화면이 규칙을 들고 다니지 않게 하려는
+#     것이다. 화면이 옮기면 저장된 것과 돌린 것이 어긋날 수 있다.
+#
+#     TF 는 프리셋이 정한다(전략의 속성이다). 심볼·기간·자본은 요청이 정한다.
+#     """
+#     from qus.presets import load
+#
+#     preset = load(name, preset_dir)
+#     return {
+#         "strategy": "rule",
+#         "tf": preset.timeframe,
+#         "params": {
+#             "rules": preset.rules,
+#             "stop_pct": str(preset.stop_pct),
+#             "label": preset.label,
+#         },
+#     }
+#
+#
+# def _parse_backtest(body: dict[str, Any]) -> service.BacktestRequest:
+#     """요청 본문 → `BacktestRequest`. 잘못된 입력은 여기서 도메인 예외로 바꾼다."""
+#     from qus.core.errors import ConfigError
+#
+#     strategy = str(body.get("strategy", "")).strip()
+#     symbol = str(body.get("symbol", "")).strip().upper()
+#     if not strategy or not symbol:
+#         raise ConfigError("strategy 와 symbol 은 필수다")
+#
+#     raw_tf = str(body.get("tf", "")).strip()
+#     try:
+#         tf = Timeframe(raw_tf)
+#     except ValueError:
+#         valid = ", ".join(t.value for t in Timeframe)  # noqa: E501
+#         raise ConfigError(f"알 수 없는 타임프레임: {raw_tf!r} (가능: {valid})") from None
+#
+#     raw_cash = body.get("cash", "100000")
+#     try:
+#         # float 를 거치지 않는다 — 돈이 되는 숫자다 (D-007).
+#         cash = Decimal(str(raw_cash))
+#     except InvalidOperation:
+#         raise ConfigError(f"cash 가 숫자가 아니다: {raw_cash!r}") from None
+#     if cash <= 0:
+#         raise ConfigError(f"cash 는 0보다 커야 한다: {cash}")
+#
+#     # `or {}` 를 쓰지 않는다 — 빈 리스트 같은 falsy 오입력이 조용히 {} 로 둔갑한다.
+#     params = body.get("params")
+#     if params is None:
+#         params = {}
+#     if not isinstance(params, dict):
+#         raise ConfigError(f'params 는 객체여야 한다 (예: {{"fast": 10}}): {params!r}')
+#
+#     return service.BacktestRequest(
+#         strategy=strategy,
+#         symbol=symbol,
+#         tf=tf,
+#         cash=cash,
+#         params=dict(params),
+#         start=_parse_dt(body.get("from")),
+#         end=_parse_dt(body.get("to")),
+#     )
+#
 
 
 def _int_param(query: dict[str, list[str]], name: str, *, default: int, maximum: int) -> int:
@@ -703,7 +717,6 @@ class _Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path.rstrip("/") or "/"
         # 쓰기 경로 목록. **주문(`/api/order/submit`)이 여기 있으므로**, 무언가를
         # 더할 때는 "이게 매매를 시작할 수 있나"를 먼저 답할 것.
-        #   /api/backtest       저장된 봉으로 계산 + 리포트 HTML 생성
         #   /api/symbols/add    config/exchanges.yaml 에 심볼 등록
         #   /api/order/preview  주문을 내지 않고 게이트만 확인
         #   /api/order/submit   ★ 실제 주문 제출 (게이트는 trading.py 가 강제)
@@ -750,7 +763,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif route == "/api/groups/stop":
                 self._json(self.dash.stop_session())
             else:
-                self._json(self.dash.backtest(body))
+                # POST_ROUTES 에 있는데 여기 분기가 없는 경로. 예전에는 이 자리가
+                # 백테스트였다 — 이제 목록에 없으므로 여기 오면 배선이 어긋난 것이다.
+                self._error(404, f"처리기가 없는 경로다: {route}")
         except QusError as exc:
             self._fail(exc)
         except Exception as exc:  # noqa: BLE001 — 요청 실패가 서버를 죽이면 안 된다

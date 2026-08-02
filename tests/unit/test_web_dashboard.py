@@ -319,18 +319,22 @@ def test_Decimal_은_문자열로_직렬화된다():
     assert '"100000.05"' in blob
 
 
-# ----------------------------------------------------------------------
-# 백테스트 (유일한 쓰기 동작)
-# ----------------------------------------------------------------------
-def test_백테스트가_돌고_리포트를_만든다(dashboard: DashboardServer):
-    r = dashboard.backtest(
-        {"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": {"fast": 3, "slow": 6}}
-    )
-    assert r["bars"] == 60
-    assert r["symbols"] == ["AAPL"]
-    assert r["fills"] > 0, "체결 0건이면 이 테스트가 아무것도 증명하지 않는다"
-    assert len(r["digest"]) == 16
-    assert (dashboard.report_dir / r["report"]).is_file()
+# [막아둠] 백테스트 실행.
+#
+# `Dashboard.backtest` / `/api/backtest` 를 주석 처리했으므로 함께 막는다.
+# 되살릴 때: `src/qus/web/server.py`·`service.py` 의 주석을 걷고 여기도 걷을 것.
+# # ----------------------------------------------------------------------
+# # 백테스트 (유일한 쓰기 동작)
+# # ----------------------------------------------------------------------
+# def test_백테스트가_돌고_리포트를_만든다(dashboard: DashboardServer):
+#     r = dashboard.backtest(
+#         {"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": {"fast": 3, "slow": 6}}
+#     )
+#     assert r["bars"] == 60
+#     assert r["symbols"] == ["AAPL"]
+#     assert r["fills"] > 0, "체결 0건이면 이 테스트가 아무것도 증명하지 않는다"
+#     assert len(r["digest"]) == 16
+#     assert (dashboard.report_dir / r["report"]).is_file()
 
 
 async def test_주문마다_브로커를_새로_열고_닫는다(dashboard: DashboardServer):
@@ -413,70 +417,81 @@ async def test_주문이_실패해도_브로커를_닫는다(dashboard: Dashboar
     assert closed == [1]
 
 
-def test_백테스트_후_저장소를_닫는다(dashboard: DashboardServer):
-    """★ DuckDB 는 단일 writer 다. 대시보드가 락을 쥐고 있으면 CLI 가 통째로 막힌다.
-
-    실측으로 겪은 문제다 — 대시보드에서 백테스트를 한 번 돌린 뒤
-    `cli backtest` 가 "duckdb connection failed" 로 죽었다.
-    """
-    opened: list[FakeRepo] = []
-
-    def factory() -> FakeRepo:
-        repo = FakeRepo(make_bars())
-        opened.append(repo)
-        return repo
-
-    dashboard._repo_factory = factory
-    dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
-
-    assert len(opened) == 1
-    assert opened[0].closed is True, "백테스트 뒤 저장소가 닫히지 않았다"
-
-
-def test_백테스트가_실패해도_저장소를_닫는다(dashboard: DashboardServer):
-    """예외 경로에서 락이 남으면 그 뒤로 아무것도 못 쓴다."""
-    opened: list[FakeRepo] = []
-
-    def factory() -> FakeRepo:
-        repo = FakeRepo([])  # 봉이 없어 ConfigError 가 난다
-        opened.append(repo)
-        return repo
-
-    dashboard._repo_factory = factory
-    with pytest.raises(ConfigError):
-        dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
-
-    assert opened[0].closed is True
-
-
-def test_백테스트_결과의_돈은_문자열이다(dashboard: DashboardServer):
-    r = dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
-    blob = service.to_json(r).decode()
-    assert '"initial_cash": "100000"' in blob
+# [막아둠] 백테스트 후 DuckDB 락 해제.
+#
+# `Dashboard.backtest` / `/api/backtest` 를 주석 처리했으므로 함께 막는다.
+# 되살릴 때: `src/qus/web/server.py`·`service.py` 의 주석을 걷고 여기도 걷을 것.
+# def test_백테스트_후_저장소를_닫는다(dashboard: DashboardServer):
+#     """★ DuckDB 는 단일 writer 다. 대시보드가 락을 쥐고 있으면 CLI 가 통째로 막힌다.
+#
+#     실측으로 겪은 문제다 — 대시보드에서 백테스트를 한 번 돌린 뒤
+#     `cli backtest` 가 "duckdb connection failed" 로 죽었다.
+#     """
+#     opened: list[FakeRepo] = []
+#
+#     def factory() -> FakeRepo:
+#         repo = FakeRepo(make_bars())
+#         opened.append(repo)
+#         return repo
+#
+#     dashboard._repo_factory = factory
+#     dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+#
+#     assert len(opened) == 1
+#     assert opened[0].closed is True, "백테스트 뒤 저장소가 닫히지 않았다"
+#
+#
+# def test_백테스트가_실패해도_저장소를_닫는다(dashboard: DashboardServer):
+#     """예외 경로에서 락이 남으면 그 뒤로 아무것도 못 쓴다."""
+#     opened: list[FakeRepo] = []
+#
+#     def factory() -> FakeRepo:
+#         repo = FakeRepo([])  # 봉이 없어 ConfigError 가 난다
+#         opened.append(repo)
+#         return repo
+#
+#     dashboard._repo_factory = factory
+#     with pytest.raises(ConfigError):
+#         dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+#
+#     assert opened[0].closed is True
 
 
-@pytest.mark.parametrize(
-    ("body", "message"),
-    [
-        ({"symbol": "AAPL", "tf": "1d"}, "필수"),
-        ({"strategy": "sma_cross", "tf": "1d"}, "필수"),
-        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "99x"}, "타임프레임"),
-        ({"strategy": "nope", "symbol": "AAPL", "tf": "1d"}, "알 수 없는 전략"),
-        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "0"}, "cash"),
-        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "abc"}, "cash"),
-        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "from": "07/24"}, "날짜"),
-        ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": []}, "params"),
-    ],
-)
-def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServer, body, message):
-    with pytest.raises(ConfigError, match=message):
-        dashboard.backtest(body)
+# [막아둠] 결과 직렬화 · 요청 검증.
+#
+# `Dashboard.backtest` / `/api/backtest` 를 주석 처리했으므로 함께 막는다.
+# 되살릴 때: `src/qus/web/server.py`·`service.py` 의 주석을 걷고 여기도 걷을 것.
+# def test_백테스트_결과의_돈은_문자열이다(dashboard: DashboardServer):
+#     r = dashboard.backtest({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d"})
+#     blob = service.to_json(r).decode()
+#     assert '"initial_cash": "100000"' in blob
+#
+#
+# @pytest.mark.parametrize(
+#     ("body", "message"),
+#     [
+#         ({"symbol": "AAPL", "tf": "1d"}, "필수"),
+#         ({"strategy": "sma_cross", "tf": "1d"}, "필수"),
+#         ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "99x"}, "타임프레임"),
+#         ({"strategy": "nope", "symbol": "AAPL", "tf": "1d"}, "알 수 없는 전략"),
+#         ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "0"}, "cash"),
+#         ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "cash": "abc"}, "cash"),
+#         ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "from": "07/24"}, "날짜"),
+#         ({"strategy": "sma_cross", "symbol": "AAPL", "tf": "1d", "params": []}, "params"),
+#     ],
+# )
+# def test_잘못된_백테스트_요청은_거부된다(dashboard: DashboardServer, body, message):
+#     with pytest.raises(ConfigError, match=message):
+#         dashboard.backtest(body)
 
 
 def test_봉이_없으면_받아서_다시_시도한다(tmp_path: Path, dashboard: DashboardServer):
-    """★ 차트·백테스트는 저장된 봉만 쓴다. 없으면 **받아서 다시 시도한다.**
+    """★ 차트는 저장된 봉만 쓴다. 없으면 **받아서 다시 시도한다.**
 
     사람이 데이터 탭에 먼저 다녀와야 하는 것은 "고를 수 있는데 안 되는" 상태다.
+
+    예전에는 백테스트로 이 경로를 확인했다. 백테스트를 막은 뒤로는 `_autofetch`
+    를 쓰는 **차트**로 확인한다 — 검증 대상(자동 수집)은 그대로다.
     """
     calls: list = []
 
@@ -490,7 +505,7 @@ def test_봉이_없으면_받아서_다시_시도한다(tmp_path: Path, dashboar
 
     # 받고도 없으면 그대로 실패한다 — 무한히 다시 받지 않는다.
     with pytest.raises(ConfigError, match="저장된 봉이 없다") as exc:
-        dashboard.backtest({"strategy": "sma_cross", "symbol": "ZZZZ", "tf": "1d"})
+        dashboard.chart("ZZZZ", Timeframe.D1, limit=100)
     assert exc.value.code == "no_bars"
     assert calls == ["ZZZZ"], "한 번만 받아야 한다"
     assert "data sync" not in str(exc.value)
@@ -588,28 +603,32 @@ def test_읽기_API_들이_전부_응답한다(dashboard: DashboardServer):
             assert payload is not None, path
 
 
-def test_백테스트_HTTP_왕복(dashboard: DashboardServer):
-    with running(dashboard) as base:
-        r = post(
-            f"{base}/api/backtest",
-            {
-                "strategy": "sma_cross",
-                "symbol": "AAPL",
-                "tf": "1d",
-                "params": {"fast": 3, "slow": 6},
-            },
-        )
-        assert r["fills"] > 0
-        # 만들어진 리포트를 그대로 받아올 수 있어야 한다
-        with urlopen(f"{base}/reports/{r['report']}", timeout=10) as res:  # noqa: S310
-            assert b"<html" in res.read()[:400].lower()
-
-
-def test_잘못된_요청은_400(dashboard: DashboardServer):
-    with running(dashboard) as base:
-        with pytest.raises(HTTPError) as exc:
-            post(f"{base}/api/backtest", {"symbol": "AAPL"})
-        assert exc.value.code == 400
+# [막아둠] 백테스트 HTTP 왕복 · 400 응답.
+#
+# `Dashboard.backtest` / `/api/backtest` 를 주석 처리했으므로 함께 막는다.
+# 되살릴 때: `src/qus/web/server.py`·`service.py` 의 주석을 걷고 여기도 걷을 것.
+# def test_백테스트_HTTP_왕복(dashboard: DashboardServer):
+#     with running(dashboard) as base:
+#         r = post(
+#             f"{base}/api/backtest",
+#             {
+#                 "strategy": "sma_cross",
+#                 "symbol": "AAPL",
+#                 "tf": "1d",
+#                 "params": {"fast": 3, "slow": 6},
+#             },
+#         )
+#         assert r["fills"] > 0
+#         # 만들어진 리포트를 그대로 받아올 수 있어야 한다
+#         with urlopen(f"{base}/reports/{r['report']}", timeout=10) as res:  # noqa: S310
+#             assert b"<html" in res.read()[:400].lower()
+#
+#
+# def test_잘못된_요청은_400(dashboard: DashboardServer):
+#     with running(dashboard) as base:
+#         with pytest.raises(HTTPError) as exc:
+#             post(f"{base}/api/backtest", {"symbol": "AAPL"})
+#         assert exc.value.code == 400
 
 
 def test_없는_경로는_404(dashboard: DashboardServer):
@@ -875,20 +894,24 @@ def test_봉이_없다는_안내가_CLI_를_가리키지_않는다():
     assert "data sync" not in str(exc)
 
 
-def test_백테스트가_봉_없음_표식을_돌려준다(dashboard: DashboardServer):
-    """받아도 없으면 표식이 실려 나간다 — 화면이 버튼을 띄울 근거다."""
-    import urllib.error
-
-    with running(dashboard) as base:
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            post(
-                f"{base}/api/backtest",
-                {"strategy": "sma_cross", "symbol": "NOSUCH", "tf": "1d", "cash": "100000"},
-            )
-        payload = json.loads(exc.value.read().decode("utf-8"))
-    assert payload["code"] == "no_bars"
-    assert payload["symbol"] == "NOSUCH"
-    assert payload["tf"] == "1d"
+# [막아둠] 봉 없음 표식 (HTTP 왕복).
+#
+# `Dashboard.backtest` / `/api/backtest` 를 주석 처리했으므로 함께 막는다.
+# 되살릴 때: `src/qus/web/server.py`·`service.py` 의 주석을 걷고 여기도 걷을 것.
+# def test_백테스트가_봉_없음_표식을_돌려준다(dashboard: DashboardServer):
+#     """받아도 없으면 표식이 실려 나간다 — 화면이 버튼을 띄울 근거다."""
+#     import urllib.error
+#
+#     with running(dashboard) as base:
+#         with pytest.raises(urllib.error.HTTPError) as exc:
+#             post(
+#                 f"{base}/api/backtest",
+#                 {"strategy": "sma_cross", "symbol": "NOSUCH", "tf": "1d", "cash": "100000"},
+#             )
+#         payload = json.loads(exc.value.read().decode("utf-8"))
+#     assert payload["code"] == "no_bars"
+#     assert payload["symbol"] == "NOSUCH"
+#     assert payload["tf"] == "1d"
 
 
 def test_화면이_봉_없음에_받기_버튼을_띄운다():
@@ -1285,8 +1308,11 @@ def test_왜_없는지_화면이_설명한다():
     from qus.web.page import PAGE_HTML
 
     assert "백테스트는 자바 프로그램에서 한다" in PAGE_HTML
-    assert "대칭성" in PAGE_HTML  # 엔진이 왜 남아 있는지도 적는다
-    assert "cli backtest" in PAGE_HTML  # 개발용 경로는 알려 준다
+    # 지운 게 아니라 막아둔 것이라는 사실이 화면에 있어야 한다 — 없으면
+    # "예전에 있던 기능이 사라졌다"로만 읽힌다.
+    assert "주석 처리" in PAGE_HTML
+    # 전략이 규칙대로 매매하는지는 무엇이 보증하는지도 알려 준다.
+    assert "test_live_execution.py" in PAGE_HTML
 
 
 def test_가져오기_폼은_남아_있다():

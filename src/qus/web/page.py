@@ -160,7 +160,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
   <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
   <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
-    <b>백테스트를 통과한 것만</b> 그룹에 넣을 수 있다.</div>
+    <b>자바 검증 기록이 있는 것만</b> 그룹에 넣을 수 있다.</div>
   <div id="live-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="live-orders"></div>
   <h2>체결 기록</h2><div id="live-fills"></div>
@@ -186,7 +186,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
   <h2>내 전략 (그룹에 넣을 수 있는 것)</h2>
   <div class="sub">"전략 만들기" 탭에서 지표를 조합해 만든 것들이다.
-    <b>백테스트를 통과한 것만</b> 그룹에 넣을 수 있다.</div>
+    <b>자바 검증 기록이 있는 것만</b> 그룹에 넣을 수 있다.</div>
   <div id="paper-strategies"></div>
   <h2>미체결 / UNKNOWN</h2><div id="paper-orders"></div>
   <h2>체결 기록</h2><div id="paper-fills"></div>
@@ -212,17 +212,17 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 <section id="builder">
   <h2>전략 만들기</h2>
   <div class="sub">지표를 조합해 진입/청산 규칙을 만든다. <b>저장은 바로 된다</b> —
-    다만 <b>자동매매에 넣으려면 백테스트를 한 번 통과해야 한다</b>(백테스트 탭에서
-    이 전략을 고르고 종목·기간을 정해 실행하면 검증 기록이 붙는다).</div>
+    다만 <b>자동매매에 넣으려면 검증 기록이 있어야 한다</b>(<b>전략 검증</b> 탭에서
+    자바에서 본 성적을 옮겨 적으면 붙는다).</div>
   <div class="sub">종류 중 <b>지표</b>는 13개(numpy·TA-Lib 두 구현이 일치),
     <b>TA-Lib 함수</b>는 99개(TA-Lib 설치 필요)다. 지표가 늘어나도
     <b>전략이 저절로 생기지는 않는다</b> — 조건을 조립하는 것이 전략을 만드는 일이다.</div>
 
   <div class="box">
     <h3>1. 봉 · 손절</h3>
-    <div class="sub">여기서는 <b>규칙만</b> 만든다. 종목·기간·자본은 백테스트의
-      인자이지 전략의 속성이 아니므로 묻지 않는다 — 백테스트 탭에서 이 전략을
-      고르고 거기서 정한다. 실제 매매 종목은 모의/실전 탭의 그룹이 정한다.</div>
+    <div class="sub">여기서는 <b>규칙만</b> 만든다. 종목·기간·자본은 검증의
+      인자이지 전략의 속성이 아니므로 묻지 않는다 — 자바에서 정해 돌린다.
+      실제 매매 종목은 모의/실전 탭의 그룹이 정한다.</div>
     <label>TF <select id="bd-tf"></select></label>
     <label>손절% <input id="bd-stop" value="0.05" size="5"></label>
   </div>
@@ -262,13 +262,13 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <div class="box">
     <b>백테스트는 자바 프로그램에서 한다.</b>
     <div class="sub">전략 탐색·검증은 <code>Quant_with_java</code> 가 맡고, 이
-      프로그램은 <b>집행</b>만 한다. 그래서 여기서 백테스트를 실행하지 않는다 —
-      파이썬 백테스트에는 리스크·증거금 계층이 없어(<code>BacktestEngine(risk=None)</code>)
-      같은 전략도 다르게 나오고, 그 결과를 근거로 자동매매를 돌리면 자바에서 본
-      성적과 다른 것을 실행하게 된다.<br>
-      엔진 자체는 남아 있다 — 라이브 엔진이 봉을 같은 순서로 처리하는지 검증하는
-      대칭성 테스트가 그것을 쓴다. 개발용으로는
-      <code>python -m qus.cli backtest</code> 로 여전히 돌릴 수 있다.</div>
+      프로그램은 <b>집행</b>만 한다. 두 곳에 백테스트가 있으면 체결 모델이 갈리고,
+      그러면 자바에서 본 성적과 다른 것을 실행하게 된다.<br>
+      그래서 파이썬 백테스트는 <b>전부 막아뒀다</b> — 엔진·시뮬 브로커·리포트·스윕과
+      <code>cli backtest</code>, <code>/api/backtest</code> 까지. <b>지운 것이 아니라
+      주석 처리</b>라 되돌릴 수 있다.<br>
+      전략이 규칙대로 매매하는지는 <b>실제로 주문을 내는 엔진</b>으로 검증한다
+      (<code>tests/integration/test_live_execution.py</code>).</div>
   </div>
 
   <h2>자바 검증 결과 가져오기</h2>
@@ -299,7 +299,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
 
 <section id="data">
   <h2>봉 받기</h2>
-  <div class="sub">차트와 백테스트는 <b>저장된 봉만</b> 쓴다(네트워크를 타지 않는 것이
+  <div class="sub">차트와 자동매매는 <b>저장된 봉만</b> 쓴다(네트워크를 타지 않는 것이
     설계다). 새 종목을 보려면 여기서 먼저 받아야 한다.</div>
   <form id="dl-form">
     <label>심볼 <input id="dl-symbol" placeholder="TSLA" size="10"></label>
@@ -369,7 +369,7 @@ function noBarsBox(err, onDone) {
   const box = document.createElement("div");
   box.className = "box";
   box.innerHTML = `<span class="err">${esc(err.message)}</span>
-    <div class="sub">차트·백테스트는 저장된 봉만 쓴다. 지금 받을 수 있다.</div>
+    <div class="sub">차트는 저장된 봉만 쓴다. 지금 받을 수 있다.</div>
     <button type="button">${esc(err.symbol)} ${esc(err.tf)} 봉 받기</button>
     <span data-fetch-status></span>`;
   const btn = box.querySelector("button");
@@ -1447,8 +1447,8 @@ async function createPreset() {
     $("bd-status").innerHTML = ' <span class="ok">저장됨</span>';
     $("bd-result").innerHTML = `<div class="box">
       <b>${esc(r.preset)}</b> 저장됨 — 아직 <span class="warn">미검증</span>이다.
-      <div class="sub">자동매매에 넣으려면 <b>백테스트 탭</b>에서 이 전략을 골라
-        종목·기간을 정하고 한 번 실행할 것. 그때 검증 기록이 붙는다.</div></div>`;
+      <div class="sub">자동매매에 넣으려면 <b>전략 검증</b> 탭에서 이 전략을 골라
+        자바에서 본 성적을 옮겨 적을 것. 그때 검증 기록이 붙는다.</div></div>`;
     await loadPresets();
   } catch (err) {
     $("bd-status").textContent = "";
