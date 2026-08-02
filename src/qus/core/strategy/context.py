@@ -23,7 +23,7 @@ from decimal import Decimal
 
 from qus.core.errors import LookAheadError, StrategyError
 from qus.core.models import Bar, Position
-from qus.core.ports import CandlestickSet, IndicatorSet, TalibFunctionSet
+from qus.core.ports import CandlestickSet, ChartPatternSet, IndicatorSet, TalibFunctionSet
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +69,16 @@ class StrategyContext:
     `kind="talib"` 피연산자와 이걸 쓰는 전략은 `require_talib()` 로 꺼낸다.
     """
 
+    patterns: ChartPatternSet | None = None
+    """차트 패턴 20종. **`None` 일 수 있지만 사정이 다르다.**
+
+    위 둘은 TA-Lib 미설치라서 `None` 이다. 이쪽 구현은 표준 라이브러리만 쓰므로
+    **언제나 주입할 수 있고**, `None` 이라면 그건 설치 문제가 아니라 **배선을
+    빠뜨린 것**이다. 그래도 기본값을 `None` 으로 둔 이유는 구성 지점이 하나만
+    있는 게 아니어서다 — 빠뜨렸을 때 `require_patterns()` 가 즉시 터지는 편이
+    "패턴 조건이 한 번도 참이 되지 않는 전략"보다 낫다.
+    """
+
     def position_of(self, symbol: str) -> Position | None:
         """보유 중이 아니면 None."""
         return self.positions.get(symbol)
@@ -99,6 +109,20 @@ class StrategyContext:
                 "않았다 — `uv sync --extra talib` 로 설치할 것"
             )
         return self.talib_functions
+
+    def require_patterns(self) -> ChartPatternSet:
+        """차트 패턴 인식기를 꺼낸다. 없으면 **시끄럽게 실패한다.**
+
+        위 둘과 달리 "설치하라"는 안내를 하지 않는다 — 설치할 것이 없기 때문이다.
+        이 예외가 보인다면 그 실행 경로가 `patterns=` 를 넘기지 않은 것이다.
+        """
+        if self.patterns is None:
+            raise StrategyError(
+                "이 전략은 차트 패턴이 필요한데 ChartPatternSet 이 주입되지 않았다. "
+                "설치 문제가 아니라 배선 누락이다 — StrategyContext 를 만드는 곳에서 "
+                "patterns= 를 넘길 것"
+            )
+        return self.patterns
 
     def closes(self) -> list[Decimal]:
         """종가 배열. `indicators` 에 그대로 넘기는 용도.

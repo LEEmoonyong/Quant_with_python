@@ -21,7 +21,7 @@ import structlog
 from qus.config import Secrets, describe
 from qus.core.errors import ConfigError, QusError
 from qus.core.models import Timeframe
-from qus.core.ports import TalibFunctionSet
+from qus.core.ports import ChartPatternSet, TalibFunctionSet
 
 log = structlog.get_logger(__name__)
 
@@ -806,6 +806,8 @@ def run_backtest(
     extra: dict[str, object] = {}
     if getattr(strategy_cls, "wants_talib_functions", False):
         extra["talib_functions"] = talib_functions
+    if getattr(strategy_cls, "wants_chart_patterns", False):
+        extra["chart_patterns"] = _chart_patterns()
     strategy = strategy_cls(params=request.params, timeframe=request.tf, **extra)
 
     result = BacktestEngine(
@@ -817,6 +819,7 @@ def run_backtest(
         # 그 전략만 `require_candles()` 에서 명확히 실패한다.
         candles=_optional_candles(),  # type: ignore[arg-type]
         talib_functions=talib_functions,
+        patterns=_chart_patterns(),
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -939,13 +942,15 @@ def check_group(
 
 def rule_meta() -> dict[str, Any]:
     """전략 빌더가 조립할 수 있는 항목들. UI 가 하드코딩하지 않게 서버가 알려준다."""
-    from qus.core.strategy.rules import available_indicators
+    from qus.core.strategy.rules import available_indicators, available_patterns
 
     # `available_indicators()` 는 `dict[str, list[str]]` 로 선언돼 있어 중첩 값을
     # 담을 수 없다. 여기서 복사해 넓힌다 — core 의 시그니처를 화면 때문에 바꾸지 않는다.
     meta: dict[str, Any] = dict(available_indicators())
     meta["timeframes"] = [t.value for t in Timeframe]
     meta["talib"] = _talib_meta()
+    # 차트 패턴 20종. `talib` 과 달리 `available` 플래그가 없다 — 항상 있기 때문이다.
+    meta["patterns"] = available_patterns(_chart_patterns())
     return meta
 
 
@@ -1367,6 +1372,17 @@ def _optional_candles() -> object | None:
     except ImportError:
         return None
     return TalibCandlesticks()
+
+
+def _chart_patterns() -> ChartPatternSet:
+    """`ChartPatternSet` 구현. **`None` 이 될 수 없다.**
+
+    위 둘과 달리 선택 포트가 아니다 — 표준 라이브러리만 쓰는 구현이라 항상
+    만들어진다. 이름에 `optional_` 을 붙이지 않은 이유가 그것이다.
+    """
+    from qus.adapters.indicators.chart_patterns import ChartPatterns
+
+    return ChartPatterns()
 
 
 def optional_talib() -> TalibFunctionSet | None:

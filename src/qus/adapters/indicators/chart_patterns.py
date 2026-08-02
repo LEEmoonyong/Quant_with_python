@@ -27,9 +27,10 @@
 현재 봉을 피벗 후보에 넣으면 아직 확정되지 않은 고점으로 패턴을 만들게 된다.
 """
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from math import isnan
-from typing import Any
 
 from qus.core.errors import ValidationError
 
@@ -282,7 +283,7 @@ def spec(name: str) -> PatternSpec:
     return got
 
 
-def lookback(name: str, args: dict[str, Any] | None = None) -> int:
+def lookback(name: str, args: Mapping[str, float] | None = None) -> int:
     """이 패턴이 값을 내려면 필요한 최소 봉 수.
 
     자바는 `bars.size() < lookbackBars || cur < lookbackBars` 로 막는다.
@@ -354,21 +355,29 @@ def _pct_diff(a: float, b: float) -> float:
 
 
 class ChartPatterns:
-    """차트 패턴 계열을 만든다. `IndicatorSet` 과 같은 자리의 어댑터다."""
+    """`ChartPatternSet` 구현. `IndicatorSet` 과 같은 자리의 어댑터다.
+
+    입력은 `Decimal`, 출력은 `float` 다 — `IndicatorSet` 과 같은 규약이라
+    core 가 `float()` 캐스팅을 하지 않아도 된다 (D-007).
+    """
 
     def names(self) -> list[str]:
         return names()
 
-    def lookback(self, name: str, args: dict[str, Any] | None = None) -> int:
+    def params(self, name: str) -> dict[str, float]:
+        """기본 파라미터의 **사본**. 호출부가 고쳐도 원본이 변하지 않게."""
+        return dict(spec(name).params)
+
+    def lookback(self, name: str, args: Mapping[str, float] | None = None) -> int:
         return lookback(name, args)
 
     def series(
         self,
         name: str,
-        highs: list[float],
-        lows: list[float],
-        closes: list[float],
-        args: dict[str, Any] | None = None,
+        high: Sequence[Decimal] | Sequence[float],
+        low: Sequence[Decimal] | Sequence[float],
+        close: Sequence[Decimal] | Sequence[float],
+        args: Mapping[str, float] | None = None,
     ) -> list[float]:
         """봉마다 판정한 계열. 성립하면 `±100`, 아니면 `0`.
 
@@ -379,6 +388,11 @@ class ChartPatterns:
         merged = {**got.params, **(args or {})}
         fire = 100.0 if got.bullish else -100.0
         evaluate = _EVALUATORS[name]
+        # 여기서 한 번만 float 으로 내린다. 패턴 판정은 비율·평균이라 float 이 맞고
+        # (D-007: 돈은 Decimal, 판단은 float), 봉마다 캐스팅하면 느리다.
+        highs = [float(v) for v in high]
+        lows = [float(v) for v in low]
+        closes = [float(v) for v in close]
         out: list[float] = []
         for cur in range(len(closes)):
             hit = evaluate(highs, lows, closes, cur, merged)

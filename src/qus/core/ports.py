@@ -343,6 +343,63 @@ class TalibFunctionSet(Protocol):
 
 
 @runtime_checkable
+class ChartPatternSet(Protocol):
+    """차트 패턴 — 자바 `backtest.rule.pattern` 20종.
+
+    `CandlestickSet`(캔들 1~3봉)과 다르다. 이쪽은 수십~수백 봉에 걸친 **형태**다
+    (더블탑·헤드앤숄더·삼각수렴·컵앤핸들 …).
+
+    ## 선택 포트가 아니다
+
+    `CandlestickSet`·`TalibFunctionSet` 은 TA-Lib 이 없으면 `None` 이지만, 이
+    포트의 구현은 표준 라이브러리만 쓴다. 즉 **항상 주입할 수 있다.** 그런데도
+    `StrategyContext.patterns` 를 `| None` 으로 둔 이유는 배선을 빠뜨렸을 때
+    조용히 넘어가지 않게 하기 위해서다 — `require_patterns()` 와
+    `operand_warmup` 이 `None` 을 만나면 **예외를 던진다.** 어림값으로 때우면
+    "패턴 조건이 한 번도 참이 되지 않는 전략"이 되고, 전략이 틀린 건지 배선이
+    빠진 건지 구분할 수 없다.
+
+    ## 출력 규약
+
+    `CandlestickSet` 과 같다: 입력과 길이가 같고, 성립한 봉은 `+100`(강세)/
+    `-100`(약세), 나머지는 `0`. 워밍업 구간도 `0` 이다(NaN 이 아니다).
+
+    판정 구간에 **현재 봉을 넣지 않는다** — 현재 봉은 돌파 확인에만 쓴다.
+    """
+
+    def names(self) -> list[str]:
+        """인식 가능한 패턴 이름 목록 (소문자 스네이크, 정렬됨)."""
+        ...
+
+    def params(self, name: str) -> dict[str, float]:
+        """패턴의 파라미터 기본값. 화면이 인자 칸을 만드는 근거다.
+
+        **자바 `RuleFactory` 의 값 그대로여야 한다.** 여기가 갈리면 자바에서 본
+        전략과 여기서 도는 전략이 달라진다.
+        """
+        ...
+
+    def lookback(self, name: str, args: Mapping[str, float] | None = None) -> int:
+        """첫 판정이 가능해지기까지 필요한 봉 수. 모르는 이름이면 예외.
+
+        패턴마다 시작 가드가 다르다(`lookbackBars` 가 아닌 것들이 있다). 손으로
+        어림잡지 말고 이 값을 쓸 것.
+        """
+        ...
+
+    def series(
+        self,
+        name: str,
+        high: Sequence[Decimal],
+        low: Sequence[Decimal],
+        close: Sequence[Decimal],
+        args: Mapping[str, float] | None = None,
+    ) -> list[float]:
+        """패턴 하나를 봉별로 판정한다. 모르는 이름이면 예외."""
+        ...
+
+
+@runtime_checkable
 class MarketCalendar(Protocol):
     """미국 주식 거래 캘린더.
 

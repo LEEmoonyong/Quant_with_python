@@ -214,6 +214,18 @@ class Strategy(ABC):
     들여다보는 것보다 의도가 드러나기 때문이다.
     """
 
+    wants_chart_patterns: ClassVar[bool] = False
+    """이 전략이 생성자에 `chart_patterns=` 를 받는지.
+
+    `wants_talib_functions` 와 사정이 같다 — 차트 패턴 20종은 패턴마다 시작
+    가드가 달라(`lookbackBars` 가 아닌 것들이 있다) 워밍업을 `core` 가 계산할 수
+    없는데 `warmup_bars` 는 `__init__` 에서 확정되어야 한다. 역시 `RuleStrategy`
+    만 `True` 다.
+
+    한 가지 다르다: 이쪽 구현은 표준 라이브러리만 쓰므로 **`None` 이면 설치가
+    아니라 배선이 빠진 것**이다.
+    """
+
     def __init__(
         self,
         params: Mapping[str, object] | None = None,

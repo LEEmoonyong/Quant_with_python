@@ -48,7 +48,12 @@ from qus.core.errors import EngineError
 from qus.core.models import Bar, Fill, Order, OrderType, Timeframe
 from qus.core.planner import PlanRejected, RiskChecker, SignalPlanner, SymbolPlan
 from qus.core.portfolio import Portfolio
-from qus.core.ports import CandlestickSet, IndicatorSet, TalibFunctionSet
+from qus.core.ports import (
+    CandlestickSet,
+    ChartPatternSet,
+    IndicatorSet,
+    TalibFunctionSet,
+)
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
 from qus.engine.results import BacktestResult, EquityPoint, Rejection
@@ -79,6 +84,7 @@ class BacktestEngine:
         risk: RiskChecker | None = None,
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
+        patterns: ChartPatternSet | None = None,
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
         plans: Mapping[str, SymbolPlan] | None = None,
     ) -> None:
@@ -107,6 +113,7 @@ class BacktestEngine:
         # TA-Lib 함수 집합도 같은 성격의 선택 포트다. `LiveEngine` 과 **같은 자리**에
         # 두어야 두 엔진이 전략에 같은 것을 보여준다 (ARCHITECTURE §8).
         self._talib_functions = talib_functions
+        self._patterns = patterns
 
     def run(self, bars: Sequence[Bar]) -> BacktestResult:
         """동기 진입점. 내부 브로커가 async 라 이벤트 루프를 하나 띄운다."""
@@ -302,6 +309,7 @@ class BacktestEngine:
             params=self._strategy.params,
             candles=self._candles,
             talib_functions=self._talib_functions,
+            patterns=self._patterns,
         )
 
 

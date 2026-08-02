@@ -1262,6 +1262,14 @@ function indicatorOptions() {
   html += `<optgroup label="지표 ${ind.length}개 (numpy·TA-Lib 값 일치)">` +
     ind.map(i => `<option value="indicator:${esc(i)}">${esc(i)}</option>`).join("") +
     `</optgroup>`;
+  // 차트 패턴 — 자바에서 옮긴 20종. 성립하면 ±100 이라 상수 0 과 비교해 쓴다.
+  // 구간 항목과 마찬가지로 TA-Lib 99개에 묻히지 않게 지표 바로 뒤에 둔다.
+  const pat = Object.keys(RULE_META.patterns || {});
+  if (pat.length) {
+    html += `<optgroup label="차트 패턴 ${pat.length}개 (성립 시 ±100 → 0과 비교)">` +
+      pat.map(pn => `<option value="pattern:${esc(pn)}">${esc(pn)}</option>`).join("") +
+      `</optgroup>`;
+  }
   const ta = RULE_META.talib;
   if (!ta.available) return html;
   ta.groups.forEach(g => {
@@ -1331,9 +1339,19 @@ function wireCondRow(row) {
         return ` ${esc(n)}<input data-arg="${esc(n)}" size="5" value="${def}">`;
       }).join("");
     };
+    // 패턴: TA-Lib 과 같이 **기본값을 추측하지 않는다.** 서버가 자바 `RuleFactory`
+    // 의 실물 기본값을 주므로, 사용자가 자바에서 본 값과 다른지 눈으로 볼 수 있다.
+    const renderPatternArgs = (name) => {
+      const defaults = (RULE_META.patterns || {})[name] || {};
+      taOutSel.style.display = "none";
+      argsBox.innerHTML = Object.keys(defaults).map(pn =>
+        ` ${esc(pn)}<input data-arg="${esc(pn)}" size="5" value="${esc(String(defaults[pn]))}">`
+      ).join("");
+    };
     const renderArgs = () => {
       const [kind, name] = splitPick(indSel.value);
       if (kind === "talib") renderTalibArgs(name);
+      else if (kind === "pattern") renderPatternArgs(name);
       else renderIndicatorArgs(name);
     };
     const sync = () => {
@@ -1372,6 +1390,7 @@ function readOperand(row, side) {
   // 목록은 하나지만 서버로는 종류가 갈려 나간다 — 값의 접두사가 그 답이다.
   const [kind, name] = splitPick(row.querySelector(`[data-f="${side}-ind"]`).value);
   if (kind === "window") return {kind: "window", name, args};
+  if (kind === "pattern") return {kind: "pattern", name, args};
   if (kind !== "talib") return {kind: "indicator", name, args};
 
   const info = talibInfo(name);

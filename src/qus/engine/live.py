@@ -40,6 +40,7 @@ from qus.core.portfolio import Portfolio
 from qus.core.ports import (
     BrokerPort,
     CandlestickSet,
+    ChartPatternSet,
     IndicatorSet,
     StateStore,
     TalibFunctionSet,
@@ -71,6 +72,7 @@ class LiveEngine:
         state_store: StateStore | None = None,
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
+        patterns: ChartPatternSet | None = None,
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
         plans: Mapping[str, SymbolPlan] | None = None,
     ) -> None:
@@ -96,6 +98,9 @@ class LiveEngine:
         self._candles = candles
         # TA-Lib 함수 집합도 같은 이유로 BacktestEngine 과 같은 자리에 둔다.
         self._talib_functions = talib_functions
+        # 차트 패턴은 선택 포트가 아니다(표준 라이브러리 구현). 그래도 엔진이
+        # 직접 만들지 않는다 — 엔진은 core 만 import 한다. 배선은 구성 지점의 일이다.
+        self._patterns = patterns
 
         self._portfolio = Portfolio(cash_usd=initial_cash)
         # 심볼별 히스토리 (Phase 4-1 ④-b). 전략이 보는 `ctx.history` 는 **그 심볼의
@@ -391,6 +396,7 @@ class LiveEngine:
             params=self._strategy.params,
             candles=self._candles,
             talib_functions=self._talib_functions,
+            patterns=self._patterns,
         )
 
 

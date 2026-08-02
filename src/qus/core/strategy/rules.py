@@ -55,7 +55,7 @@ from typing import ClassVar
 
 from qus.core.errors import StrategyError
 from qus.core.models import Bar, Side, Signal, Timeframe
-from qus.core.ports import TalibFunctionSet
+from qus.core.ports import ChartPatternSet, TalibFunctionSet
 from qus.core.strategy.base import ParamSpec, Strategy
 from qus.core.strategy.context import StrategyContext
 
@@ -81,7 +81,7 @@ _INDICATORS: dict[str, tuple[str, ...]] = {
 _PRICES: frozenset[str] = frozenset({"open", "high", "low", "close", "volume"})
 
 #: 피연산자 종류.
-_KINDS: frozenset[str] = frozenset({"indicator", "price", "const", "talib", "window"})
+_KINDS: frozenset[str] = frozenset({"indicator", "price", "const", "talib", "window", "pattern"})
 
 #: 구간 피연산자 — **현재 봉을 제외한** 직전 N봉의 최고/최저.
 #:
@@ -116,6 +116,9 @@ class Operand:
     - `const` — `value` 를 그대로 쓴다
     - `talib` — `name` 이 TA-Lib 함수명(대문자). 다중 출력은 `MACD.macdsignal`
       처럼 성분을 고른다. **numpy 짝이 없어 TA-Lib 설치가 필요하다**
+    - `window` — `highest`/`lowest`. 현재 봉을 **제외한** 직전 N봉의 고·저
+    - `pattern` — 자바에서 옮긴 차트 패턴 20종. 성립하면 `±100`, 아니면 `0` 이므로
+      `pattern(double_top) < 0` 처럼 `const 0` 과 비교해서 쓴다
 
     `indicator` 와 `talib` 은 이름이 겹칠 수 있다(`rsi` vs `RSI`). `kind` 가
     바로 옆에 있으므로 애매해지지 않는다 — 접두사를 붙이지 않는 이유다.
@@ -252,15 +255,53 @@ def _check_talib_signature(
         raise StrategyError(f"{func}: 모르는 인자다(오타?) {unknown} (사용 가능: {available})")
 
 
-def parse_operand(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None) -> Operand:
+def _parse_pattern_operand(raw: Mapping[str, object], patterns: ChartPatternSet | None) -> Operand:
+    """`kind="pattern"` 피연산자.
+
+    `patterns` 가 `None` 이면 **구조만** 본다(이름이 비어있지 않고 인자가 숫자).
+    `_parse_talib_operand` 와 같은 이유다 — 포트를 배선하지 않은 경로에서도
+    프리셋 **목록**은 읽혀야 한다. 실제 실행은 `require_patterns()` 가 막는다.
+
+    인자는 **패턴의 기본값에 있는 이름만** 받는다. 오타를 그냥 두면 사용자가
+    바꿨다고 믿는 값이 조용히 무시되고, 자바에서 본 것과 다른 판정이 나온다.
+    """
+    name = str(raw.get("name", "")).strip().lower()
+    if not name:
+        raise StrategyError(f"pattern 피연산자에 name 이 필요하다: {raw!r}")
+    raw_args = raw.get("args") or {}
+    if not isinstance(raw_args, Mapping):
+        raise StrategyError(f"{name}: args 는 객체여야 한다: {raw_args!r}")
+    args: dict[str, float] = {}
+    for key, value in raw_args.items():
+        if not isinstance(value, int | float) or isinstance(value, bool):
+            raise StrategyError(f"{name}.{key} 는 숫자여야 한다: {value!r}")
+        args[str(key)] = value  # 캐스팅 없이 (D-007)
+    if patterns is not None:
+        known = patterns.params(name)  # 모르는 이름이면 여기서 예외
+        unknown = sorted(set(args) - set(known))
+        if unknown:
+            available = ", ".join(sorted(known)) or "(없음)"
+            raise StrategyError(f"{name}: 모르는 인자다(오타?) {unknown} (사용 가능: {available})")
+    return Operand(kind="pattern", name=name, args=args)
+
+
+def parse_operand(
+    raw: Mapping[str, object],
+    *,
+    talib: TalibFunctionSet | None = None,
+    patterns: ChartPatternSet | None = None,
+) -> Operand:
     """dict → `Operand`. 모르는 이름·빠진 인자는 여기서 거부한다.
 
     `talib` 을 주면 `kind="talib"` 피연산자의 이름·출력 성분·인자까지 검증한다.
     주지 않으면 그 부분은 구조 검증만 한다 (`_parse_talib_operand`).
+    `patterns` 도 `kind="pattern"` 에 대해 똑같이 동작한다.
     """
     kind = str(raw.get("kind", "")).strip().lower()
     if kind == "talib":
         return _parse_talib_operand(raw, talib)
+    if kind == "pattern":
+        return _parse_pattern_operand(raw, patterns)
     if kind == "const":
         value = raw.get("value")
         if not isinstance(value, int | float) or isinstance(value, bool):
@@ -357,7 +398,10 @@ def raw_uses_talib(raw: Mapping[str, object]) -> bool:
 
 
 def parse_condition(
-    raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None
+    raw: Mapping[str, object],
+    *,
+    talib: TalibFunctionSet | None = None,
+    patterns: ChartPatternSet | None = None,
 ) -> Condition:
     op = str(raw.get("op", "")).strip()
     if op not in _OPERATORS:
@@ -366,9 +410,9 @@ def parse_condition(
     if not isinstance(left, Mapping) or not isinstance(right, Mapping):
         raise StrategyError(f"조건에 left/right 가 필요하다: {raw!r}")
     condition = Condition(
-        left=parse_operand(left, talib=talib),
+        left=parse_operand(left, talib=talib, patterns=patterns),
         op=op,
-        right=parse_operand(right, talib=talib),
+        right=parse_operand(right, talib=talib, patterns=patterns),
     )
     # ★ 양쪽이 완전히 같으면 **절대 걸리지 않거나 항상 걸리는** 조건이다
     # (`adx(20) < adx(20)` 은 언제나 거짓, `>=` 는 언제나 참). 화면 기본값을
@@ -382,7 +426,12 @@ def parse_condition(
     return condition
 
 
-def parse_rules(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = None) -> RuleSpec:
+def parse_rules(
+    raw: Mapping[str, object],
+    *,
+    talib: TalibFunctionSet | None = None,
+    patterns: ChartPatternSet | None = None,
+) -> RuleSpec:
     """`{"entry": [...], "exit": [...]}` → `RuleSpec`.
 
     **진입 조건이 비어 있으면 거부한다.** 빈 AND 는 항상 참이라 첫 봉부터 매수한다.
@@ -397,8 +446,16 @@ def parse_rules(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = N
     if not entry_raw:
         raise StrategyError("entry 조건이 비어 있다. 빈 조건은 항상 참이라 첫 봉부터 매수한다")
 
-    entry = tuple(parse_condition(c, talib=talib) for c in entry_raw if isinstance(c, Mapping))
-    exit_ = tuple(parse_condition(c, talib=talib) for c in exit_raw if isinstance(c, Mapping))
+    entry = tuple(
+        parse_condition(c, talib=talib, patterns=patterns)
+        for c in entry_raw
+        if isinstance(c, Mapping)
+    )
+    exit_ = tuple(
+        parse_condition(c, talib=talib, patterns=patterns)
+        for c in exit_raw
+        if isinstance(c, Mapping)
+    )
     if len(entry) != len(entry_raw):
         raise StrategyError("entry 에 객체가 아닌 항목이 있다")
     if len(exit_) != len(exit_raw):
@@ -409,7 +466,12 @@ def parse_rules(raw: Mapping[str, object], *, talib: TalibFunctionSet | None = N
 # ----------------------------------------------------------------------
 # 평가
 # ----------------------------------------------------------------------
-def operand_warmup(operand: Operand, *, talib: TalibFunctionSet | None = None) -> int:
+def operand_warmup(
+    operand: Operand,
+    *,
+    talib: TalibFunctionSet | None = None,
+    patterns: ChartPatternSet | None = None,
+) -> int:
     """이 피연산자가 값을 내려면 필요한 최소 봉 수.
 
     기존 13개는 지표 구현의 워밍업 규약과 맞춘다 (D-015 표):
@@ -429,6 +491,16 @@ def operand_warmup(operand: Operand, *, talib: TalibFunctionSet | None = None) -
             )
         func, _ = split_talib_name(operand.name)
         return talib.lookback(func, operand.args)
+    if operand.kind == "pattern":
+        # 패턴마다 시작 가드가 다르다(`lookbackBars` 가 아닌 것들이 있다). 어림값을
+        # 쓰지 않는 이유는 talib 과 같다 — 틀린 워밍업은 "아직 판정이 돌지 않는
+        # 구간에서 신호를 내는 전략"이 된다.
+        if patterns is None:
+            raise StrategyError(
+                f"{operand.name}: 차트 패턴의 워밍업은 lookback 으로만 계산할 수 있다. "
+                "ChartPatternSet 이 주입되지 않았다 — 배선 누락이다"
+            )
+        return patterns.lookback(operand.name, operand.args)
     if operand.kind == "window":
         # 직전 N봉을 보려면 현재 봉까지 N+1 개가 필요하다.
         return int(operand.args["period"]) + 1
@@ -444,7 +516,12 @@ def operand_warmup(operand: Operand, *, talib: TalibFunctionSet | None = None) -
     return int(a["period"])
 
 
-def spec_warmup(spec: RuleSpec, *, talib: TalibFunctionSet | None = None) -> int:
+def spec_warmup(
+    spec: RuleSpec,
+    *,
+    talib: TalibFunctionSet | None = None,
+    patterns: ChartPatternSet | None = None,
+) -> int:
     """규칙 전체의 워밍업. 가장 늦게 유효해지는 피연산자 + 2 (교차 판정용).
 
     `+2` 로 충분한 이유: `lookback` 이 `L` 이면 첫 유효 인덱스가 `L` 이므로
@@ -454,8 +531,8 @@ def spec_warmup(spec: RuleSpec, *, talib: TalibFunctionSet | None = None) -> int
     for condition in (*spec.entry, *spec.exit):
         need = max(
             need,
-            operand_warmup(condition.left, talib=talib),
-            operand_warmup(condition.right, talib=talib),
+            operand_warmup(condition.left, talib=talib, patterns=patterns),
+            operand_warmup(condition.right, talib=talib, patterns=patterns),
         )
     return need + 2
 
@@ -496,6 +573,8 @@ def _series(operand: Operand, ctx: StrategyContext) -> _Series:
         return _talib_series(operand, ctx)
     if operand.kind == "window":
         return _window_series(operand, ctx)
+    if operand.kind == "pattern":
+        return _pattern_series(operand, ctx)
 
     ind = ctx.indicators
     a = operand.args
@@ -530,6 +609,21 @@ def _series(operand: Operand, ctx: StrategyContext) -> _Series:
         )
         return {"stoch.k": slow_k, "stoch.d": slow_d}[name]
     raise StrategyError(f"평가할 수 없는 지표다: {name!r}")  # pragma: no cover - 파싱이 막는다
+
+
+def _pattern_series(operand: Operand, ctx: StrategyContext) -> Sequence[float]:
+    """`kind="pattern"` 피연산자의 계열. 성립한 봉은 `±100`, 나머지는 `0`.
+
+    `require_patterns()` 로 꺼내므로 배선이 빠지면 **시끄럽게 실패한다.**
+    시가·거래량은 쓰지 않는다 — 자바 `PatternUtil` 이 고·저·종가만 본다.
+    """
+    return ctx.require_patterns().series(
+        operand.name,
+        ctx.highs(),
+        ctx.lows(),
+        ctx.closes(),
+        operand.args,
+    )
 
 
 def _talib_series(operand: Operand, ctx: StrategyContext) -> Sequence[float]:
@@ -653,6 +747,10 @@ class RuleStrategy(Strategy):
     #: 이유는 `Strategy.wants_talib_functions` 의 docstring 에 있다.
     wants_talib_functions: ClassVar[bool] = True
 
+    #: 생성자에 `chart_patterns=` 를 받는다. `wants_talib_functions` 와 같은 사정 —
+    #: 워밍업이 `__init__` 에서 확정되는데 패턴별 `lookback` 을 core 가 모른다.
+    wants_chart_patterns: ClassVar[bool] = True
+
     param_specs: ClassVar[tuple[ParamSpec, ...]] = (
         # 규칙 자체. 구조 검증은 `parse_rules` 가 한다(ParamSpec 은 타입만 본다).
         ParamSpec("rules", dict, required=True),
@@ -667,6 +765,7 @@ class RuleStrategy(Strategy):
         timeframe: Timeframe = Timeframe.D1,
         *,
         talib_functions: TalibFunctionSet | None = None,
+        chart_patterns: ChartPatternSet | None = None,
     ) -> None:
         raw = (params or {}).get("rules")
         if not isinstance(raw, Mapping):
@@ -676,7 +775,8 @@ class RuleStrategy(Strategy):
         # `talib_functions` 를 파싱에 넘기면 TA-Lib 함수 이름·출력 성분·인자도
         # 이 시점에 검증된다(주지 않으면 구조 검증만).
         self._talib_functions = talib_functions
-        self.spec = parse_rules(raw, talib=talib_functions)
+        self._chart_patterns = chart_patterns
+        self.spec = parse_rules(raw, talib=talib_functions, patterns=chart_patterns)
         super().__init__(params, timeframe)
         self.stop_pct = self.param_decimal("stop_pct")
         self.label = self.param_str("label")
@@ -690,7 +790,7 @@ class RuleStrategy(Strategy):
         워밍업 계산 전용이며, 둘이 같은 객체를 가리키게 배선하는 것은 구성
         지점의 책임이다 (`cli.py` / `web/service.py`).
         """
-        return spec_warmup(self.spec, talib=self._talib_functions)
+        return spec_warmup(self.spec, talib=self._talib_functions, patterns=self._chart_patterns)
 
     def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
         # 청산을 먼저 본다. 같은 봉에서 둘 다 참이면 파는 쪽을 택한다 —
@@ -726,3 +826,17 @@ def available_indicators() -> dict[str, list[str]]:
         "windows": sorted(_WINDOWS),
         "window_args": {name: ["period"] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
     }
+
+
+def available_patterns(patterns: ChartPatternSet | None) -> dict[str, dict[str, float]]:
+    """차트 패턴 이름 → 파라미터 기본값. 화면이 인자 칸을 만드는 근거다.
+
+    `available_indicators()` 와 합치지 않는 이유: 그쪽은 인자 **이름만** 주면
+    되지만 패턴은 **기본값**까지 보여줘야 한다. 자바에서 고른 값과 다른지
+    사용자가 눈으로 확인할 수 있어야 하기 때문이다.
+
+    포트가 없으면 빈 dict — 화면이 패턴 칸을 감춘다.
+    """
+    if patterns is None:
+        return {}
+    return {name: patterns.params(name) for name in patterns.names()}

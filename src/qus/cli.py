@@ -549,6 +549,17 @@ def _make_candles() -> object | None:
     return TalibCandlesticks()
 
 
+def _make_patterns() -> object:
+    """`ChartPatternSet` 구현을 만든다. **`None` 이 될 수 없다.**
+
+    위 둘과 달리 선택 포트가 아니다 — 표준 라이브러리만 쓰는 구현이라 항상
+    만들어진다. 그래서 `try/except ImportError` 도 없다.
+    """
+    from qus.adapters.indicators.chart_patterns import ChartPatterns
+
+    return ChartPatterns()
+
+
 def _make_talib() -> object | None:
     """`TalibFunctionSet` 구현을 만든다. TA-Lib 이 없으면 `None`.
 
@@ -601,6 +612,8 @@ def _instantiate_strategy(name: str, params: Sequence[str], tf: Timeframe) -> St
     extra: dict[str, object] = {}
     if getattr(strategy_cls, "wants_talib_functions", False):
         extra["talib_functions"] = _make_talib()
+    if getattr(strategy_cls, "wants_chart_patterns", False):
+        extra["chart_patterns"] = _make_patterns()
     strategy: Strategy = strategy_cls(params=_parse_params(params), timeframe=tf, **extra)
     return strategy
 
@@ -639,6 +652,7 @@ def _cmd_backtest(args: argparse.Namespace, ctx: CliContext) -> int:
         initial_cash=args.cash,
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
+        patterns=_make_patterns(),  # type: ignore[arg-type]  # 선택 포트가 아니다
     ).run(bars)
 
     metrics = build_metrics(result)
@@ -827,6 +841,7 @@ def _resolve_paper_strategy(
     # 한 티커에 프리셋이 여럿이면 `CompositeStrategy` 로 묶는다 — 신호 합치기
     # 규칙(종목당 하나)이 거기 있고, 그게 없으면 같은 봉에서 주문이 두 번 나간다.
     talib_functions = _make_talib()
+    chart_patterns = _make_patterns()
     routes: dict[str, Strategy] = {}
     for ticker in group.tickers:
         tf = Timeframe(ticker.timeframe)
@@ -839,6 +854,7 @@ def _resolve_paper_strategy(
                 },
                 timeframe=tf,
                 talib_functions=talib_functions,  # type: ignore[arg-type]
+                chart_patterns=chart_patterns,  # type: ignore[arg-type]
             )
             for name in ticker.presets
         ]
@@ -1031,6 +1047,7 @@ def _build_paper(
         state_store=state,
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
+        patterns=_make_patterns(),  # type: ignore[arg-type]  # 선택 포트가 아니다
         order_type=getattr(args, "order_type", OrderType.MARKETABLE_LIMIT),
         plans=getattr(args, "symbol_plans", None),
     )
