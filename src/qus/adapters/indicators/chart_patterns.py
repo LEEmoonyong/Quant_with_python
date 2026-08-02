@@ -32,6 +32,10 @@ from typing import Any
 
 from qus.core.errors import ValidationError
 
+#: 패턴 파라미터. 자바 `RuleFactory` 가 `intParam`/`doubleParam` 으로 넘기는 것들이라
+#: 정수·실수가 섞인다. 읽을 때 `int()` 로 좁힌다.
+_Params = dict[str, float]
+
 #: 패턴 판정에 쓰는 피벗 창. 자바가 `int w = 2` 로 **하드코딩**했다.
 #: 파라미터가 아니므로 여기서도 상수로 둔다 — 열어 두면 자바와 갈린다.
 _PIVOT_WINDOW = 2
@@ -227,7 +231,7 @@ def _window(cur: int, count: int, lookback_bars: int) -> tuple[int, int] | None:
     return max(0, cur - lookback_bars), cur - 1
 
 
-def _double_top(h: list[float], low: list[float], c: list[float], cur: int, p: dict) -> bool:
+def _double_top(h: list[float], low: list[float], c: list[float], cur: int, p: _Params) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
         return False
@@ -240,10 +244,10 @@ def _double_top(h: list[float], low: list[float], c: list[float], cur: int, p: d
     if _pct_diff(h[t1], h[t2]) > p["topTolerancePct"]:
         return False
     neckline = _lowest_low(low, t1, t2)
-    return c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0))
 
 
-def _double_bottom(h: list[float], low: list[float], c: list[float], cur: int, p: dict) -> bool:
+def _double_bottom(h: list[float], low: list[float], c: list[float], cur: int, p: _Params) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
         return False
@@ -256,10 +260,10 @@ def _double_bottom(h: list[float], low: list[float], c: list[float], cur: int, p
     if _pct_diff(low[b1], low[b2]) > p["bottomTolerancePct"]:
         return False
     neckline = _highest_high(h, b1, b2)
-    return c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0))
 
 
-def _triple_top(h: list[float], low: list[float], c: list[float], cur: int, p: dict) -> bool:
+def _triple_top(h: list[float], low: list[float], c: list[float], cur: int, p: _Params) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
         return False
@@ -274,10 +278,10 @@ def _triple_top(h: list[float], low: list[float], c: list[float], cur: int, p: d
     if _pct_diff(h[t1], h[t2]) > tol or _pct_diff(h[t1], h[t3]) > tol:
         return False
     neckline = _lowest_low(low, t1, t3)
-    return c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0))
 
 
-def _triple_bottom(h: list[float], low: list[float], c: list[float], cur: int, p: dict) -> bool:
+def _triple_bottom(h: list[float], low: list[float], c: list[float], cur: int, p: _Params) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
         return False
@@ -292,11 +296,11 @@ def _triple_bottom(h: list[float], low: list[float], c: list[float], cur: int, p
     if _pct_diff(low[b1], low[b2]) > tol or _pct_diff(low[b1], low[b3]) > tol:
         return False
     neckline = _highest_high(h, b1, b3)
-    return c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0))
 
 
 def _head_and_shoulders(
-    h: list[float], low: list[float], c: list[float], cur: int, p: dict
+    h: list[float], low: list[float], c: list[float], cur: int, p: _Params
 ) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
@@ -315,11 +319,11 @@ def _head_and_shoulders(
     if (h[head] - shoulder_avg) / shoulder_avg * 100.0 < p["headHeightMinPct"]:
         return False
     neckline = _lowest_low(low, ls, rs)
-    return c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] <= neckline * (1.0 - p["neckLineBreakConfirm"] / 100.0))
 
 
 def _inverse_head_and_shoulders(
-    h: list[float], low: list[float], c: list[float], cur: int, p: dict
+    h: list[float], low: list[float], c: list[float], cur: int, p: _Params
 ) -> bool:
     span = _window(cur, len(c), int(p["lookbackBars"]))
     if span is None:
@@ -338,7 +342,7 @@ def _inverse_head_and_shoulders(
     if (shoulder_avg - low[head]) / shoulder_avg * 100.0 < p["headDepthMinPct"]:
         return False
     neckline = _highest_high(h, ls, rs)
-    return c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0)
+    return bool(c[cur] >= neckline * (1.0 + p["neckLineBreakConfirm"] / 100.0))
 
 
 _EVALUATORS = {
