@@ -153,6 +153,9 @@ class ExitSpec:
     trailing_pct: Decimal | None = None
     """트레일링 스톱 비율. **보유 중 고점** 대비."""
 
+    max_bars_held: int | None = None
+    """최대 보유기간(봉 수). 진입 봉이 0회차다."""
+
     scale: ScaleSpec = field(default_factory=ScaleSpec)
 
     def to_dict(self) -> dict[str, Any]:
@@ -167,6 +170,8 @@ class ExitSpec:
             value = getattr(self, key)
             if value is not None:
                 out[key] = str(value)
+        if self.max_bars_held is not None:
+            out["max_bars_held"] = self.max_bars_held  # 봉 수는 정수다
         return out
 
 
@@ -207,6 +212,7 @@ class TickerConfig:
             stop_pct=self.exit.stop_pct if self.exit.stop else None,
             take_profit_pct=self.exit.take_profit_pct,
             trailing_pct=self.exit.trailing_pct,
+            max_bars_held=self.exit.max_bars_held,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -401,6 +407,16 @@ def _optional_pct(raw: object, where: str) -> Decimal | None:
         raise ConfigError(f"{where} 가 숫자가 아니다: {raw!r}") from None
 
 
+def _optional_int(raw: object, where: str) -> int | None:
+    """봉 수처럼 **정수**인 선택 항목. 범위 검사는 `SymbolPlan` 이 한 곳에서 한다."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        raise ConfigError(f"{where} 가 정수가 아니다: {raw!r}") from None
+
+
 def _build_exit(raw: object, where: str) -> ExitSpec:
     data = raw if isinstance(raw, dict) else {}
     spec = ExitSpec(
@@ -410,6 +426,7 @@ def _build_exit(raw: object, where: str) -> ExitSpec:
         stop_pct=_optional_pct(data.get("stop_pct"), f"{where}.exit.stop_pct"),
         take_profit_pct=_optional_pct(data.get("take_profit_pct"), f"{where}.exit.take_profit_pct"),
         trailing_pct=_optional_pct(data.get("trailing_pct"), f"{where}.exit.trailing_pct"),
+        max_bars_held=_optional_int(data.get("max_bars_held"), f"{where}.exit.max_bars_held"),
         scale=_build_scale(data, f"{where}.exit"),
     )
     if not (spec.stop or spec.strategy or spec.end_of_window):

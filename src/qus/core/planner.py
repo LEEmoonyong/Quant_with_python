@@ -136,7 +136,17 @@ class SymbolPlan:
     trailing_pct: Decimal | None = None
     """트레일링 스톱: **보유 중 고점** 대비 이만큼 내리면 전량 청산."""
 
+    max_bars_held: int | None = None
+    """최대 보유기간(봉 수). 진입한 봉이 0회차이고, 이 값에 닿으면 전량 청산한다.
+
+    자바 `MaxBarsHoldingExitRule` 과 같은 정의다 (`holdingBars >= maxBars`).
+    "오래 들고 있어 봐야 안 되는 자리"를 끊는 용도이며, **가격 조건보다 약하다** —
+    손절이 걸렸는데 "보유기간 만료"로 기록되면 왜 팔렸는지 오해한다.
+    """
+
     def __post_init__(self) -> None:
+        if self.max_bars_held is not None and self.max_bars_held < 1:
+            raise ValidationError(f"max_bars_held 는 1 이상이어야 한다: {self.max_bars_held}")
         for name in ("stop_pct", "take_profit_pct", "trailing_pct"):
             value = getattr(self, name)
             if value is None:
@@ -225,6 +235,8 @@ class SignalPlanner:
         self._states: dict[str, _ScaleState] = {}
         #: 트레일링 스톱의 기준 — 보유 중 만난 최고가. 보유가 사라지면 지운다.
         self._peaks: dict[str, Decimal] = {}
+        #: 보유한 봉 수. 진입한 봉이 0 이다. 보유가 사라지면 지운다.
+        self._held_bars: dict[str, int] = {}
 
     def plan(
         self, signal: Signal, bar: Bar, ctx: StrategyContext, seq: int
@@ -313,11 +325,20 @@ class SignalPlanner:
         plan = self._plans.get(bar.symbol, _NO_PLAN)
         position = ctx.position_of(bar.symbol)
         if position is None or position.qty <= 0:
-            # 보유가 없으면 트레일링 기준도 의미가 없다. 다음 진입 때 새로 센다.
+            # 보유가 없으면 트레일링·보유기간 기준도 의미가 없다. 다음 진입 때 새로 센다.
             self._peaks.pop(bar.symbol, None)
+            self._held_bars.pop(bar.symbol, None)
             return signals
-        if plan.stop_pct is None and plan.take_profit_pct is None and plan.trailing_pct is None:
+        if (
+            plan.stop_pct is None
+            and plan.take_profit_pct is None
+            and plan.trailing_pct is None
+            and plan.max_bars_held is None
+        ):
             return signals
+
+        held_bars = self._held_bars.get(bar.symbol, -1) + 1
+        self._held_bars[bar.symbol] = held_bars
 
         peak = max(self._peaks.get(bar.symbol, bar.high), bar.high)
         self._peaks[bar.symbol] = peak
@@ -337,6 +358,9 @@ class SignalPlanner:
             line = avg * (Decimal(1) + plan.take_profit_pct)
             if bar.high >= line:
                 hit = f"익절 {plan.take_profit_pct * 100}% (평단 {avg} → {line})"
+        # 시간 조건은 맨 뒤다 — 가격이 이유였다면 그렇게 기록돼야 한다.
+        if hit is None and plan.max_bars_held is not None and held_bars >= plan.max_bars_held:
+            hit = f"보유기간 {plan.max_bars_held}봉 만료 ({held_bars}봉째)"
 
         if hit is None:
             return signals

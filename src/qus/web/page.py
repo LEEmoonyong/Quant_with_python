@@ -918,6 +918,7 @@ function tickerRow(presets) {
       <label>손절% <input data-t="stop_pct" size="4" placeholder="예: 5"></label>
       <label>익절% <input data-t="take_profit_pct" size="4" placeholder="비우면 안 씀"></label>
       <label>트레일링% <input data-t="trailing_pct" size="4" placeholder="고점 대비"></label>
+      <label>최대보유(봉) <input data-t="max_bars_held" size="4" placeholder="예: 20"></label>
     </div>
     <div class="sub"><b>비율을 비우면 그 조건은 동작하지 않는다</b> — 체크만 해서는
       아무 일도 일어나지 않는다. 손절·트레일링은 저가가, 익절은 고가가 선에 닿으면
@@ -1012,6 +1013,10 @@ function fillTickerRow(row, t) {
       el.value = trim(String(Number(exit[from]) * 100));
     }
   });
+  if (exit.max_bars_held !== undefined && exit.max_bars_held !== null) {
+    const el = row.querySelector('[data-t="max_bars_held"]');
+    if (el) el.value = exit.max_bars_held;
+  }
   ["stop", "strategy", "end_of_window"].forEach(k => {
     const el = row.querySelector(`[data-t="${k}"]`);
     if (el && exit[k] !== undefined) el.checked = !!exit[k];
@@ -1044,6 +1049,8 @@ function readTickers(form) {
       const raw = v(key);
       if (raw) t.exit[out] = String(Number(raw) / 100);
     });
+    // 보유기간은 **봉 수**라 퍼센트 변환을 하지 않는다.
+    if (v("max_bars_held")) t.exit.max_bars_held = v("max_bars_held");
     // 빈 칸은 아예 보내지 않는다 — 서버가 defaults 로 채운다.
     ["weight_pct", "timeframe", "order_type", "start", "end"].forEach(k => {
       if (v(k)) t[k] = v(k);

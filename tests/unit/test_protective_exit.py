@@ -251,3 +251,61 @@ def test_말이_안_되는_비율은_거부한다(pct: str):
 
     with pytest.raises(ValidationError):
         SymbolPlan(stop_pct=D(pct))
+
+
+# ======================================================================
+# 최대 보유기간 — 자바 `MaxBarsHoldingExitRule` 과 같은 정의
+# ======================================================================
+def test_보유_봉수가_한도에_닿으면_청산한다():
+    """자바: `holdingBars = currentIndex - entryBar`, `>= maxBars` 면 청산.
+
+    진입한 봉이 0회차다. 3으로 두면 진입 봉 포함 네 번째 봉에서 나간다.
+    """
+    p = planner(max_bars_held=3)
+    c = ctx_with(held())
+    for i in range(3):  # 0, 1, 2 회차 — 아직 아니다
+        assert p.apply_protective(bar(high="101", low="99", close="100", i=i), c, []) == []
+
+    out = p.apply_protective(bar(high="101", low="99", close="100", i=3), c, [])
+    assert len(out) == 1
+    assert "보유" in out[0].reason
+
+
+def test_보유_봉수는_보유가_사라지면_리셋된다():
+    """다시 사면 그때부터 다시 센다. 안 그러면 재진입 직후 바로 청산된다."""
+    p = planner(max_bars_held=2)
+    c = ctx_with(held())
+    p.apply_protective(bar(high="101", low="99", close="100", i=0), c, [])
+    p.apply_protective(bar(high="101", low="99", close="100", i=1), c, [])
+
+    empty = ctx_with(None)
+    p.apply_protective(bar(high="101", low="99", close="100", i=2), empty, [])
+
+    again = ctx_with(held())
+    assert p.apply_protective(bar(high="101", low="99", close="100", i=3), again, []) == []
+
+
+def test_가격_조건이_보유기간보다_우선한다():
+    """★ 손절이 걸렸는데 '보유기간 만료'로 기록되면 왜 팔렸는지 오해한다."""
+    p = planner(stop_pct=D("0.05"), max_bars_held=1)
+    c = ctx_with(held())
+    p.apply_protective(bar(high="101", low="99", close="100", i=0), c, [])
+    out = p.apply_protective(bar(high="99", low="90", close="91", i=1), c, [])
+
+    assert len(out) == 1
+    assert "손절" in out[0].reason, out[0].reason
+
+
+def test_설정하지_않으면_보유기간_청산이_없다():
+    p = planner()
+    c = ctx_with(held())
+    for i in range(50):
+        assert p.apply_protective(bar(high="101", low="99", close="100", i=i), c, []) == []
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_보유기간은_1_이상이어야_한다(bad: int):
+    from qus.core.errors import ValidationError
+
+    with pytest.raises(ValidationError):
+        SymbolPlan(max_bars_held=bad)
