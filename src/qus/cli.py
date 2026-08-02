@@ -682,6 +682,9 @@ class PaperSession:
     exec_tr_id: str
     exec_tr_key: str
     reconcile_interval_sec: float
+    startup_lookback_days: int
+    """시작 시 밀린 체결을 훑을 기간(일). 0 이면 훑지 않는다."""
+
     kill_switch_file: Path
     symbols: list[str]
     """전 종목 (표시·로그용). 라우트별 심볼은 각 라우트가 들고 있다."""
@@ -1034,8 +1037,10 @@ def _build_paper(
 
     execution = settings.get("execution")
     interval = 30.0
+    lookback = 7
     if isinstance(execution, dict):
         interval = float(execution.get("reconcile_interval_sec", 30))
+        lookback = int(execution.get("startup_reconcile_days", 7))
 
     # 워밍업 프리로드(Phase 4-1 ①): 시세와 같은 Alpaca REST 로 최근 봉을 미리 받아
     # 첫 라이브 봉부터 신호가 나게 한다. 단일 심볼 엔진이므로 symbols[0] 를 쓴다
@@ -1072,6 +1077,7 @@ def _build_paper(
         exec_tr_id=EXEC_TR_ID["paper"],
         exec_tr_key=secrets.kis_hts_id,
         reconcile_interval_sec=interval,
+        startup_lookback_days=lookback,
         kill_switch_file=secrets.kill_switch_file,
         symbols=args.symbols,
     )
@@ -1113,6 +1119,7 @@ async def _run_paper_session(session: PaperSession) -> None:
             exec_tr_key=session.exec_tr_key,
             stop=stop,
             reconcile_interval_sec=session.reconcile_interval_sec,
+            startup_lookback_days=session.startup_lookback_days,
         )
     finally:
         poller.cancel()

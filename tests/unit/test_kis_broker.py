@@ -8,9 +8,10 @@ rest 는 가짜(FakeRest)로 주입 — 네트워크·실주문 없음. state �
 """
 
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -722,3 +723,41 @@ async def test_UNKNOWN_해소는_그대로_동작한다(state: SqliteStateStore)
     await broker.reconcile_orders()
 
     assert (await broker.get_order("c1")).status is OrderStatus.FILLED
+
+
+async def test_lookback_을_주면_그만큼_거슬러_조회한다(state: SqliteStateStore) -> None:
+    """★ 세션이 꺼져 있던 사이의 체결은 **오늘 것이 아니다** (실측: 07-28 체결이
+    08-02 까지 미체결로 남았다). 시작할 때 한 번 넓게 훑어야 밀린 것이 정리된다."""
+    rest = SpyExecRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    await broker.reconcile_orders(lookback_days=7)
+
+    start, end = rest.exec_calls[-1]
+    assert end - start == timedelta(days=7)
+    assert end == NOW.astimezone(ZoneInfo("Asia/Seoul")).date()
+
+
+async def test_기본은_오늘만_본다(state: SqliteStateStore) -> None:
+    """루프는 30초마다 돈다. 매번 여러 페이지를 받으면 유량을 거기 다 쓴다."""
+    rest = SpyExecRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    await broker.reconcile_orders()
+
+    start, end = rest.exec_calls[-1]
+    assert start == end
+
+
+class SpyExecRest(FakeRest):
+    """체결내역 조회 구간을 기록한다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.exec_calls: list[tuple[date, date]] = []
+
+    async def executions(self, *, start: date, end: date) -> list[codec.ExecutionRecord]:
+        self.exec_calls.append((start, end))
+        return list(self._executions)

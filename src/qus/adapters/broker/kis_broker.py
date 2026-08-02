@@ -30,7 +30,7 @@ PENDING_NEW ──접수──▶ NEW ──▶ PARTIALLY_FILLED ──▶ FILLE
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -285,7 +285,7 @@ class KISBroker:
     # ------------------------------------------------------------------
     # reconciliation (보정망)
     # ------------------------------------------------------------------
-    async def reconcile_orders(self) -> None:
+    async def reconcile_orders(self, *, lookback_days: int = 0) -> None:
         """살아 있는 주문을 체결내역(§14)과 대조한다. **체결통보의 보정망.**
 
         두 가지를 한 번의 조회로 처리한다:
@@ -319,8 +319,19 @@ class KISBroker:
         if not unknowns and not open_orders:
             return
 
+        # ★ 조회 구간 (실측 2026-08-02).
+        #
+        # 기본은 **오늘만**이다. 이 함수는 30초마다 돌고, 구간을 넓히면 페이지가
+        # 늘어난다(모의는 한 번에 15건). KIS 모의 유량이 초당 ~1건이라, 매번
+        # 여러 페이지를 받으면 주문이 나가야 할 때 밀린다.
+        #
+        # `lookback_days` 는 **세션 시작 때 한 번**만 쓴다. 세션이 꺼져 있던 사이의
+        # 체결은 오늘 것이 아니어서(07-28 체결이 08-02 까지 미체결로 남았다) 시작할
+        # 때 한 번 넓게 훑어야 밀린 것이 정리된다. 그 뒤로는 오늘만 봐도 충분하다 —
+        # 세션이 살아 있는 동안의 체결은 전부 오늘 것이다.
         today = self._now().astimezone(_KST).date()
-        execs = await self._rest.executions(start=today, end=today)
+        start = today - timedelta(days=max(0, lookback_days))
+        execs = await self._rest.executions(start=start, end=today)
 
         recovered: list[Fill] = []
         async with self._lock:

@@ -57,6 +57,8 @@ class FakeBroker:
         self.applied: list[ExecutionEvent] = []
         self.reconcile_unknown_calls = 0
         self.reconcile_pos_calls = 0
+        #: 시작 시 훑기 요청. 루프(오늘만)와 구분해 기록한다.
+        self.startup_lookbacks: list[int] = []
 
     def recover(self) -> None:
         self.recovered = True
@@ -67,9 +69,12 @@ class FakeBroker:
     async def apply_execution(self, event: ExecutionEvent) -> None:
         self.applied.append(event)
 
-    async def reconcile_orders(self) -> None:
+    async def reconcile_orders(self, *, lookback_days: int = 0) -> None:
         """UNKNOWN 해소 + **놓친 체결 복구.** 세션 루프가 부르는 것은 이쪽이다."""
-        self.reconcile_unknown_calls += 1
+        if lookback_days:
+            self.startup_lookbacks.append(lookback_days)
+        else:
+            self.reconcile_unknown_calls += 1
 
     async def reconcile_positions(self, local, *, symbols=None) -> bool:  # noqa: ANN001
         self.reconcile_pos_calls += 1
@@ -292,7 +297,7 @@ async def test_reconcile_loop_survives_reconcile_error() -> None:
     stop = asyncio.Event()
 
     class BadBroker(FakeBroker):
-        async def reconcile_orders(self) -> None:
+        async def reconcile_orders(self, *, lookback_days: int = 0) -> None:
             raise RuntimeError("boom")
 
     broker = BadBroker()
@@ -307,3 +312,93 @@ async def test_reconcile_loop_survives_reconcile_error() -> None:
     # 예외가 나도 루프가 죽지 않고 stop 까지 돈다.
     await _reconcile_loop(broker, engine, stop, 30.0, sleep)
     assert stop.is_set()
+
+
+# ----------------------------------------------------------------------
+# 시작 시 밀린 체결 정리 (실측 2026-08-02)
+# ----------------------------------------------------------------------
+async def test_시작할_때_밀린_체결을_한_번_넓게_훑는다() -> None:
+    """★ 세션이 꺼져 있던 사이의 체결은 오늘 것이 아니다. 그걸 정리하지 않고
+    첫 봉을 받으면 엔진은 안 산 줄 알고 또 산다."""
+    engine, broker, source, stop = FakeEngine(), FakeBroker(), FakeBarSource(), asyncio.Event()
+    stop.set()
+
+    await run_paper(
+        engine=engine,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M15)],
+        broker=broker,
+        stop=stop,
+        startup_lookback_days=7,
+        sleep=_no_sleep,
+    )
+
+    assert broker.startup_lookbacks == [7]
+
+
+async def test_배선_뒤에_훑는다() -> None:
+    """★ `on_fill` 보다 먼저 돌리면 복구된 체결이 갈 곳이 없어 버려진다."""
+    engine, source, stop = FakeEngine(), FakeBarSource(), asyncio.Event()
+    stop.set()
+    order: list[str] = []
+
+    class OrderedBroker(FakeBroker):
+        def on_fill(self, handler) -> None:  # noqa: ANN001
+            order.append("on_fill")
+            super().on_fill(handler)
+
+        async def reconcile_orders(self, *, lookback_days: int = 0) -> None:
+            order.append(f"reconcile({lookback_days})")
+            await super().reconcile_orders(lookback_days=lookback_days)
+
+    await run_paper(
+        engine=engine,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M15)],
+        broker=OrderedBroker(),
+        stop=stop,
+        startup_lookback_days=7,
+        sleep=_no_sleep,
+    )
+
+    assert order[:2] == ["on_fill", "reconcile(7)"], order
+
+
+async def test_시작_정리가_실패해도_세션은_뜬다() -> None:
+    """포지션이 어긋난 채로라도 도는 편이, 아예 안 뜨는 것보다 낫다 — 대신 경고."""
+    engine, source, stop = FakeEngine(), FakeBarSource(), asyncio.Event()
+    stop.set()
+
+    class BadBroker(FakeBroker):
+        async def reconcile_orders(self, *, lookback_days: int = 0) -> None:
+            if lookback_days:
+                raise RuntimeError("KIS down")
+
+    await run_paper(
+        engine=engine,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M15)],
+        broker=BadBroker(),
+        stop=stop,
+        startup_lookback_days=7,
+        sleep=_no_sleep,
+    )
+
+    assert source.started, "세션이 뜨지 않았다"
+
+
+async def test_0이면_훑지_않는다() -> None:
+    engine, broker, source, stop = FakeEngine(), FakeBroker(), FakeBarSource(), asyncio.Event()
+    stop.set()
+
+    await run_paper(
+        engine=engine,
+        routes=[BarRoute(source=source, symbols=["AAPL"], tf=Timeframe.M15)],
+        broker=broker,
+        stop=stop,
+        startup_lookback_days=0,
+        sleep=_no_sleep,
+    )
+
+    assert broker.startup_lookbacks == []
+
+
+async def _no_sleep(_s: float) -> None:
+    await asyncio.sleep(0)

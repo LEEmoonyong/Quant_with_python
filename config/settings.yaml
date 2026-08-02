@@ -59,6 +59,9 @@ execution:
   default_order_type: MARKETABLE_LIMIT
   marketable_limit_ticks: 2
   reconcile_interval_sec: 30
+  # 세션 시작 시 밀린 체결을 훑을 기간(일). 꺼져 있던 사이의 체결은 오늘 것이
+  # 아니라 여기서만 잡힌다. 이후 루프는 유량을 아끼려 오늘만 본다. 0 이면 안 훑는다.
+  startup_reconcile_days: 7
   order_timeout_sec: 10
 
 logging:

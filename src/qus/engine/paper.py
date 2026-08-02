@@ -120,6 +120,7 @@ async def run_paper(
     exec_tr_id: str = EXEC_TR_ID["paper"],
     exec_tr_key: str = "",
     reconcile_interval_sec: float = 30.0,
+    startup_lookback_days: int = 7,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
     """세션 한 판: 복구 → 프리로드 → 배선 → 시작 → `stop` 대기 → 우아한 종료.
@@ -162,6 +163,27 @@ async def run_paper(
         exec_ws.on_records(exec_tr_id, make_execution_handler(broker.apply_execution))  # type: ignore[attr-defined]
         await exec_ws.connect()  # type: ignore[attr-defined]
         await exec_ws.subscribe(exec_tr_id, exec_tr_key)  # type: ignore[attr-defined]
+
+    # 2.5. ★ 밀린 체결 정리 — **`on_fill` 배선 뒤, 첫 봉 전에** (실측 2026-08-02).
+    #
+    #      세션이 꺼져 있던 사이에 난 체결은 체결통보를 받을 소켓이 없었다. 그걸
+    #      정리하지 않고 첫 봉을 받으면, 엔진은 안 산 줄 알고 또 산다.
+    #
+    #      **순서가 중요하다.** `broker.on_fill(engine.on_broker_fill)` 보다 먼저
+    #      돌리면 복구된 체결이 갈 곳이 없어 그대로 버려진다. 봉 소스보다 먼저
+    #      돌려야 전략이 낡은 포지션으로 판단하지 않는다.
+    #
+    #      실패해도 세션을 멈추지 않는다 — 워밍업 프리로드와 같은 취지다. 다만
+    #      조용히 넘어가지 않고 경고로 남긴다(그 세션의 포지션은 어긋난 채 돈다).
+    if startup_lookback_days > 0:
+        try:
+            await broker.reconcile_orders(lookback_days=startup_lookback_days)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "startup reconcile failed; positions may be stale",
+                lookback_days=startup_lookback_days,
+                error=str(exc),
+            )
 
     # 3. 봉 소스 시작(피드 연결·구독 포함). 라우트마다 자기 심볼·TF 로 시작한다.
     for route in routes:
