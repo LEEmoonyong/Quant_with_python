@@ -303,3 +303,58 @@ def test_기본값을_고쳐도_원본이_변하지_않는다():
     listing["double_top"]["lookbackBars"] = 1
 
     assert PATTERNS.params("double_top")["lookbackBars"] == 60
+
+
+# ----------------------------------------------------------------------
+# 프리셋으로 저장하기
+# ----------------------------------------------------------------------
+def preset_body(operand: dict, name: str = "p") -> dict:
+    return {
+        "name": name,
+        "timeframe": "1d",
+        "stop_pct": "0.05",
+        "rules": {
+            "entry": [{"left": operand, "op": ">", "right": {"kind": "const", "value": 0}}],
+            "exit": [],
+        },
+    }
+
+
+def test_패턴_전략을_프리셋으로_저장한다(tmp_path):
+    from datetime import datetime as _dt
+
+    from qus.web.service import create_preset
+
+    out = create_preset(
+        preset_body({"kind": "pattern", "name": "bull_flag"}, "pattern_ok"),
+        directory=tmp_path,
+        now=_dt.now(UTC),
+    )
+
+    assert out["preset"] == "pattern_ok"
+    # 검증 기록은 자바에서 온다 — 저장만으로는 자동매매에 못 들어간다 (게이트 4).
+    assert out["validated"] is False
+
+
+@pytest.mark.parametrize(
+    ("operand", "message"),
+    [
+        ({"kind": "pattern", "name": "없는패턴"}, "모르는 차트 패턴"),
+        ({"kind": "pattern", "name": "double_top", "args": {"lookback_bars": 40}}, "모르는 인자"),
+    ],
+)
+def test_저장_시점에_패턴_오타를_잡는다(tmp_path, operand, message):
+    """★ 실측 결함: `create_preset` 이 `patterns=` 없이 검증하고 있었다.
+
+    그러면 오타난 패턴 이름이 **저장까지 통과하고** 자동매매를 시작한 뒤에야
+    터진다. 그때는 "전략이 신호를 안 낸다"로 보이므로 원인을 찾기 어렵다.
+
+    TA-Lib 과 달리 차트 패턴은 설치가 필요 없으므로 **언제나** 검증할 수 있다.
+    """
+    from datetime import datetime as _dt
+
+    from qus.core.errors import QusError
+    from qus.web.service import create_preset
+
+    with pytest.raises(QusError, match=message):
+        create_preset(preset_body(operand), directory=tmp_path, now=_dt.now(UTC))

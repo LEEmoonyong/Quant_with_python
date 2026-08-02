@@ -7,9 +7,10 @@
 
 ## 0. 프로젝트 한 줄 정의
 
-**미국 주식 전용 파이썬 퀀트 트레이딩 시스템.**
-백테스트 · 페이퍼 트레이딩 · 실전 자동매매를 **동일한 전략 코드**로 실행한다.
+**미국 주식 전용 파이썬 자동매매 집행 시스템.**
+페이퍼 트레이딩 · 실전 자동매매를 **동일한 전략 코드**로 실행한다.
 주문 체결은 한국투자증권(KIS) Open API, 시세는 교체 가능한 별도 피드.
+**백테스트는 하지 않는다** — 전략 탐색·검증은 자바 프로그램이 맡는다 (D-019).
 
 ## 1. 문서 지도 (필요할 때만 읽기)
 
@@ -55,11 +56,12 @@ uv run pytest                  # 전체 테스트
 uv run pytest -m "not slow"    # 빠른 테스트만
 uv run ruff check --fix . && uv run ruff format .
 uv run mypy src/
-uv run python -m qus.cli backtest --strategy sma_cross --symbol AAPL --tf 1d
-uv run python -m qus.cli paper    --strategy sma_cross --symbols AAPL,MSFT --tf 5m
-uv run python -m qus.cli live     --strategy sma_cross --symbols AAPL --tf 1d   # 확인 프롬프트 있음
+uv run python -m qus.cli paper --strategy sma_cross --symbols AAPL,MSFT --tf 5m
+uv run python -m qus.cli paper --group my_group   # 그룹 설정이 CLI 인자를 덮어쓴다
 uv run python -m qus.cli data sync --symbols AAPL,MSFT --tf 1d --from 2015-01-01
-uv run python -m qus.cli web                                   # 로컬 대시보드 (읽기 전용 + 백테스트)
+uv run python -m qus.cli web                      # 로컬 대시보드 (읽기 + 주문 + 그룹 실행)
+# `backtest` 는 막았다 (D-019). `live` 라는 명령은 없다 — 실계좌는 `.env` 의
+# KIS_ENV=live + LIVE_TRADING_ENABLED=true 로 같은 `paper` 경로가 전환된다.
 ```
 
 ## 5. 기술 스택 (확정)
@@ -68,9 +70,8 @@ uv run python -m qus.cli web                                   # 로컬 대시�
 - 저장소: **DuckDB + Parquet** (`data/parquet/{symbol}/{tf}/{yyyy}.parquet`)
 - 지표: **`NumpyIndicators` 기본**, TA-Lib은 optional extra (`uv sync --extra talib`). (D-010)
   둘 다 `src/qus/adapters/indicators/` 의 `IndicatorSet` 뒤에 있다. 선택은 `config/settings.yaml` 의 `indicators.impl`.
-- 리서치 스윕: **자체 `BacktestEngine` 으로 격자 실행** (vectorbt 쓰지 않음). (D-012)
-  체결 모델이 갈리면 스윕이 가리키는 최적값이 실전으로 옮겨지지 않는다.
-- 성과 리포트: **QuantStats**, optional extra (`uv sync --extra report`). 미설치 시 자체 HTML 폴백. (D-014)
+- 리서치 스윕·성과 리포트: **막아뒀다** (D-019). 자바가 한다. `src/qus/research/*` 와
+  `src/qus/engine/backtest.py` 는 주석 처리된 채 남아 있다 (D-012·D-014 는 그 시절 기록).
 - 실행 엔진: **자체 이벤트 루프** (Phase 3에서 구현). nautilus_trader는 Phase 6 이후 선택지로만 검토.
 - 주문/체결/잔고: **KIS Open API** (REST + WebSocket)
 - 시세: `MarketDataFeed` 포트 뒤에 Alpaca(무료, 개발용) / KIS(실전) 어댑터
@@ -102,7 +103,7 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 **Phase 4-1 이후 (테스트 1520개):** 로컬 대시보드(`cli web`, 탭 8개) + 심볼 검색·거래소
 자동해석(yfinance, ARCA 는 KIS 코드 미확인이라 제외) + 전략 4종 추가 + **조건 조합 전략
 빌더**(`core/strategy/rules.py` — 지표를 엮어 설정만으로 전략을 만든다) + 전략 프리셋
-(`config/strategies/*.yaml`, **백테스트를 통과해야 저장**) + 자동매매 그룹
+(`config/strategies/*.yaml`, 저장은 바로 되고 **검증 기록이 있어야 그룹에 들어간다**) + 자동매매 그룹
 (`config/groups/*.yaml`, 게이트 7개 + 세션 프로세스 시작·중지).
 
 **모의계좌 첫 실주문 완료** (대시보드 수동 주문, 게이트 7개 통과). 그 외 실주문 없음.
@@ -126,3 +127,31 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 그대로 쓴다. **`IndicatorSet`(13개)의 1e-9 보증은 그 13개에 한정**되며 `kind="talib"` 을
 쓴 전략은 TA-Lib 필수다. 그룹 게이트가 **8개**로 늘었다(8번: 프리셋이 TA-Lib 을
 요구하는데 설치돼 있는가).
+
+## ★ 역할 분담이 바뀌었다 — 백테스트는 자바, 집행은 파이썬 (D-019, 테스트 1805개)
+
+전략 탐색·검증은 `Quant_with_java` 가 한다. 자바에서 전략을 고르고, 그 규칙을
+여기 빌더로 옮겨 적고, 여기서 실행한다. **파이썬 백테스트는 전부 주석 처리해
+막았다**(삭제 아님 — 주석만 걷으면 복구된다):
+
+- 모듈: `src/qus/engine/backtest.py`, `src/qus/adapters/broker/sim_broker.py`,
+  `src/qus/research/*`
+- 입구: `cli backtest`(서브커맨드에서 제거), `POST /api/backtest`(라우트에서 제거)
+- 테스트 216개(대칭성 테스트 포함)
+
+**게이트 4는 그대로다.** 검증 기록이 없는 프리셋은 자동매매에 못 들어간다. 그
+기록을 이제 자바가 채운다 — `POST /api/presets/import-backtest`, 출처는 `java`.
+
+**"전략대로 매매되는가"는 `tests/integration/test_live_execution.py` 가 보증한다.**
+실제로 주문을 내는 엔진에 봉을 넣고 사람이 손으로 적은 기대 주문과 맞춰 본다.
+백테스트를 구동기로 쓰던 테스트들은 `tests/fakes/replay_broker.py` 의
+`run_replay()` 로 옮겼다.
+
+**차트 패턴 20종 이식 완료 (D-020).** 자바 `backtest.rule.pattern` 을 그대로 옮겨
+`ChartPatternSet` 포트 뒤에 뒀고, 빌더에서 `kind="pattern"` 으로 쓴다(성립하면
+`±100` 이라 `const 0` 과 비교). **선택 포트가 아니다** — 표준 라이브러리만 쓰므로
+`None` 이면 설치가 아니라 배선 누락이고, 그때 조용히 넘어가지 않고 예외를 던진다.
+파라미터는 자바 기본값 그대로이며 오타난 인자는 프리셋 저장 시점에 거부한다.
+
+**보호 청산 4종이 티커 설정에 있다:** 손절·익절·트레일링 스톱·최대보유기간
+(`SignalPlanner.apply_protective`, 우선순위 손절 → 트레일링 → 익절 → 보유기간).

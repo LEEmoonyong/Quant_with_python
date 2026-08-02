@@ -1043,7 +1043,8 @@ def create_preset(
     검증은 백테스트 탭에서 종목·기간을 골라 돌리면 붙는다 (`record_backtest`).
 
     규칙 파싱은 여기서도 한다 — 봉이 없어도 할 수 있고, 오타를 지금 잡는 편이
-    낫다. TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 본다.
+    낫다. TA-Lib 이 있으면 함수 이름·출력 성분·인자까지 본다. 차트 패턴은
+    설치가 필요 없으므로 **언제나** 이름·인자까지 본다.
     """
     from qus.core.strategy.rules import parse_rules
     from qus.presets import Preset, save, validate_name
@@ -1054,7 +1055,9 @@ def create_preset(
     raw_rules = body.get("rules")
     if not isinstance(raw_rules, Mapping):
         raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
-    parse_rules(raw_rules, talib=optional_talib())
+    # ★ `patterns=` 를 빠뜨리면 오타난 패턴 이름이 저장까지 통과한다. 그러면
+    # 자동매매를 시작한 뒤에야 터지고, 그때는 "전략이 신호를 안 낸다"로 보인다.
+    parse_rules(raw_rules, talib=optional_talib(), patterns=_chart_patterns())
 
     raw_tf = str(body.get("timeframe", "")).strip()
     try:
