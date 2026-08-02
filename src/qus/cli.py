@@ -46,6 +46,7 @@ from qus.core.ports import BarRepository, BarVendor, MarketCalendar
 from qus.core.strategy.base import Strategy
 from qus.engine.paper import BarRoute
 from qus.exchanges import load_exchange_resolver
+from qus.logging_setup import from_settings
 
 log = structlog.get_logger(__name__)
 
@@ -1361,8 +1362,13 @@ def run(argv: Sequence[str] | None = None, *, context: CliContext | None = None)
 
     try:
         ctx = context if context is not None else build_context(args)
+        # ★ 파일 로그를 여기서 켠다 (프로세스 가장자리, 한 번만).
+        #   세션은 대시보드가 자식 프로세스로 띄우며 표준 출력을 물려받는다 —
+        #   대시보드 콘솔을 닫으면 그 출력이 사라져, 새벽에 죽은 이유를 알 수
+        #   없었다(실측 2026-07-30·07-31). 실패해도 예외를 올리지 않는다.
+        log_path = from_settings(dict(ctx.settings), command=str(args.command))
         # 유효 설정을 시작 시 한 번 남긴다. 비밀은 이미 마스킹돼 있다 (D-005).
-        log.info("effective config", **dict(ctx.effective_config))
+        log.info("effective config", log_file=str(log_path or "-"), **dict(ctx.effective_config))
 
         if args.command == "backtest":
             return _cmd_backtest(args, ctx)

@@ -63,4 +63,5 @@ execution:
 
 logging:
   level: INFO
-  format: json
+  format: json      # 파일 로그 형식. console 로 두면 사람이 읽기 좋게 (콘솔은 항상 사람용)
+  dir: logs         # {명령}-{YYYYMMDD}.log 로 쌓인다. 세션이 왜 죽었는지는 여기 남는다

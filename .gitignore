@@ -17,3 +17,6 @@ reports/
 # 머신마다 다른 로컬 설정
 .claude/settings.local.json
 .claude/worktrees/
+
+# 파일 로그. 사람이 읽는 것이고 기계마다 다르다 (qus.logging_setup).
+logs/
