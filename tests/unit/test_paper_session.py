@@ -67,7 +67,8 @@ class FakeBroker:
     async def apply_execution(self, event: ExecutionEvent) -> None:
         self.applied.append(event)
 
-    async def reconcile_unknowns(self) -> None:
+    async def reconcile_orders(self) -> None:
+        """UNKNOWN 해소 + **놓친 체결 복구.** 세션 루프가 부르는 것은 이쪽이다."""
         self.reconcile_unknown_calls += 1
 
     async def reconcile_positions(self, local, *, symbols=None) -> bool:  # noqa: ANN001
@@ -291,7 +292,7 @@ async def test_reconcile_loop_survives_reconcile_error() -> None:
     stop = asyncio.Event()
 
     class BadBroker(FakeBroker):
-        async def reconcile_unknowns(self) -> None:
+        async def reconcile_orders(self) -> None:
             raise RuntimeError("boom")
 
     broker = BadBroker()

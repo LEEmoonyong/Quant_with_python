@@ -18,7 +18,7 @@ from qus.adapters.broker.kis_broker import ExecutionEvent, ExecutionKind, KISBro
 from qus.adapters.kis import codec
 from qus.adapters.store.sqlite_state import SqliteStateStore
 from qus.core.errors import BrokerError, ConfigError, OrderRejected, OrderStateUnknown
-from qus.core.models import Order, OrderStatus, OrderType, Position, Side
+from qus.core.models import Fill, Order, OrderStatus, OrderType, Position, Side
 
 NOW = datetime(2026, 7, 24, 18, 0, tzinfo=UTC)
 
@@ -571,3 +571,154 @@ async def test_일치하면_다음_불일치는_다시_시끄럽다(state: Sqlit
         await broker.reconcile_positions([], symbols={"AAPL"})  # 다시 불일치
 
     assert len(_alerts(entries)) == before + 1, "일치 뒤의 불일치는 새 사건이다"
+
+
+# ======================================================================
+# 놓친 체결 복구 — 체결통보를 못 받은 주문을 체결내역으로 되살린다
+# ======================================================================
+def exec_record(
+    *,
+    boid: str = "01790/0000004336",
+    symbol: str = "AAPL",
+    side: Side = Side.BUY,
+    order_qty: str = "10",
+    filled_qty: str = "10",
+    price: str | None = "150.00",
+    status: str = "완료",
+) -> codec.ExecutionRecord:
+    return codec.ExecutionRecord(
+        broker_order_id=boid,
+        orgn_odno="",
+        symbol=symbol,
+        side=side,
+        order_qty=Decimal(order_qty),
+        filled_qty=Decimal(filled_qty),
+        unfilled_qty=Decimal(order_qty) - Decimal(filled_qty),
+        avg_fill_price=Decimal(price) if price is not None else None,
+        status_name=status,
+        rvse_cncl="",
+        ord_tmd="160524",
+    )
+
+
+async def test_체결통보를_놓친_주문이_복구된다(state: SqliteStateStore) -> None:
+    """★ 실측 2026-08-01 ★ 세션이 없을 때 낸 수동 주문이 KIS 에서 체결됐는데
+    우리 장부엔 `NEW` 로 남고 체결 기록이 0건이었다. `reconcile_unknowns` 가
+    이름 그대로 UNKNOWN 만 봤기 때문이다 — 답을 눈앞에 두고 지나쳤다.
+
+    웹소켓이 끊긴 사이 전략 주문이 체결돼도 같은 길로 샌다. 그때 엔진은 안 산
+    줄 알고 **또 산다.**
+    """
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))  # NEW, broker_order_id 부여됨
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    rest._executions = [exec_record()]
+    await broker.reconcile_orders()
+
+    assert (await broker.get_order("c1")).status is OrderStatus.FILLED
+    assert len(fills) == 1
+    assert fills[0].qty == Decimal("10")
+    assert fills[0].price == Decimal("150.00")
+
+
+def _collect(bucket: list[Fill]):  # noqa: ANN202
+    async def handler(fill: Fill) -> None:
+        bucket.append(fill)
+
+    return handler
+
+
+async def test_이미_반영한_체결을_두_번_세지_않는다(state: SqliteStateStore) -> None:
+    """★ 가장 위험한 지점 ★ 체결통보로 이미 반영한 것을 reconcile 이 또 넣으면
+    포지션이 부풀어 오른다. 기준은 `order.filled_qty` — 우리가 이미 회계한 양이다."""
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    await broker.apply_execution(exec_event(kind=ExecutionKind.FILLED))  # 통보로 먼저 반영
+    assert len(fills) == 1
+
+    rest._executions = [exec_record()]
+    await broker.reconcile_orders()
+    await broker.reconcile_orders()  # 여러 번 돌아도
+
+    assert len(fills) == 1, "같은 체결이 두 번 세어졌다"
+
+
+async def test_부분체결분만_추가로_반영한다(state: SqliteStateStore) -> None:
+    """통보로 3주를 받았는데 체결내역이 10주면, 차이 7주만 넣는다."""
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    await broker.apply_execution(exec_event(kind=ExecutionKind.FILLED, qty="3"))
+    rest._executions = [exec_record(filled_qty="10")]
+    await broker.reconcile_orders()
+
+    assert [f.qty for f in fills] == [Decimal("3"), Decimal("7")]
+    assert (await broker.get_order("c1")).status is OrderStatus.FILLED
+
+
+async def test_주문번호의_0_패딩이_달라도_같은_주문으로_본다(state: SqliteStateStore) -> None:
+    """★ 실측 ★ 주문 응답은 `00950/0000050931`, 체결내역은 `00950/50931` 이다.
+    문자열로 비교하면 같은 주문을 못 찾고 체결을 통째로 버린다."""
+    rest = FakeRest()
+    rest.ack_broker_id = "00950/0000050931"
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    rest._executions = [exec_record(boid="00950/50931")]
+    await broker.reconcile_orders()
+
+    assert len(fills) == 1, "0 패딩 차이로 체결을 놓쳤다"
+
+
+async def test_체결가가_없으면_반영하지_않는다(state: SqliteStateStore) -> None:
+    """접수만 되고 아직 체결 전이면 단가가 없다. 0 으로 넣으면 손익이 망가진다."""
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    rest._executions = [exec_record(filled_qty="10", price=None)]
+    await broker.reconcile_orders()
+
+    assert fills == []
+
+
+async def test_다른_주문의_체결을_가져오지_않는다(state: SqliteStateStore) -> None:
+    rest = FakeRest()
+    broker, _ = make_broker(state, rest)
+    await broker.submit(make_order(cid="c1"))
+
+    fills: list[Fill] = []
+    broker.on_fill(_collect(fills))
+    rest._executions = [exec_record(boid="99999/1", symbol="MSFT")]
+    await broker.reconcile_orders()
+
+    assert fills == []
+    assert (await broker.get_order("c1")).status is OrderStatus.NEW
+
+
+async def test_UNKNOWN_해소는_그대로_동작한다(state: SqliteStateStore) -> None:
+    """넓히면서 원래 기능이 죽으면 안 된다 (ARCHITECTURE §7)."""
+    rest = FakeRest()
+    rest.raise_on_submit = OrderStateUnknown("timeout")
+    broker, _ = make_broker(state, rest)
+    with pytest.raises(OrderStateUnknown):
+        await broker.submit(make_order(cid="c1"))
+
+    rest._executions = [exec_record(boid="01790/777")]
+    await broker.reconcile_orders()
+
+    assert (await broker.get_order("c1")).status is OrderStatus.FILLED

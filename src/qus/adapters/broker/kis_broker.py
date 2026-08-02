@@ -285,21 +285,44 @@ class KISBroker:
     # ------------------------------------------------------------------
     # reconciliation (보정망)
     # ------------------------------------------------------------------
-    async def reconcile_unknowns(self) -> None:
-        """UNKNOWN 주문을 체결내역(§14)과 대조해 해소한다.
+    async def reconcile_orders(self) -> None:
+        """살아 있는 주문을 체결내역(§14)과 대조한다. **체결통보의 보정망.**
 
-        체결통보를 놓쳤을 때의 보정망. 같은 심볼·방향·수량의 체결 기록이 있으면
-        접수된 것으로 보고 입양·전이한다. 연속 `unknown_miss_limit` 회 못 찾으면
-        **미접수(REJECTED)로 확정**한다 — 그래야 심볼이 영원히 막히지 않는다.
+        두 가지를 한 번의 조회로 처리한다:
+
+        1. **UNKNOWN 해소** — 같은 심볼·방향·수량의 체결 기록이 있으면 접수된 것으로
+           보고 입양한다. 연속 `unknown_miss_limit` 회 못 찾으면 미접수(REJECTED)로
+           확정한다 — 그래야 심볼이 영원히 막히지 않는다.
+        2. **놓친 체결 복구** — `NEW`/`PARTIALLY_FILLED` 주문의 체결내역이 우리가
+           회계한 양보다 많으면 **차이만큼 `Fill` 을 만들어 흘린다.**
+
+        ## 왜 2번이 필요한가 (실측 2026-08-01)
+
+        체결 확인의 1차 경로는 웹소켓 체결통보다. 그런데 세션이 없을 때 낸 수동
+        주문, 웹소켓이 끊긴 사이 체결된 전략 주문은 통보를 받을 소켓이 없다.
+        예전에는 이 함수가 이름 그대로 UNKNOWN 만 봐서, 그런 주문이 영원히 `NEW`
+        로 남고 포지션이 계좌와 어긋났다. 엔진은 안 산 줄 알고 **또 산다.**
+
+        ## 두 번 세지 않는다 (가장 위험한 지점)
+
+        기준은 `order.filled_qty` — **우리가 이미 회계한 양**이다. 통보로 반영했든
+        reconcile 로 반영했든 같은 칸에 쌓이므로, 차이가 0 이면 아무 일도 하지
+        않는다. 여러 번 돌려도 안전하다.
         """
         async with self._lock:
             unknowns = [o for o in self._orders.values() if o.status is OrderStatus.UNKNOWN]
-        if not unknowns:
+            open_orders = [
+                o
+                for o in self._orders.values()
+                if o.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
+            ]
+        if not unknowns and not open_orders:
             return
 
         today = self._now().astimezone(_KST).date()
         execs = await self._rest.executions(start=today, end=today)
 
+        recovered: list[Fill] = []
         async with self._lock:
             used: set[str] = set()
             for order in unknowns:
@@ -310,6 +333,62 @@ class KISBroker:
                 else:
                     self._count_miss(order)
                 self._state.record_order(order)
+
+            for order in open_orders:
+                fill = self._recover_fill(order, execs)
+                if fill is not None:
+                    recovered.append(fill)
+                    self._state.record_fill(fill)
+                    self._state.record_order(order)
+
+        # 핸들러는 **락 밖에서** 부른다. 엔진이 그 안에서 다시 브로커를 부를 수 있다.
+        for fill in recovered:
+            for handler in self._fill_handlers:
+                await handler(fill)
+
+    #: 예전 이름. 세션 배선(`engine/paper.py`)과 테스트가 쓰던 것이라 남겨 둔다.
+    reconcile_unknowns = reconcile_orders
+
+    def _recover_fill(self, order: Order, execs: list[codec.ExecutionRecord]) -> Fill | None:
+        """체결내역이 우리가 아는 것보다 앞서 있으면 그 **차이만큼** 체결을 만든다."""
+        match = self._find_by_broker_id(order, execs)
+        if match is None or match.avg_fill_price is None:
+            # 체결가가 없으면 아직 체결 전이다. 0 으로 넣으면 손익이 망가진다.
+            return None
+        delta = match.filled_qty - order.filled_qty
+        if delta <= 0:
+            return None
+
+        order.filled_qty = match.filled_qty
+        order.status = (
+            OrderStatus.FILLED if order.filled_qty >= order.qty else OrderStatus.PARTIALLY_FILLED
+        )
+        log.warning(
+            "recovered fill missed by execution report",
+            client_order_id=order.client_order_id,
+            symbol=order.symbol,
+            qty=str(delta),
+            price=str(match.avg_fill_price),
+        )
+        # 수수료는 체결내역에도 없다. 통보 경로와 같은 규약으로 0 (KIS_NOTES §5·§6).
+        return Fill(
+            client_order_id=order.client_order_id,
+            symbol=order.symbol,
+            side=order.side,
+            qty=delta,
+            price=match.avg_fill_price,
+            ts=self._now(),
+        )
+
+    def _find_by_broker_id(
+        self, order: Order, execs: list[codec.ExecutionRecord]
+    ) -> codec.ExecutionRecord | None:
+        if not order.broker_order_id:
+            return None
+        for e in execs:
+            if _same_broker_order(e.broker_order_id, order.broker_order_id):
+                return e
+        return None
 
     def _find_exec(
         self, order: Order, execs: list[codec.ExecutionRecord], used: set[str]
@@ -436,6 +515,28 @@ def _is_alert_milestone(streak: int) -> bool:
     while milestone < streak:
         milestone *= 10
     return milestone == streak
+
+
+def _same_broker_order(left: str, right: str) -> bool:
+    """같은 주문인가. **앞의 0 을 떼고 비교한다** (실측 2026-08-01).
+
+    KIS 는 같은 주문을 경로마다 다른 형식으로 준다:
+
+    | 출처 | 값 |
+    |---|---|
+    | 주문 응답 `ODNO` | `00950/0000050931` |
+    | 체결내역 `odno`  | `00950/50931` |
+
+    문자열로 비교하면 같은 주문을 못 찾고 체결을 통째로 버린다.
+    """
+    if not left or not right:
+        return False
+
+    def norm(value: str) -> tuple[str, str]:
+        org, odno = codec.split_broker_order_id(value)
+        return org.lstrip("0"), odno.lstrip("0")
+
+    return norm(left) == norm(right)
 
 
 def _qty_map(positions: list[Position]) -> dict[str, Decimal]:

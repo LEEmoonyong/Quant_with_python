@@ -66,7 +66,11 @@ async def _reconcile_loop(
     sleep: Callable[[float], Awaitable[None]],
     symbols: set[str] | None = None,
 ) -> None:
-    """주기적으로 UNKNOWN·포지션을 KIS 와 대조한다 (보정망, KIS_NOTES §4).
+    """주기적으로 주문·포지션을 KIS 와 대조한다 (보정망, KIS_NOTES §4).
+
+    `reconcile_orders` 는 UNKNOWN 해소뿐 아니라 **체결통보를 놓친 체결**도
+    되살린다. 웹소켓이 끊긴 사이 난 체결이 여기로 들어오므로, 이 루프가 죽으면
+    엔진 장부가 계좌와 조용히 벌어진다.
 
     포지션 대조는 **거래하는 심볼만** 본다 — 계좌의 무관한 기존 보유까지 비교하면
     영원히 불일치 경보가 울린다. reconcile 실패가 세션을 죽이면 안 되므로 넓게 잡아
@@ -78,7 +82,7 @@ async def _reconcile_loop(
             break
         try:
             local_positions = engine.positions()  # type: ignore[attr-defined]
-            await broker.reconcile_unknowns()  # type: ignore[attr-defined]
+            await broker.reconcile_orders()  # type: ignore[attr-defined]
             await broker.reconcile_positions(local_positions, symbols=symbols)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 — reconcile 실패가 세션을 멈추면 안 된다
             log.warning("reconcile failed", error=str(exc))
