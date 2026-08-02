@@ -955,7 +955,11 @@ def check_group(
 
 def rule_meta() -> dict[str, Any]:
     """전략 빌더가 조립할 수 있는 항목들. UI 가 하드코딩하지 않게 서버가 알려준다."""
-    from qus.core.strategy.rules import available_indicators, available_patterns
+    from qus.core.strategy.rules import (
+        available_candles,
+        available_indicators,
+        available_patterns,
+    )
 
     # `available_indicators()` 는 `dict[str, list[str]]` 로 선언돼 있어 중첩 값을
     # 담을 수 없다. 여기서 복사해 넓힌다 — core 의 시그니처를 화면 때문에 바꾸지 않는다.
@@ -964,6 +968,8 @@ def rule_meta() -> dict[str, Any]:
     meta["talib"] = _talib_meta()
     # 차트 패턴 20종. `talib` 과 달리 `available` 플래그가 없다 — 항상 있기 때문이다.
     meta["patterns"] = available_patterns(_chart_patterns())
+    # 캔들패턴 61종. TA-Lib 미설치면 빈 dict 라 화면이 그 그룹을 감춘다.
+    meta["candles"] = available_candles(_optional_candles())  # type: ignore[arg-type]
     return meta
 
 
@@ -1057,7 +1063,12 @@ def create_preset(
         raise ConfigError("rules 는 {'entry': [...], 'exit': [...]} 객체여야 한다")
     # ★ `patterns=` 를 빠뜨리면 오타난 패턴 이름이 저장까지 통과한다. 그러면
     # 자동매매를 시작한 뒤에야 터지고, 그때는 "전략이 신호를 안 낸다"로 보인다.
-    parse_rules(raw_rules, talib=optional_talib(), patterns=_chart_patterns())
+    parse_rules(
+        raw_rules,
+        talib=optional_talib(),
+        patterns=_chart_patterns(),
+        candles=_optional_candles(),  # type: ignore[arg-type]
+    )
 
     raw_tf = str(body.get("timeframe", "")).strip()
     try:

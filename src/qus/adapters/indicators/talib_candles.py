@@ -24,12 +24,16 @@ TA-Lib 의 `CDL*` 61종을 얇게 감싼다. **수식을 재구현하지 않는�
 NaN 규약과 다르며, TA-Lib 이 그렇게 낸다(실측: dtype int32, NaN 없음).
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
 # 타입 스텁이 없는 것은 pyproject 의 mypy override 에서 일괄 처리한다.
 # 최상단 import 규약은 `talib_set.py` 와 같다 — 미설치면 즉시 ImportError.
 import talib
+
+# `talib/abstract.py` 가 `_ta_lib` 에서 끌어오지만 스텁이 재수출로 선언하지 않아
+# mypy 가 attr-defined 로 잡는다. 런타임은 정상이다 (`talib_functions.py` 와 같은 사정).
+from talib.abstract import Function  # type: ignore[attr-defined]
 
 from qus.adapters.indicators._shared import check_same_length, to_float_array
 from qus.core.errors import ValidationError
@@ -54,12 +58,42 @@ _NAMES: tuple[str, ...] = _discover()
 _NAME_SET: frozenset[str] = frozenset(_NAMES)
 
 
+def _check(name: str) -> str:
+    """이름을 정규화하고 검증한다. 모르는 이름은 **거부한다.**
+
+    오타를 조용히 0 으로 돌려주면 "패턴이 한 번도 안 잡히는 전략"이 되어,
+    전략이 잘못됐는지 이름이 틀렸는지 구분할 수 없다.
+    """
+    key = name.strip().upper()
+    if key not in _NAME_SET:
+        raise ValidationError(
+            f"unknown candlestick pattern: {name!r} (사용 가능 {len(_NAMES)}개, "
+            f"예: {', '.join(_NAMES[:3])} ...)"
+        )
+    return key
+
+
 class TalibCandlesticks:
     """TA-Lib 기반 `CandlestickSet` 구현."""
 
     def names(self) -> list[str]:
         """인식 가능한 패턴 이름 (정렬됨). 설치된 TA-Lib 기준 61개."""
         return list(_NAMES)
+
+    def params(self, name: str) -> dict[str, float]:
+        """파라미터 기본값. **61개 중 7개만** `penetration` 을 받는다.
+
+        `talib.abstract` 에 물어본다 — 어느 7개인지 손으로 적어 두면 TA-Lib 이
+        바뀔 때 어긋나고, 자바 쪽도 같은 방식으로 뽑는다.
+        """
+        return {k: float(v) for k, v in Function(_check(name)).parameters.items()}
+
+    def lookback(self, name: str, args: Mapping[str, float] | None = None) -> int:
+        """첫 판정이 가능해지기까지 필요한 봉 수. **TA-Lib 이 알려주는 값이다.**"""
+        fn = Function(_check(name))
+        if args:
+            fn.parameters = {**fn.parameters, **{k: float(v) for k, v in args.items()}}
+        return int(fn.lookback)
 
     def pattern(
         self,
@@ -68,6 +102,7 @@ class TalibCandlesticks:
         high: Sequence[Decimal],
         low: Sequence[Decimal],
         close: Sequence[Decimal],
+        args: Mapping[str, float] | None = None,
     ) -> list[int]:
         """패턴 하나를 인식해 봉별 점수를 돌려준다.
 
@@ -75,12 +110,7 @@ class TalibCandlesticks:
         0 으로 돌려주면 "패턴이 한 번도 안 잡히는 전략"이 되어, 전략이 잘못됐는지
         이름이 틀렸는지 구분할 수 없다.
         """
-        key = name.strip().upper()
-        if key not in _NAME_SET:
-            raise ValidationError(
-                f"unknown candlestick pattern: {name!r} (사용 가능 {len(_NAMES)}개, "
-                f"예: {', '.join(_NAMES[:3])} ...)"
-            )
+        key = _check(name)
         check_same_length("candles", open=open_, high=high, low=low, close=close)
 
         o = to_float_array(open_, "candles.open")
@@ -90,6 +120,19 @@ class TalibCandlesticks:
         if o.size == 0:
             return []
 
-        result = getattr(talib, key)(o, h, low_arr, c)
+        # `penetration` 을 받는 7개는 인자를 실어 부른다. 자바에서 조정한 값을
+        # 기본값으로 뭉개면 같은 이름의 다른 전략이 된다.
+        if args:
+            unknown = sorted(set(args) - set(self.params(key)))
+            if unknown:
+                available = ", ".join(sorted(self.params(key))) or "(없음)"
+                raise ValidationError(
+                    f"{key}: 모르는 인자다(오타?) {unknown} (사용 가능: {available})"
+                )
+            fn = Function(key)
+            fn.parameters = {**fn.parameters, **{k: float(v) for k, v in args.items()}}
+            result = fn({"open": o, "high": h, "low": low_arr, "close": c})
+        else:
+            result = getattr(talib, key)(o, h, low_arr, c)
         # TA-Lib 은 int32 배열을 준다. 파이썬 int 로 확정해 돌려준다.
         return [int(v) for v in result]

@@ -1270,6 +1270,14 @@ function indicatorOptions() {
       pat.map(pn => `<option value="pattern:${esc(pn)}">${esc(pn)}</option>`).join("") +
       `</optgroup>`;
   }
+  // 캔들패턴 — 자바에서 고를 수 있는 것을 여기서도 고를 수 있어야 한다.
+  // TA-Lib 미설치면 서버가 빈 목록을 주므로 그룹 자체가 안 나온다.
+  const cdl = Object.keys(RULE_META.candles || {});
+  if (cdl.length) {
+    html += `<optgroup label="캔들패턴 ${cdl.length}개 · TA-Lib (성립 시 ±100 → 0과 비교)">` +
+      cdl.map(cn => `<option value="candle:${esc(cn)}">${esc(cn)}</option>`).join("") +
+      `</optgroup>`;
+  }
   const ta = RULE_META.talib;
   if (!ta.available) return html;
   ta.groups.forEach(g => {
@@ -1348,10 +1356,19 @@ function wireCondRow(row) {
         ` ${esc(pn)}<input data-arg="${esc(pn)}" size="5" value="${esc(String(defaults[pn]))}">`
       ).join("");
     };
+    // 캔들패턴: 61개 중 7개만 penetration 을 받는다. 나머지는 인자 칸이 없다.
+    const renderCandleArgs = (name) => {
+      const defaults = (RULE_META.candles || {})[name] || {};
+      taOutSel.style.display = "none";
+      argsBox.innerHTML = Object.keys(defaults).map(cn =>
+        ` ${esc(cn)}<input data-arg="${esc(cn)}" size="5" value="${esc(String(defaults[cn]))}">`
+      ).join("");
+    };
     const renderArgs = () => {
       const [kind, name] = splitPick(indSel.value);
       if (kind === "talib") renderTalibArgs(name);
       else if (kind === "pattern") renderPatternArgs(name);
+      else if (kind === "candle") renderCandleArgs(name);
       else renderIndicatorArgs(name);
     };
     const sync = () => {
@@ -1391,6 +1408,7 @@ function readOperand(row, side) {
   const [kind, name] = splitPick(row.querySelector(`[data-f="${side}-ind"]`).value);
   if (kind === "window") return {kind: "window", name, args};
   if (kind === "pattern") return {kind: "pattern", name, args};
+  if (kind === "candle") return {kind: "candle", name, args};
   if (kind !== "talib") return {kind: "indicator", name, args};
 
   const info = talibInfo(name);

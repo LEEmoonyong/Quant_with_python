@@ -618,6 +618,8 @@ def _instantiate_strategy(name: str, params: Sequence[str], tf: Timeframe) -> St
         extra["talib_functions"] = _make_talib()
     if getattr(strategy_cls, "wants_chart_patterns", False):
         extra["chart_patterns"] = _make_patterns()
+    if getattr(strategy_cls, "wants_candles", False):
+        extra["candles"] = _make_candles()
     strategy: Strategy = strategy_cls(params=_parse_params(params), timeframe=tf, **extra)
     return strategy
 
@@ -854,6 +856,7 @@ def _resolve_paper_strategy(
     # 규칙(종목당 하나)이 거기 있고, 그게 없으면 같은 봉에서 주문이 두 번 나간다.
     talib_functions = _make_talib()
     chart_patterns = _make_patterns()
+    candles = _make_candles()
     routes: dict[str, Strategy] = {}
     for ticker in group.tickers:
         tf = Timeframe(ticker.timeframe)
@@ -867,6 +870,7 @@ def _resolve_paper_strategy(
                 timeframe=tf,
                 talib_functions=talib_functions,  # type: ignore[arg-type]
                 chart_patterns=chart_patterns,  # type: ignore[arg-type]
+                candles=candles,  # type: ignore[arg-type]
             )
             for name in ticker.presets
         ]

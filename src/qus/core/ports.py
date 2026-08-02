@@ -253,6 +253,24 @@ class CandlestickSet(Protocol):
         """인식 가능한 패턴 이름 목록 (예: `["CDLDOJI", "CDLENGULFING", ...]`)."""
         ...
 
+    def params(self, name: str) -> dict[str, float]:
+        """패턴의 파라미터 기본값. 대부분 비어 있다.
+
+        61개 중 **7개만** `penetration` 을 받는다(`CDLMORNINGSTAR` 등). 화면이
+        인자 칸을 만드는 근거이며, 자바 쪽도 같은 7개에 같은 이름으로 노출한다 —
+        기본값으로만 옮길 수 있으면 자바에서 조정한 값이 여기서 무시된다.
+        """
+        ...
+
+    def lookback(self, name: str, args: Mapping[str, float] | None = None) -> int:
+        """첫 판정이 가능해지기까지 필요한 봉 수. 모르는 이름이면 예외.
+
+        TA-Lib 이 알려주는 값을 그대로 쓴다 — 61개를 손으로 유도해 적으면 그중
+        어딘가가 틀리고, 틀린 워밍업은 "아직 판정이 돌지 않는 구간에서 신호를
+        내는 전략"이 된다 (`TalibFunctionSet.lookback` 과 같은 이유).
+        """
+        ...
+
     def pattern(
         self,
         name: str,
@@ -260,6 +278,7 @@ class CandlestickSet(Protocol):
         high: Sequence[Decimal],
         low: Sequence[Decimal],
         close: Sequence[Decimal],
+        args: Mapping[str, float] | None = None,
     ) -> list[int]:
         """패턴 하나를 인식해 봉별 점수를 돌려준다. 모르는 이름이면 예외."""
         ...
