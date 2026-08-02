@@ -177,23 +177,21 @@ def test_변환된_설정이_플래너에서_실제로_먹는다():
 # ----------------------------------------------------------------------
 # 엔진 배선
 # ----------------------------------------------------------------------
-def test_두_엔진이_같은_자리에_받는다():
-    """★ 대칭성. 한쪽만 받으면 백테스트와 라이브가 다른 수량을 낸다 (ARCHITECTURE §8)."""
+def test_엔진이_티커별_설정을_받는다():
+    """받지 않으면 화면에서 정한 티커별 비율이 조용히 무시된다."""
     import inspect
 
-    from qus.engine.backtest import BacktestEngine
     from qus.engine.live import LiveEngine
 
-    for engine in (BacktestEngine, LiveEngine):
-        params = inspect.signature(engine.__init__).parameters
-        assert "plans" in params, engine.__name__
-        assert params["plans"].default is None, engine.__name__
+    params = inspect.signature(LiveEngine.__init__).parameters
+    assert "plans" in params
+    assert params["plans"].default is None
 
 
-def test_백테스트가_티커_비율로_주문을_낸다():
-    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+def test_엔진이_티커_비율로_주문을_낸다():
+    """★ 종단. 티커에 5% 를 적었으면 실제로 나가는 주문이 5% 여야 한다."""
     from qus.core.strategy.base import Strategy
-    from qus.engine.backtest import BacktestEngine
+    from tests.fakes.replay_broker import run_replay
 
     class AlwaysBuy(Strategy):
         name = "always_buy"
@@ -201,14 +199,6 @@ def test_백테스트가_티커_비율로_주문을_낸다():
         def on_bar(self, b: Bar, c: StrategyContext) -> list[Signal]:
             return [signal(b.symbol)]
 
-    costs = SimCosts(
-        commission_bps=D("25"),
-        min_commission_usd=D("0"),
-        sec_fee_bps=D("0.206"),
-        taf_per_share_usd=D("0.000166"),
-        slippage_bps_daily=D("5"),
-        slippage_bps_intraday=D("10"),
-    )
     history = [
         Bar(
             symbol="AAPL",
@@ -223,18 +213,16 @@ def test_백테스트가_티커_비율로_주문을_낸다():
         )
         for i in range(6)
     ]
-    result = BacktestEngine(
+    broker = run_replay(
         AlwaysBuy(timeframe=Timeframe.D1),
-        SimBroker(costs=costs),
-        NumpyIndicators(),
-        initial_cash=D("100000"),
+        history,
         plans={"AAPL": SymbolPlan(weight_pct=D("5"), order_type=OrderType.LIMIT)},
-    ).run(history)
+    )
 
-    assert result.orders
-    assert {o.type for o in result.orders} == {OrderType.LIMIT}
+    assert broker.submitted
+    assert {o.type for o in broker.submitted} == {OrderType.LIMIT}
     # 자산이 변하므로 정확히 50 주는 아니지만 5% 근방이어야 한다(10% 였다면 두 배다).
-    assert D("40") <= result.orders[0].qty <= D("60")
+    assert D("40") <= broker.submitted[0].qty <= D("60")
 
 
 def test_그룹_경로가_args_에_티커_설정을_실어_준다(tmp_path, monkeypatch):

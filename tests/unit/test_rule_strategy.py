@@ -267,21 +267,12 @@ def test_조립_가능한_항목을_알려준다():
 def test_빌더로_만든_규칙이_SmaCross_와_같은_거래를_낸다():
     """★ 이 테스트가 통과해야 "화면에서 만든 전략"을 믿을 수 있다.
 
-    실데이터(AAPL 1d 2637봉)로도 digest 6de473da4bbb8c7d 로 일치함을 확인했다.
-    여기서는 합성 시계열로 같은 성질을 상시 검증한다.
+    실데이터(AAPL 1d 2637봉)로도 일치함을 확인했다. 여기서는 합성 시계열로
+    같은 성질을 상시 검증한다.
     """
-    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
     from qus.core.strategy.sma_cross import SmaCross
-    from qus.engine.backtest import BacktestEngine
+    from tests.fakes.replay_broker import run_replay
 
-    costs = SimCosts(
-        commission_bps=D("25"),
-        min_commission_usd=D("0"),
-        sec_fee_bps=D("0.206"),
-        taf_per_share_usd=D("0.000166"),
-        slippage_bps_daily=D("5"),
-        slippage_bps_intraday=D("10"),
-    )
     # 교차가 여러 번 나는 톱니
     prices = []
     value = 100
@@ -290,26 +281,30 @@ def test_빌더로_만든_규칙이_SmaCross_와_같은_거래를_낸다():
         prices.append(str(value))
     series = bars(prices)
 
-    def run(strategy):  # noqa: ANN001, ANN202
-        return BacktestEngine(
-            strategy, SimBroker(costs=costs), NumpyIndicators(), initial_cash=D("100000")
-        ).run(series)
+    def orders(strategy):  # noqa: ANN001, ANN202
+        """나간 주문을 (시각, 방향, 수량) 으로. **비용·손익은 보지 않는다.**
 
-    hand = run(SmaCross(params={"fast": 4, "slow": 8}, timeframe=Timeframe.D1))
-    built = run(
+        예전에는 백테스트 결과의 `digest()` 를 비교했다. 거기엔 수수료·슬리피지가
+        섞여 있어 두 전략이 같은 매매를 해도 시뮬레이터를 건드리면 값이 달라졌다.
+        여기서 묻는 것은 "같은 때 같은 것을 사고파는가" 하나다.
+        """
+        broker = run_replay(strategy, series)
+        return [(o.created_at, o.side, o.qty) for o in broker.submitted]
+
+    hand = orders(SmaCross(params={"fast": 4, "slow": 8}, timeframe=Timeframe.D1))
+    built = orders(
         make_strategy(
             [cond(ind("sma", period=4), "cross_above", ind("sma", period=8))],
             [cond(ind("sma", period=4), "cross_below", ind("sma", period=8))],
         )
     )
 
-    assert hand.fill_count > 0, "체결 0건이면 이 테스트는 아무것도 증명하지 않는다"
-    assert built.digest() == hand.digest(), (
+    assert hand, "주문 0건이면 이 테스트는 아무것도 증명하지 않는다"
+    assert built == hand, (
         f"빌더 전략이 손으로 쓴 것과 다른 거래를 냈다\n"
-        f"  SmaCross: fills={hand.fill_count} digest={hand.digest()}\n"
-        f"  Rule    : fills={built.fill_count} digest={built.digest()}"
+        f"  SmaCross: {len(hand)}건\n"
+        f"  Rule    : {len(built)}건"
     )
-    assert built.final_equity == hand.final_equity
 
 
 def test_양쪽이_같은_조건은_거부된다():

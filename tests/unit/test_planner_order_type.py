@@ -4,11 +4,11 @@
 도달하지 않았다. `SignalPlanner` 가 `MARKETABLE_LIMIT` 을 하드코딩하고 있어서,
 그룹을 `LIMIT` 으로 만들어도 즉시체결성 지정가로 나갔다.
 
-**두 유형은 체결이 실제로 다르다** (`SimBroker._fill_price`):
+**두 유형은 실전에서 체결이 다르다**:
 - `LIMIT` — 지정가에 닿아야 체결된다. **안 닿으면 체결이 없다**
-- `MARKETABLE_LIMIT` — 시가 ± 슬리피지로 항상 체결된다
+- `MARKETABLE_LIMIT` — 반대 호가를 걸어 사실상 즉시 체결된다
 
-즉 이 배선이 빠져 있으면 백테스트가 사용자가 고른 것과 **다른 체결 모델**로 돈다.
+즉 이 배선이 빠져 있으면 사용자가 고른 것과 **다른 방식으로 주문이 나간다.**
 설정이 조용히 무시되는 것 중에서도 비싼 축이다.
 """
 
@@ -17,26 +17,14 @@ from decimal import Decimal
 
 import pytest
 
-from qus.adapters.broker.sim_broker import SimBroker, SimCosts
 from qus.adapters.indicators.numpy_set import NumpyIndicators
 from qus.core.models import Bar, OrderType, Side, Signal, Timeframe
 from qus.core.planner import SignalPlanner
 from qus.core.strategy.base import Strategy
 from qus.core.strategy.context import StrategyContext
-from qus.engine.backtest import BacktestEngine
+from tests.fakes.replay_broker import run_replay
 
 D = Decimal
-
-
-def costs() -> SimCosts:
-    return SimCosts(
-        commission_bps=D("25"),
-        min_commission_usd=D("0"),
-        sec_fee_bps=D("0.206"),
-        taf_per_share_usd=D("0.000166"),
-        slippage_bps_daily=D("5"),
-        slippage_bps_intraday=D("10"),
-    )
 
 
 def bars(n: int = 12, symbol: str = "AAPL") -> list[Bar]:
@@ -113,53 +101,35 @@ def test_지정한_주문유형이_주문에_실린다():
 # ----------------------------------------------------------------------
 # 엔진 배선
 # ----------------------------------------------------------------------
-def test_두_엔진이_같은_자리에_받는다():
-    """★ 대칭성. 한쪽만 받으면 백테스트와 라이브가 다른 주문을 낸다 (ARCHITECTURE §8)."""
+def test_엔진이_주문유형을_받는다():
+    """받지 않으면 그룹을 LIMIT 으로 만들어도 즉시체결성 지정가로 나간다."""
     import inspect
 
     from qus.engine.live import LiveEngine
 
-    for engine in (BacktestEngine, LiveEngine):
-        params = inspect.signature(engine.__init__).parameters
-        assert "order_type" in params, engine.__name__
-        assert params["order_type"].default is OrderType.MARKETABLE_LIMIT, engine.__name__
+    params = inspect.signature(LiveEngine.__init__).parameters
+    assert "order_type" in params
+    assert params["order_type"].default is OrderType.MARKETABLE_LIMIT
 
 
 @pytest.mark.parametrize("order_type", [OrderType.LIMIT, OrderType.MARKETABLE_LIMIT])
-def test_백테스트가_만든_주문이_지정한_유형이다(order_type):
-    result = BacktestEngine(
-        AlwaysBuy(timeframe=Timeframe.D1),
-        SimBroker(costs=costs()),
-        NumpyIndicators(),
-        initial_cash=D("100000"),
-        order_type=order_type,
-    ).run(bars())
+def test_실제로_나가는_주문이_지정한_유형이다(order_type):
+    """★ 설정이 **주문 객체까지** 도달하는지가 이 파일의 요점이다."""
+    broker = run_replay(AlwaysBuy(timeframe=Timeframe.D1), bars(), order_type=order_type)
 
-    assert result.orders, "주문이 하나도 없으면 이 테스트가 아무것도 검증하지 않는다"
-    assert {o.type for o in result.orders} == {order_type}
+    assert broker.submitted, "주문이 하나도 없으면 이 테스트가 아무것도 검증하지 않는다"
+    assert {o.type for o in broker.submitted} == {order_type}
 
 
-def test_주문유형에_따라_체결이_실제로_갈린다():
-    """★ 배선이 의미 있는 이유. 유형이 무시되면 두 결과가 같아진다.
-
-    상승 시계열에서 지정가(=직전 종가)는 다음 봉 시가보다 낮으므로 `LIMIT` 은
-    잘 체결되지 않고, `MARKETABLE_LIMIT` 은 시가에 전부 체결된다.
-    """
-
-    def run(order_type: OrderType) -> int:
-        return (
-            BacktestEngine(
-                AlwaysBuy(timeframe=Timeframe.D1),
-                SimBroker(costs=costs()),
-                NumpyIndicators(),
-                initial_cash=D("100000"),
-                order_type=order_type,
-            )
-            .run(bars())
-            .fill_count
-        )
-
-    assert run(OrderType.LIMIT) < run(OrderType.MARKETABLE_LIMIT)
+# 여기 있던 `test_주문유형에_따라_체결이_실제로_갈린다` 는 없앴다.
+#
+# 그 테스트는 `SimBroker._fill_price` 가 유형별로 다르게 체결한다는 것을 확인했다.
+# 즉 **시뮬레이터의 체결 모델**에 대한 테스트였고, 시뮬 브로커를 없앤 지금은
+# 검증할 대상이 없다. 실전에서 두 유형이 다르게 체결되는 것은 KIS 가 하는 일이지
+# 이 코드베이스가 하는 일이 아니다.
+#
+# 이 파일이 지켜야 할 것("고른 유형이 실제 주문에 실린다")은 바로 위 테스트가
+# 그대로 지킨다.
 
 
 # ----------------------------------------------------------------------

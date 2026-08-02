@@ -447,26 +447,6 @@ def test_실제_TA_Lib_의_다중_출력_성분(real):
 # ----------------------------------------------------------------------
 # 배선 — 구성 지점과 엔진이 실제로 이어져 있는가
 # ----------------------------------------------------------------------
-def _costs():
-    """`tests/unit/test_backtest_engine.py::make_costs` 와 같은 값 (KIS 25bp)."""
-    from qus.adapters.broker.sim_broker import SimCosts
-
-    return SimCosts(
-        commission_bps=D("25"),
-        min_commission_usd=D("0"),
-        sec_fee_bps=D("0.206"),
-        taf_per_share_usd=D("0.000166"),
-        slippage_bps_daily=D("5"),
-        slippage_bps_intraday=D("10"),
-    )
-
-
-def _sim_broker():
-    from qus.adapters.broker.sim_broker import SimBroker
-
-    return SimBroker(costs=_costs())
-
-
 def test_RuleStrategy_는_생성자로_받겠다고_선언한다():
     """구성 지점이 이 플래그를 보고 넘길지 결정한다. 꺼지면 TA-Lib 규칙이 전부 깨진다."""
     from qus.core.strategy.sma_cross import SmaCross
@@ -476,57 +456,45 @@ def test_RuleStrategy_는_생성자로_받겠다고_선언한다():
     assert SmaCross.wants_talib_functions is False
 
 
-def test_두_엔진이_같은_자리에_배선돼_있다():
-    """★ 대칭성. 한쪽만 ctx 에 넣으면 백테스트와 라이브가 다른 것을 본다 (ARCHITECTURE §8)."""
+def test_엔진이_같은_자리에_배선돼_있다():
+    """넣지 않으면 `require_talib()` 이 실패해 전략이 통째로 안 돈다."""
     import inspect
 
-    from qus.engine.backtest import BacktestEngine
     from qus.engine.live import LiveEngine
 
-    for engine in (BacktestEngine, LiveEngine):
-        params = inspect.signature(engine.__init__).parameters
-        assert "talib_functions" in params, engine.__name__
-        assert params["talib_functions"].default is None, engine.__name__
+    params = inspect.signature(LiveEngine.__init__).parameters
+    assert "talib_functions" in params
+    assert params["talib_functions"].default is None
 
 
-def test_BacktestEngine_이_ctx_에_넣어준다(fake):
-    """엔진이 전달하지 않으면 `require_talib()` 이 실패해 전략이 통째로 안 돈다."""
-    from decimal import Decimal as Dec
-
-    from qus.engine.backtest import BacktestEngine
-
-    strat = RuleStrategy(
+def _rule_strategy(fake):  # noqa: ANN001, ANN202
+    return RuleStrategy(
         params={"rules": {"entry": [cond(ta_op("CCI", timeperiod=14), ">", const(0))], "exit": []}},
         timeframe=Timeframe.D1,
-        talib_functions=fake,  # type: ignore[arg-type]
+        talib_functions=fake,
     )
-    result = BacktestEngine(
-        strat,
-        _sim_broker(),
-        NumpyIndicators(),
-        initial_cash=Dec("100000"),
-        talib_functions=fake,  # type: ignore[arg-type]
-    ).run(bars([str(100 + i) for i in range(40)]))
 
-    # 가짜가 실제로 불렸다 = ctx 를 타고 전략까지 갔다.
+
+def test_엔진이_ctx_에_넣어준다(fake):
+    """★ 전략까지 실제로 도달하는가. 가짜가 불렸다면 ctx 를 타고 간 것이다."""
+    from tests.fakes.replay_broker import run_replay
+
+    broker = run_replay(
+        _rule_strategy(fake),
+        bars([str(100 + i) for i in range(40)]),
+        talib_functions=fake,
+    )
+
     assert any(name == "CCI" for name, _ in fake.calls)
-    assert result.fill_count >= 1
+    assert broker.fills, "체결이 없으면 이 테스트는 아무것도 증명하지 않는다"
 
 
 def test_엔진이_주입하지_않으면_전략이_시끄럽게_실패한다(fake):
-    from decimal import Decimal as Dec
+    """조용히 넘어가면 "신호가 한 번도 안 나는 전략"이 되어 원인을 못 찾는다."""
+    from tests.fakes.replay_broker import run_replay
 
-    from qus.engine.backtest import BacktestEngine
-
-    strat = RuleStrategy(
-        params={"rules": {"entry": [cond(ta_op("CCI", timeperiod=14), ">", const(0))], "exit": []}},
-        timeframe=Timeframe.D1,
-        talib_functions=fake,  # type: ignore[arg-type]
-    )
     with pytest.raises(StrategyError, match="TA-Lib"):
-        BacktestEngine(strat, _sim_broker(), NumpyIndicators(), initial_cash=Dec("100000")).run(
-            bars([str(100 + i) for i in range(40)])
-        )
+        run_replay(_rule_strategy(fake), bars([str(100 + i) for i in range(40)]))
 
 
 # ----------------------------------------------------------------------

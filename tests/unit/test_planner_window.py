@@ -203,22 +203,19 @@ def test_티커_종료일이_SymbolPlan_에_실린다():
 # ----------------------------------------------------------------------
 # 엔진 배선
 # ----------------------------------------------------------------------
-def test_두_엔진이_같은_자리에서_부른다():
-    """★ 한쪽만 부르면 백테스트는 청산하고 라이브는 안 한다 (ARCHITECTURE §8)."""
+def test_엔진이_종료일을_본다():
+    """부르지 않으면 매매 종료일이 지나도 계속 사고 청산도 안 한다."""
     import inspect
 
-    from qus.engine.backtest import BacktestEngine
     from qus.engine.live import LiveEngine
 
-    for engine in (BacktestEngine, LiveEngine):
-        source = inspect.getsource(engine)
-        assert "apply_window(" in source, f"{engine.__name__} 이 종료일을 안 본다"
+    assert "apply_window(" in inspect.getsource(LiveEngine)
 
 
-def test_백테스트가_종료일에_청산한다():
-    from qus.adapters.broker.sim_broker import SimBroker, SimCosts
+def test_엔진이_종료일에_청산한다():
+    """★ 종단. 매매 종료일을 적었으면 그날부터 팔고, 더는 사지 않아야 한다."""
     from qus.core.strategy.base import Strategy
-    from qus.engine.backtest import BacktestEngine
+    from tests.fakes.replay_broker import run_replay
 
     class BuyOnce(Strategy):
         name = "buy_once"
@@ -226,30 +223,20 @@ def test_백테스트가_종료일에_청산한다():
         def on_bar(self, b: Bar, c: StrategyContext) -> list[Signal]:
             return [buy(b.symbol)] if c.position_of(b.symbol) is None else []
 
-    costs = SimCosts(
-        commission_bps=D("25"),
-        min_commission_usd=D("0"),
-        sec_fee_bps=D("0.206"),
-        taf_per_share_usd=D("0.000166"),
-        slippage_bps_daily=D("5"),
-        slippage_bps_intraday=D("10"),
-    )
     start = date(2026, 8, 20)
     history = [bar(start + timedelta(days=i)) for i in range(12)]
-    result = BacktestEngine(
+    broker = run_replay(
         BuyOnce(timeframe=Timeframe.D1),
-        SimBroker(costs=costs),
-        NumpyIndicators(),
-        initial_cash=D("100000"),
+        history,
         plans={"AAPL": SymbolPlan(weight_pct=D("10"), window_end=date(2026, 8, 25))},
-    ).run(history)
+    )
 
     cutoff = date(2026, 8, 25)
-    sells = [f for f in result.fills if f.side is Side.SELL]
-    assert sells, "종료일이 지났는데 청산 체결이 없다"
-    # 청산은 종료일부터 나간다. (체결이 언제 끝나는지는 SimBroker 의 부분체결
-    # 모델이 정하므로 여기서 보지 않는다 — 검증 대상은 매매 기간 로직이다.)
-    assert all(f.ts.date() >= cutoff for f in sells)
+    sells = [o for o in broker.submitted if o.side is Side.SELL]
+    assert sells, "종료일이 지났는데 청산 주문이 없다"
+    assert all(o.created_at.date() >= cutoff for o in sells)
     # ★ 종료일 이후 새 매수 주문이 없어야 한다.
-    buys_after = [o for o in result.orders if o.side is Side.BUY and o.created_at.date() >= cutoff]
+    buys_after = [
+        o for o in broker.submitted if o.side is Side.BUY and o.created_at.date() >= cutoff
+    ]
     assert not buys_after, f"기간이 끝났는데 매수 주문이 나갔다: {buys_after}"

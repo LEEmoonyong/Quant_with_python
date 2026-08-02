@@ -91,3 +91,38 @@ class ReplayBroker:
             out.append(fill)
             self.fills.append(fill)
         return out
+
+
+def run_replay(strategy: object, history: list[Bar], **engine_kwargs: object) -> ReplayBroker:
+    """전략을 봉 목록에 태워 돌리고, 나온 주문·체결을 담은 브로커를 돌려준다.
+
+    `BacktestEngine(...).run(bars)` 자리를 대신하는 **동기** 진입점이다. 옮겨온
+    테스트들이 async 로 바뀌지 않아도 되게 여기서 이벤트 루프를 연다.
+
+    남는 질문이 하나 줄어든다: 예전에는 "백테스트 엔진이 이렇게 한다"를 확인했고
+    그것이 라이브와 같은지는 **별도의 대칭성 테스트**가 맡았다. 이제는 실제로
+    주문을 내는 엔진 하나만 보므로 그 간접 단계가 없다.
+    """
+    import asyncio
+
+    from qus.adapters.indicators.numpy_set import NumpyIndicators
+    from qus.engine.live import LiveEngine
+
+    # 기본값은 "돈이 충분하고 비중은 10%". 이 둘이 관심사가 아닌 테스트가 매번
+    # 적지 않아도 되게 한다 — 관심사인 테스트는 그대로 넘겨서 덮어쓴다.
+    engine_kwargs.setdefault("initial_cash", Decimal("100000"))
+    engine_kwargs.setdefault("target_weight_pct", Decimal("10"))
+    broker = ReplayBroker()
+    engine = LiveEngine(
+        strategy,  # type: ignore[arg-type]
+        broker,  # type: ignore[arg-type]
+        NumpyIndicators(),
+        **engine_kwargs,  # type: ignore[arg-type]
+    )
+
+    async def drive() -> None:
+        for bar in history:
+            await engine.bar_handler(bar)
+
+    asyncio.run(drive())
+    return broker

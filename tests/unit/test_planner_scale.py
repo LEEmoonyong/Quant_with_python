@@ -228,16 +228,17 @@ def test_설정하지_않은_심볼은_분할하지_않는다():
 # ----------------------------------------------------------------------
 # 두 엔진이 회차 상태를 갱신하는가
 # ----------------------------------------------------------------------
-def test_두_엔진이_플래너에_체결을_알린다():
-    """★ 한쪽만 알리면 백테스트와 라이브의 분할 시점이 갈린다 (ARCHITECTURE §8)."""
+def test_엔진이_플래너에_체결을_알린다():
+    """알리지 않으면 분할 매수의 회차가 영영 1 에 머문다 — 2회차가 안 나간다.
+
+    예전에는 두 엔진(백테스트·라이브)에 같은 코드가 있는지 봤다. 백테스트를
+    없앤 뒤로는 **실제로 주문을 내는 엔진 하나**만 본다.
+    """
     import inspect
 
-    from qus.engine.backtest import BacktestEngine
     from qus.engine.live import LiveEngine
 
-    for engine in (BacktestEngine, LiveEngine):
-        source = inspect.getsource(engine)
-        assert "_planner.on_fill(" in source, f"{engine.__name__} 이 플래너에 체결을 안 알린다"
+    assert "_planner.on_fill(" in inspect.getsource(LiveEngine)
 
 
 @pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
