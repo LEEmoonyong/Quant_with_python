@@ -1208,6 +1208,19 @@ def record_backtest(
 
     from qus.presets import load, save
 
+    # ★ 자바 검증을 파이썬 백테스트가 조용히 대체하지 않는다 (D-019 워크플로).
+    #   전략 선택은 자바가 하고, 파이썬 백테스트에는 **리스크 계층이 없다**
+    #   (`BacktestEngine(risk=None)`) — 같은 전략도 다르게 나온다. 그 결과가
+    #   자바 기록을 덮으면, 사람은 자바에서 본 성적을 믿으면서 실제로는 다른
+    #   근거로 자동매매를 돌리게 된다.
+    existing = load(name, directory).backtest or {}
+    if existing.get("source") == "java":
+        raise ConfigError(
+            f"{name} 은 자바에서 검증된 전략이다 (기간 {existing.get('period', '?')}). "
+            "파이썬 백테스트 결과로 덮어쓰지 않는다 — 이쪽은 리스크 계층 없이 돌기 때문에 "
+            "같은 전략도 다르게 나온다. 갱신하려면 자바 결과를 다시 가져올 것"
+        )
+
     _reject_worthless_backtest(int(result["bars"]), int(result["fills"]))
 
     # ★ 낙폭이 -100% 를 넘으면 **자산이 0 아래로 내려갔다**는 뜻이다 (실측 2026-07-28).

@@ -192,3 +192,66 @@ def test_가져온_기록으로_게이트_4를_통과한다(tmp_path: Path):
 
     # 게이트 4가 보는 것은 `backtest is None` 여부다
     assert load_preset("j1", tmp_path).backtest is not None
+
+
+# ======================================================================
+# 자바 기록을 파이썬 백테스트가 덮어쓰지 않는다
+# ======================================================================
+def test_파이썬_백테스트가_자바_기록을_말없이_덮지_않는다(tmp_path: Path):
+    """★ 전략 선택은 자바가 한다. 파이썬 백테스트에는 **리스크 계층이 없어서**
+    (`BacktestEngine(risk=None)`) 같은 전략도 다르게 나온다.
+
+    그 결과가 자바 검증을 조용히 대체하면, 사람은 자바에서 본 성적을 믿으면서
+    실제로는 다른 근거로 자동매매를 돌리게 된다.
+    """
+    make(tmp_path)
+    service.import_backtest("j1", body(), directory=tmp_path, now=NOW)
+
+    with pytest.raises(ConfigError, match="자바"):
+        service.record_backtest(
+            "j1",
+            {
+                "symbols": ["AAPL"],
+                "bars": 500,
+                "fills": 10,
+                "total_return_pct": "1.0",
+                "sharpe": 0.5,
+                "max_drawdown": -0.05,
+                "win_rate": 0.5,
+                "digest": "abc",
+                "report": "r.html",
+            },
+            directory=tmp_path,
+            now=NOW,
+        )
+
+    assert load("j1", tmp_path).backtest["source"] == "java", "자바 기록이 사라졌다"
+
+
+def test_자바_기록은_자바로_다시_덮을_수_있다(tmp_path: Path):
+    """같은 출처끼리는 갱신이다 — 자바에서 다시 돌렸을 때 막으면 안 된다."""
+    make(tmp_path)
+    service.import_backtest("j1", body(), directory=tmp_path, now=NOW)
+    service.import_backtest("j1", body(fills=99), directory=tmp_path, now=NOW)
+
+    assert load("j1", tmp_path).backtest["fills"] == 99
+
+
+def test_파이썬_기록은_파이썬으로_덮을_수_있다(tmp_path: Path):
+    """기존 동작을 바꾸지 않는다."""
+    make(tmp_path)
+    result = {
+        "symbols": ["AAPL"],
+        "bars": 500,
+        "fills": 10,
+        "total_return_pct": "1.0",
+        "sharpe": 0.5,
+        "max_drawdown": -0.05,
+        "win_rate": 0.5,
+        "digest": "abc",
+        "report": "r.html",
+    }
+    service.record_backtest("j1", result, directory=tmp_path, now=NOW)
+    service.record_backtest("j1", {**result, "fills": 20}, directory=tmp_path, now=NOW)
+
+    assert load("j1", tmp_path).backtest["fills"] == 20

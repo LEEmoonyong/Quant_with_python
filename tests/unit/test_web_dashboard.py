@@ -845,9 +845,9 @@ def test_화면에_봉_받기_폼과_자동완성이_있다():
 
     assert 'id="dl-form"' in PAGE_HTML
     assert "/api/data/sync" in PAGE_HTML
-    # 심볼 입력칸 세 곳에 자동완성이 붙는다.
-    # 전략 만들기는 심볼을 아예 묻지 않으므로 여기 없다 (`test_화면에_심볼_입력칸이_없다`).
-    for target in ('$("ch-symbol")', '$("bt-symbol")', '$("dl-symbol")'):
+    # 심볼 입력칸에 자동완성이 붙는다. 전략 만들기는 심볼을 아예 묻지 않고
+    # (`test_화면에_심볼_입력칸이_없다`), 백테스트 실행은 자바로 넘어가 없어졌다.
+    for target in ('$("ch-symbol")', '$("dl-symbol")'):
         assert f"attachSuggest({target}" in PAGE_HTML, target
 
 
@@ -896,8 +896,8 @@ def test_화면이_봉_없음에_받기_버튼을_띄운다():
 
     assert "function noBarsBox(" in PAGE_HTML
     assert 'err.code !== "no_bars"' in PAGE_HTML
-    # 차트와 백테스트 양쪽에서 쓴다
-    assert PAGE_HTML.count("noBarsBox(err)") == 2
+    # 이제 차트에서만 쓴다 — 백테스트 실행이 자바로 넘어가면서 그쪽 호출부가 없어졌다.
+    assert PAGE_HTML.count("noBarsBox(err)") == 1
 
 
 def test_조건의_오른쪽_기본값은_상수다():
@@ -1264,3 +1264,34 @@ def test_확인_창이_오늘_매수_가능한지_알려준다():
 
     assert "c.entry_open" in PAGE_HTML
     assert "오늘 새로 매수할 수 있는 티커가 없다" in PAGE_HTML
+
+
+# ----------------------------------------------------------------------
+# 백테스트는 자바가 한다 — 화면에서 실행 입구를 닫았다
+# ----------------------------------------------------------------------
+def test_화면에_백테스트_실행_폼이_없다():
+    """★ 전략 탐색·검증은 자바가 맡는다. 파이썬 백테스트에는 리스크 계층이 없어
+    같은 전략도 다르게 나오므로, 그 결과로 자동매매를 돌리면 자바에서 본 것과
+    다른 것을 실행하게 된다."""
+    from qus.web.page import PAGE_HTML
+
+    for gone in ('id="bt-form"', 'id="bt-strategy"', 'id="bt-params"', 'id="bt-cash"'):
+        assert gone not in PAGE_HTML, gone
+    assert '/api/backtest"' not in PAGE_HTML, "화면이 아직 백테스트를 부른다"
+
+
+def test_왜_없는지_화면이_설명한다():
+    """기능이 사라진 이유를 화면이 말하지 않으면 고장으로 읽힌다."""
+    from qus.web.page import PAGE_HTML
+
+    assert "백테스트는 자바 프로그램에서 한다" in PAGE_HTML
+    assert "대칭성" in PAGE_HTML  # 엔진이 왜 남아 있는지도 적는다
+    assert "cli backtest" in PAGE_HTML  # 개발용 경로는 알려 준다
+
+
+def test_가져오기_폼은_남아_있다():
+    """게이트 4를 통과시킬 유일한 경로다. 같이 사라지면 아무것도 못 돌린다."""
+    from qus.web.page import PAGE_HTML
+
+    assert 'id="imp-form"' in PAGE_HTML
+    assert "/api/presets/import-backtest" in PAGE_HTML
