@@ -1316,7 +1316,7 @@ def test_왜_없는지_화면이_설명한다():
 
 
 def test_가져오기_폼은_남아_있다():
-    """게이트 4를 통과시킬 유일한 경로다. 같이 사라지면 아무것도 못 돌린다."""
+    """게이트 5를 통과시킬 유일한 경로다. 같이 사라지면 아무것도 못 돌린다."""
     from qus.web.page import PAGE_HTML
 
     assert 'id="imp-form"' in PAGE_HTML

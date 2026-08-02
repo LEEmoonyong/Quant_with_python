@@ -77,7 +77,7 @@ POST_ROUTES = frozenset(
         "/api/order/submit",
         "/api/presets/create",
         "/api/presets/delete",
-        # 자바에서 본 검증 결과를 프리셋에 붙인다. 게이트 4를 **열지 않고** 통과시키는
+        # 자바에서 본 검증 결과를 프리셋에 붙인다. 게이트 5를 **열지 않고** 통과시키는
         # 유일한 경로다 — 주문을 내지는 않지만 자동매매 자격을 준다.
         "/api/presets/import-backtest",
         "/api/groups/save",
@@ -447,7 +447,7 @@ class DashboardServer:
 
     # [막아둠] 백테스트 실행.
     #
-    # 여기서 프리셋에 검증 기록을 붙였고(게이트 4의 근거), 그 기록은 이제
+    # 여기서 프리셋에 검증 기록을 붙였고(게이트 5의 근거), 그 기록은 이제
     # 자바에서 온다 — `/api/presets/import-backtest`. `record_backtest` 는
     # 그대로 살아 있고 자바 경로가 부른다.
 
@@ -455,7 +455,7 @@ class DashboardServer:
 #     def backtest(self, body: dict[str, Any]) -> dict[str, Any]:
 #         """백테스트. `preset` 을 주면 저장된 전략으로 돌고 **결과가 기록된다.**
 #
-#         기록이 붙어야 그 프리셋이 자동매매 게이트 4를 통과한다 — 전략 만들기는
+#         기록이 붙어야 그 프리셋이 자동매매 게이트 5를 통과한다 — 전략 만들기는
 #         규칙만 저장하므로, 검증은 여기서 일어난다.
 #         """
 #         preset_name = str(body.get("preset") or "").strip()

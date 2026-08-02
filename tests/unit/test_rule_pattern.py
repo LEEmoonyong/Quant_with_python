@@ -332,7 +332,7 @@ def test_패턴_전략을_프리셋으로_저장한다(tmp_path):
     )
 
     assert out["preset"] == "pattern_ok"
-    # 검증 기록은 자바에서 온다 — 저장만으로는 자동매매에 못 들어간다 (게이트 4).
+    # 검증 기록은 자바에서 온다 — 저장만으로는 자동매매에 못 들어간다 (게이트 5).
     assert out["validated"] is False
 
 

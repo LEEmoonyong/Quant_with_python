@@ -139,7 +139,7 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 - 입구: `cli backtest`(서브커맨드에서 제거), `POST /api/backtest`(라우트에서 제거)
 - 테스트 216개(대칭성 테스트 포함)
 
-**게이트 4는 그대로다.** 검증 기록이 없는 프리셋은 자동매매에 못 들어간다. 그
+**게이트 5는 그대로다.** 검증 기록이 없는 프리셋은 자동매매에 못 들어간다. 그
 기록을 이제 자바가 채운다 — `POST /api/presets/import-backtest`, 출처는 `java`.
 
 **"전략대로 매매되는가"는 `tests/integration/test_live_execution.py` 가 보증한다.**

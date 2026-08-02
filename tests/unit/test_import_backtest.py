@@ -2,7 +2,7 @@
 
 ## 왜 필요한가
 
-백테스트를 자바 프로그램에서 하기로 했다. 그런데 파이썬의 자동매매 게이트 4는
+백테스트를 자바 프로그램에서 하기로 했다. 그런데 파이썬의 자동매매 게이트 5는
 "백테스트 기록이 있는 프리셋만" 통과시킨다 — 실계좌를 지키는 마지막 관문이다.
 그 관문을 열어 버리면 검증되지 않은 전략이 주문을 내게 된다.
 
@@ -190,7 +190,7 @@ def test_가져온_기록으로_게이트_4를_통과한다(tmp_path: Path):
     make(tmp_path)
     service.import_backtest("j1", body(), directory=tmp_path, now=NOW)
 
-    # 게이트 4가 보는 것은 `backtest is None` 여부다
+    # 게이트 5가 보는 것은 `backtest is None` 여부다
     assert load_preset("j1", tmp_path).backtest is not None
 
 
