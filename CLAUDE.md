@@ -22,6 +22,7 @@
 | `docs/DECISIONS.md` | **항상 우선.** 다른 문서와 충돌하면 이쪽이 정답 |
 | `docs/KIS_NOTES.md` | KIS API 어댑터를 건드릴 때 |
 | `docs/PHASE4_HANDOFF.md` | **Phase 4 를 시작할 때 반드시.** 물어볼 KIS 스펙 목록·진행 순서·멈춤 지점 |
+| `docs/JAVA_RULE_PARITY.md` | **자바에서 고른 전략을 옮겨 적을 때.** 규칙별 파이썬 표현과 못 옮기는 것 |
 | `.env.example` | 환경변수 키 이름 확인 |
 
 ## 2. 절대 규칙 (위반 시 되돌릴 것)
@@ -153,5 +154,13 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 `None` 이면 설치가 아니라 배선 누락이고, 그때 조용히 넘어가지 않고 예외를 던진다.
 파라미터는 자바 기본값 그대로이며 오타난 인자는 프리셋 저장 시점에 거부한다.
 
-**보호 청산 4종이 티커 설정에 있다:** 손절·익절·트레일링 스톱·최대보유기간
-(`SignalPlanner.apply_protective`, 우선순위 손절 → 트레일링 → 익절 → 보유기간).
+**보호 청산 7종이 티커 설정에 있다:** 손절·익절·트레일링·최대보유기간 +
+**ATR 배수 3종**(ATR손절·ATR트레일링·샹들리에, 자바 계산식 그대로).
+`SignalPlanner.apply_protective` 가 순서대로 본다 — 손절 → ATR손절 → 트레일링 →
+ATR트레일링 → 샹들리에 → 익절 → 보유기간. **ATR 배수는 퍼센트가 아니라 배수다.**
+
+**자바 규칙을 여기서 전부 적을 수 있는가 → `docs/JAVA_RULE_PARITY.md`.**
+캔들패턴 61종(`kind="candle"`)·평균거래량(`window:avg_volume`)·구간 배수(`mult`)를
+더해 **자바 화면 179개 + 지표 조합 39묶음이 전부 옮겨진다.** 못 옮기는 것 5개
+(INSIDE_BAR_BREAKOUT · HIGHER_HIGH_BREAKOUT · OBV_RISING · ATR_RATIO 계열 · PER/EPS)는
+그 문서에 이유와 함께 적혀 있고, `tests/unit/test_java_parity.py` 가 표를 검증한다.
