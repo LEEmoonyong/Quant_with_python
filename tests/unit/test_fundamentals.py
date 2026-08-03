@@ -48,18 +48,31 @@ AAPL_QUARTERS = [
 ]
 
 
-def client_for(payload: object, status: int = 200) -> httpx.Client:
-    """고정 응답을 주는 클라이언트. **네트워크를 타지 않는다.**"""
+#: 실측한 AAPL 연간 EPS (`period=annual&limit=5`).
+AAPL_ANNUAL = [
+    {"date": "2025-09-27", "epsDiluted": 7.46},
+    {"date": "2024-09-28", "epsDiluted": 6.08},
+    {"date": "2023-09-30", "epsDiluted": 6.13},
+    {"date": "2022-09-24", "epsDiluted": 6.11},
+    {"date": "2021-09-25", "epsDiluted": 5.61},
+]
+
+
+def client_for(quarter: object, annual: object = (), status: int = 200) -> httpx.Client:
+    """`period` 에 따라 다르게 답하는 클라이언트. **네트워크를 타지 않는다.**"""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status, content=json.dumps(payload).encode())
+        wanted = request.url.params.get("period")
+        body = quarter if wanted == "quarter" else annual
+        return httpx.Response(status, content=json.dumps(list(body)).encode())
 
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
-def adapter(payload: object = None, status: int = 200) -> FmpFundamentals:
+def adapter(quarter: object = None, annual: object = (), status: int = 200) -> FmpFundamentals:
     return FmpFundamentals(
-        "test-key", client=client_for(AAPL_QUARTERS if payload is None else payload, status)
+        "test-key",
+        client=client_for(AAPL_QUARTERS if quarter is None else quarter, annual, status),
     )
 
 
@@ -140,8 +153,8 @@ def test_연간_EPS_가_섞이면_값이_망가진다는_것을_기록해_둔다
     # 어댑터는 분기만 받으므로 이런 값이 나올 수 없다 — 아래 테스트가 보증한다.
 
 
-def test_어댑터는_분기만_요청한다():
-    """연간을 섞어 받지 않는 것이 자바와의 유일한 의도적 차이다."""
+def test_분기와_연간을_따로_받는다():
+    """★ 합쳐서 받으면 어느 것이 분기인지 알 수 없다 — 자바가 4년치를 더한 원인이다."""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -149,24 +162,105 @@ def test_어댑터는_분기만_요청한다():
         return httpx.Response(200, content=json.dumps(AAPL_QUARTERS).encode())
 
     fmp = FmpFundamentals("k", client=httpx.Client(transport=httpx.MockTransport(handler)))
-    fmp.series("eps", "AAPL", [date(2026, 7, 1)], [D("230")])
+    fmp.series("eps", "AAPL", [date(2026, 9, 1)], [D("230")])
 
-    assert len(seen) == 1, "요청은 한 번이어야 한다 (연간을 따로 받지 않는다)"
-    assert seen[0]["period"] == "quarter"
-    assert seen[0]["limit"] == "5", "무료 플랜은 6 이상이면 402 다"
+    assert [q["period"] for q in seen] == ["quarter", "annual"]
+    assert {q["limit"] for q in seen} == {"5"}, "무료 플랜은 6 이상이면 402 다"
+
+
+# ======================================================================
+# ★ 연간 폴백 — 자바 `ttmAsOf` 와 같은 규칙
+# ======================================================================
+def test_분기가_모자라면_연간을_그대로_쓴다():
+    """★ 연간 EPS 는 그 회계연도의 TTM 자체다. **더하지 않는다.**"""
+    points = _to_ttm(
+        [],
+        [EpsPoint(date(2024, 9, 28), 6.08), EpsPoint(date(2025, 9, 27), 7.46)],
+    )
+
+    assert [(q.as_of, q.eps) for q in points] == [
+        (date(2024, 9, 28), 6.08),
+        (date(2025, 9, 27), 7.46),
+    ]
+
+
+def test_분기_4개가_모이면_연간보다_우선한다():
+    quarters = [
+        EpsPoint(date(2025, 6, 28), 1.57),
+        EpsPoint(date(2025, 9, 27), 1.85),
+        EpsPoint(date(2025, 12, 27), 2.84),
+        EpsPoint(date(2026, 3, 28), 2.01),
+    ]
+    annual = [EpsPoint(date(2025, 9, 27), 7.46)]
+
+    got = {q.as_of: q.eps for q in _to_ttm(quarters, annual)}
+
+    assert got[date(2026, 3, 28)] == pytest.approx(8.27), "분기 4개 합"
+    assert got[date(2025, 9, 27)] == pytest.approx(7.46), "분기가 2개뿐이라 연간"
+
+
+def test_자바_기대표와_같은_값이_나온다():
+    """★ 자바 `FundamentalDataServiceTest` 가 고정한 표와 같아야 한다.
+
+    여기가 갈리면 자바에서 본 성적과 파이썬이 실행하는 판정이 달라진다.
+    """
+    quarters = [
+        EpsPoint(date(2025, 6, 28), 1.57),
+        EpsPoint(date(2025, 9, 27), 1.85),
+        EpsPoint(date(2025, 12, 27), 2.84),
+        EpsPoint(date(2026, 3, 28), 2.01),
+        EpsPoint(date(2026, 6, 27), 2.03),
+    ]
+    annual = [
+        EpsPoint(date(2021, 9, 25), 5.61),
+        EpsPoint(date(2022, 9, 24), 6.11),
+        EpsPoint(date(2023, 9, 30), 6.13),
+        EpsPoint(date(2024, 9, 28), 6.08),
+        EpsPoint(date(2025, 9, 27), 7.46),
+    ]
+
+    got = {q.as_of: round(q.eps, 2) for q in _to_ttm(quarters, annual)}
+
+    assert got == {
+        date(2021, 9, 25): 5.61,
+        date(2022, 9, 24): 6.11,
+        date(2023, 9, 30): 6.13,
+        date(2024, 9, 28): 6.08,
+        date(2025, 6, 28): 6.08,
+        date(2025, 9, 27): 7.46,
+        date(2025, 12, 27): 7.46,
+        date(2026, 3, 28): 8.27,
+        date(2026, 6, 27): 8.73,
+    }
+    # 예전 자바가 내던 값들이 하나도 없어야 한다
+    assert not set(got.values()) & {23.93, 19.89, 15.63, 12.34}
 
 
 # ======================================================================
 # 시점 규칙 — 미래 실적을 끌어다 쓰지 않는다
 # ======================================================================
-def test_그_날짜_이하의_가장_최근_실적을_쓴다():
+def test_공시_지연_45일이_지나야_보인다():
+    """★ 결산일을 그대로 쓰면 아직 발표되지 않은 실적으로 판정한다 (look-ahead).
+
+    자바 `FundamentalSeries.REPORT_LAG_DAYS` 와 같은 45일이다. 여기가 갈리면
+    분기 말 직후 45일 동안 두 프로그램이 다른 EPS 를 본다.
+    """
     points = [EpsPoint(date(2026, 3, 28), 8.27), EpsPoint(date(2026, 6, 27), 8.73)]
 
-    assert _as_of(points, date(2026, 3, 27)) is None, "아직 발표 전이면 값이 없다"
-    assert _as_of(points, date(2026, 3, 28)) == 8.27, "당일은 포함한다"
-    assert _as_of(points, date(2026, 5, 1)) == 8.27, "다음 분기 전까지 유지된다"
-    assert _as_of(points, date(2026, 6, 27)) == 8.73
+    assert _as_of(points, date(2026, 3, 28)) is None, "결산일에는 아직 공시 전이다"
+    assert _as_of(points, date(2026, 5, 11)) is None, "44일째도 아직이다"
+    assert _as_of(points, date(2026, 5, 12)) == 8.27, "45일째부터 보인다"
+    assert _as_of(points, date(2026, 7, 1)) == 8.27, "다음 분기 공시 전까지 유지"
+    assert _as_of(points, date(2026, 8, 10)) == 8.27, "6/27 + 45일 = 8/11 이라 아직"
+    assert _as_of(points, date(2026, 8, 11)) == 8.73
     assert _as_of(points, date(2027, 1, 1)) == 8.73, "최신 값이 계속 유지된다"
+
+
+def test_지연일수가_자바와_같다():
+    """숫자를 양쪽에 손으로 적어 두면 언젠가 갈린다. 여기서 못박는다."""
+    from qus.adapters.indicators.fmp_fundamentals import _REPORT_LAG_DAYS
+
+    assert _REPORT_LAG_DAYS == 45, "자바 FundamentalSeries.REPORT_LAG_DAYS 와 같아야 한다"
 
 
 def test_실적_전_구간은_NaN_이다():
@@ -180,22 +274,24 @@ def test_실적_전_구간은_NaN_이다():
 # PER
 # ======================================================================
 def test_PER_은_종가_나누기_TTM_EPS_다():
-    got = adapter().series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
+    # 2026-06-27 + 45일 = 2026-08-11 이후부터 최신 TTM(8.73)이 보인다.
+    got = adapter().series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
 
     assert got[0] == pytest.approx(230 / 8.73, rel=1e-9)
+    assert 25 < got[0] < 28, "26 근처여야 한다. 9~10 이면 연간이 섞인 것이다"
 
 
 def test_적자면_PER_이_없다():
     """자바도 `eps <= 0` 이면 null 이다 — 적자 기업의 PER 은 뜻이 없다."""
     losses = [{"date": f"2026-0{i}-01", "epsDiluted": -1.0} for i in range(1, 6)]
-    got = adapter(losses).series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
+    got = adapter(losses).series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
 
     assert got[0] != got[0]  # NaN
 
 
 def test_EPS_는_가격을_쓰지_않는다():
-    a = adapter().series("eps", "AAPL", [date(2026, 7, 1)], [D("230")])
-    b = adapter().series("eps", "AAPL", [date(2026, 7, 1)], [D("999")])
+    a = adapter().series("eps", "AAPL", [date(2026, 9, 1)], [D("230")])
+    b = adapter().series("eps", "AAPL", [date(2026, 9, 1)], [D("999")])
 
     assert a == b
 
@@ -210,7 +306,7 @@ def test_API_가_실패하면_NaN_이지_예외가_아니다(status):
     여기서 예외를 던지면 종목 하나 때문에 세션 전체가 죽는다. 값 없음으로
     처리하고 그 조건만 성립하지 않게 한다 — 자바와 같은 판단이다.
     """
-    got = adapter([], status).series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
+    got = adapter([], status=status).series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
 
     assert got[0] != got[0]
 
@@ -221,7 +317,7 @@ def test_키가_없으면_요청조차_하지_않는다():
 
     fmp = FmpFundamentals("", client=httpx.Client(transport=httpx.MockTransport(handler)))
 
-    assert fmp.series("per", "AAPL", [date(2026, 7, 1)], [D("230")])[0] != 0
+    assert fmp.series("per", "AAPL", [date(2026, 9, 1)], [D("230")])[0] != 0
 
 
 def test_같은_심볼은_한_번만_받는다():
@@ -234,9 +330,9 @@ def test_같은_심볼은_한_번만_받는다():
 
     fmp = FmpFundamentals("k", client=httpx.Client(transport=httpx.MockTransport(handler)))
     for _ in range(5):
-        fmp.series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
+        fmp.series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
 
-    assert len(calls) == 1
+    assert len(calls) == 2, "한 번의 조회 = quarter + annual 두 요청"
 
 
 def test_캐시가_만료되면_다시_받는다():
@@ -251,20 +347,20 @@ def test_캐시가_만료되면_다시_받는다():
         client=httpx.Client(transport=httpx.MockTransport(handler)),
         cache_ttl=timedelta(seconds=-1),  # 항상 만료
     )
-    fmp.series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
-    fmp.series("per", "AAPL", [date(2026, 7, 1)], [D("230")])
+    fmp.series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
+    fmp.series("per", "AAPL", [date(2026, 9, 1)], [D("230")])
 
-    assert len(calls) == 2
+    assert len(calls) == 4, "만료되면 두 요청을 다시 한다"
 
 
 def test_모르는_지표는_거부한다():
     with pytest.raises(ValidationError, match="모르는 재무 지표"):
-        adapter().series("pbr", "AAPL", [date(2026, 7, 1)], [D("230")])
+        adapter().series("pbr", "AAPL", [date(2026, 9, 1)], [D("230")])
 
 
 def test_길이가_다르면_거부한다():
     with pytest.raises(ValidationError, match="길이가 다르다"):
-        adapter().series("per", "AAPL", [date(2026, 7, 1)], [])
+        adapter().series("per", "AAPL", [date(2026, 9, 1)], [])
 
 
 # ======================================================================

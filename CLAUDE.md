@@ -167,6 +167,8 @@ ATR트레일링 → 샹들리에 → 익절 → 보유기간. **ATR 배수는 �
 OBV_RISING · ATR_RATIO 계열)는 그 문서에 이유와 함께 적혀 있고,
 `tests/unit/test_java_parity.py` 가 표를 검증한다.
 
-**★ 자바의 PER 이 틀렸다.** `FundamentalDataService.toTtm` 이 연간·분기 EPS 를
-섞어 더한다 — 실측(AAPL)으로 PER 이 9.6 vs 26.3 으로 갈렸다. 파이썬은 분기만
-쓴다. **자바에서 PER 조건으로 고른 전략의 검증 결과는 믿으면 안 된다.**
+**재무 PER/EPS 는 양쪽 값이 일치한다** (2026-08-03 양쪽 수정 완료). TTM 규칙은
+"분기 4개 합, 없으면 연간 그대로"이고 공시 지연 45일을 둔다 —
+`_REPORT_LAG_DAYS` 와 자바 `FundamentalSeries.REPORT_LAG_DAYS` 가 같아야 한다.
+**그 이전에 PER 조건으로 고른 전략은 다시 검증할 것** (자바가 연간·분기를 섞어
+더해 PER 이 9.6 vs 26.3 으로 갈렸었다).

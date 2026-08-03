@@ -9,33 +9,27 @@
     GET /stable/income-statement?symbol=&period=quarter&limit=&apikey=
     → date(회계 분기 말) + epsDiluted (없으면 eps)
 
-## ★ 자바와 **일부러 다르게** 한 것 — TTM 계산
+## TTM 계산 — 자바와 같은 규칙
 
-자바 `FundamentalDataService.toTtm` 은 **연간·분기 EPS 를 한 목록에 섞은 뒤**
-연속 4개를 더한다. 실측(AAPL, 2026-08-03):
+- 그 시점까지 분기가 4개 이상이면 → **최근 4개의 합**
+- 아니면 → 그 시점 이하의 가장 최근 **연간 EPS 를 그대로**
 
-    2024-09-28  TTM=23.93  ← 연간 EPS 4개의 합
-    2025-12-27  TTM=12.34  ← 연간 1 + 분기 3
-    2026-06-27  TTM= 8.73  ← 분기 4개 (이것만 맞다)
+**연간은 더하지 않는다.** 연간 EPS 는 그 회계연도의 TTM 값 자체라, 4개를 더하면
+4년치가 되어 실제의 4배가 나온다. 자바가 예전에 연간·분기를 섞어 더해서 AAPL
+PER 이 9.6(실제 26.3)으로 나왔고, 그 결함은 2026-08-03 에 고쳐졌다.
 
-주가 230 이면 PER 이 9.6 과 26.3 으로 갈린다. "PER 15 이하" 조건이 거짓으로
-참이 되는 구간이 생긴다. **여기서는 분기만으로 계산한다.**
+## 공시 지연 45일
+
+`date` 는 **회계 분기 말**이지 발표일이 아니다. 실적은 보통 4~6주 뒤에 공시되므로
+`결산일 + 45일` 부터 "시장이 알 수 있었다"고 본다.
+
+★ `_REPORT_LAG_DAYS` 는 자바 `FundamentalSeries.REPORT_LAG_DAYS` 와 **같은 값이어야
+한다.** 갈리면 분기 말 직후 45일 동안 두 프로그램이 다른 EPS 를 본다.
 
 ## 무료 플랜의 한계
 
-`limit` 이 최대 5 다(실측: 6 이상이면 HTTP 402). TTM 에 4분기가 필요하므로
-**실제로 값이 나오는 시점은 2개**뿐이다. 집행에는 충분하지만(지금 값만 있으면
-된다) 과거 구간 판정에는 거의 쓸 수 없다.
-
-## 시점 규칙
-
-봉 날짜마다 "그 날짜 **이하**의 가장 최근 분기"를 쓴다. 미래 실적을 끌어다 쓰면
-look-ahead 이고, 분기 값 하나가 90일치 판정을 바꾸므로 특히 위험하다.
-
-`date` 는 **회계 분기 말**이지 발표일이 아니다. 실제 발표는 4~6주 뒤라, 과거
-구간을 판정하면 아직 공시되지 않은 실적을 보게 된다. 라이브 집행에서는 "지금
-API 가 주는 것 = 이미 공시된 것"이라 문제가 없지만, **과거 판정에는 낙관 편향이
-있다**는 것을 알고 써야 한다 (자바도 같다).
+`limit` 이 최대 5 다(실측: 6 이상이면 HTTP 402). 분기는 5개뿐이라 분기 합이
+나오는 시점은 2개이고, 그 앞은 연간 폴백 구간이다.
 """
 
 from collections.abc import Sequence
@@ -58,6 +52,16 @@ _MAX_LIMIT = 5
 
 #: TTM 에 필요한 분기 수.
 _TTM_QUARTERS = 4
+
+#: 결산일 이후 실제 공시까지 걸리는 보수적 지연일수.
+#:
+#: ★ 자바 `FundamentalSeries.REPORT_LAG_DAYS` 와 **같은 값이어야 한다.** 여기가
+#: 갈리면 분기 말 직후 45일 동안 두 프로그램이 다른 EPS 를 본다.
+#:
+#: FMP 의 `date` 는 **회계 분기 말**이지 발표일이 아니다. 실적은 보통 4~6주 뒤에
+#: 공시되므로, 결산일에 이 값을 더한 시점부터 "시장이 알 수 있었다"고 본다.
+#: 넉넉하게 잡는 쪽이 안전하다 — 짧게 잡으면 아직 발표되지 않은 실적으로 판정한다.
+_REPORT_LAG_DAYS = 45
 
 #: 지원 지표. 자바 `ValuationLookup` 의 키와 같은 뜻이다(표기는 소문자).
 _NAMES: tuple[str, ...] = ("eps", "per")
@@ -141,21 +145,31 @@ class FmpFundamentals:
         if hit is not None and now - hit[0] < self._cache_ttl:
             return hit[1]
 
-        quarters = self._fetch_quarters(ticker)
-        points = _to_ttm(quarters)
+        quarters = self._fetch_period(ticker, "quarter")
+        annual = self._fetch_period(ticker, "annual")
+        points = _to_ttm(quarters, annual)
         if not points:
             # 빈 결과도 캐시한다. 실패를 봉마다 재시도하면 세션이 API 에 매달린다.
-            log.warning("fundamentals unavailable", symbol=ticker, quarters=len(quarters))
+            log.warning(
+                "fundamentals unavailable",
+                symbol=ticker,
+                quarters=len(quarters),
+                annual=len(annual),
+            )
         self._cache[ticker] = (now, points)
         return points
 
-    def _fetch_quarters(self, symbol: str) -> list[EpsPoint]:
-        """분기 EPS. **연간은 섞지 않는다** (모듈 docstring 의 자바 결함 참고)."""
+    def _fetch_period(self, symbol: str, period: str) -> list[EpsPoint]:
+        """한 주기의 EPS. 분기와 연간을 **따로** 받아 온다.
+
+        합쳐서 받으면 어느 것이 분기인지 알 수 없고, 그것이 자바가 4년치를 더하게
+        된 원인이었다.
+        """
         if not self._api_key:
             return []
         params: dict[str, str | int] = {
             "symbol": symbol,
-            "period": "quarter",
+            "period": period,
             "limit": _MAX_LIMIT,
             "apikey": self._api_key,
         }
@@ -168,6 +182,7 @@ class FmpFundamentals:
                 log.warning(
                     "fmp request failed",
                     symbol=symbol,
+                    period=period,
                     status=response.status_code,
                     detail=response.text[:120],
                 )
@@ -213,31 +228,47 @@ def _parse(payload: list[object]) -> list[EpsPoint]:
     return out
 
 
-def _to_ttm(quarters: Sequence[EpsPoint]) -> list[EpsPoint]:
-    """분기 EPS → TTM(최근 4분기 합). 4분기 미만이면 빈 목록.
+def _to_ttm(quarters: Sequence[EpsPoint], annual: Sequence[EpsPoint] = ()) -> list[EpsPoint]:
+    """분기·연간 EPS → 시점별 TTM. 자바 `FundamentalDataService.toTtm` 과 같은 규칙.
 
-    ★ 입력은 **분기만** 이어야 한다. 연간 값이 섞이면 "연간 EPS 4개의 합" 같은
-    값이 나오고, 그 위에서 계산한 PER 은 실제의 1/3 이 된다.
+    - 그 시점까지 분기가 4개 이상이면 → **최근 4개의 합**
+    - 아니면 → 그 시점 이하의 가장 최근 **연간 EPS 를 그대로**
+    - 둘 다 없으면 그 시점은 값이 없다
+
+    ★ **연간은 더하지 않는다.** 연간 EPS 는 그 회계연도의 TTM 값 자체라, 4개를
+    더하면 4년치가 되어 실제의 4배가 나온다(주가가 같으면 PER 이 1/4 이 된다).
+    자바가 예전에 그렇게 했고 실측으로 PER 이 9.6 vs 26.3 으로 갈렸다.
     """
-    if len(quarters) < _TTM_QUARTERS:
-        return []
-    return [
-        EpsPoint(
-            quarters[i].as_of,
-            sum(q.eps for q in quarters[i - _TTM_QUARTERS + 1 : i + 1]),
-        )
-        for i in range(_TTM_QUARTERS - 1, len(quarters))
-    ]
+    observations = sorted({p.as_of for p in quarters} | {p.as_of for p in annual})
+    out: list[EpsPoint] = []
+    for day in observations:
+        value = _ttm_as_of(quarters, annual, day)
+        if value is not None:
+            out.append(EpsPoint(day, value))
+    return out
+
+
+def _ttm_as_of(quarters: Sequence[EpsPoint], annual: Sequence[EpsPoint], day: date) -> float | None:
+    """그 시점의 TTM. 분기 4개 합이 우선, 없으면 연간 폴백, 그것도 없으면 `None`."""
+    upto = [p for p in quarters if p.as_of <= day]
+    if len(upto) >= _TTM_QUARTERS:
+        return sum(p.eps for p in upto[-_TTM_QUARTERS:])
+    prior_annual = [p for p in annual if p.as_of <= day]
+    return prior_annual[-1].eps if prior_annual else None
 
 
 def _as_of(points: Sequence[EpsPoint], day: date) -> float | None:
-    """그 날짜 **이하**의 가장 최근 값. 없으면 `None`.
+    """그 시점에 **이미 공시된** 가장 최근 값. 없으면 `None`.
 
-    미래 실적을 끌어다 쓰지 않는 것이 이 함수의 전부다. 오름차순 입력을 가정한다.
+    ★ 기준은 결산일이 아니라 `결산일 + _REPORT_LAG_DAYS` 다. 결산일을 그대로
+    쓰면 아직 발표되지 않은 실적으로 판정하게 된다 — look-ahead 이고, 분기 값
+    하나가 90일치 판정을 바꾸므로 특히 위험하다.
+
+    자바 `FundamentalSeries.valueAsOf` 와 같은 규칙이다. 오름차순 입력을 가정한다.
     """
     found: float | None = None
     for point in points:
-        if point.as_of > day:
+        if point.as_of + timedelta(days=_REPORT_LAG_DAYS) > day:
             break
         found = point.eps
     return found
