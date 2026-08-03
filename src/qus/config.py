@@ -72,6 +72,10 @@ class Secrets(BaseSettings):
     alpaca_data_feed: Literal["iex", "sip"] = "iex"
     polygon_api_key: str = ""
 
+    #: 재무 데이터(PER/EPS). **자바와 같은 소스여야** 판정이 갈리지 않는다.
+    #: 비어 있으면 PER/EPS 조건은 "값 없음"이 되어 신호가 나지 않는다.
+    fmp_api_key: str = ""
+
     # --- 저장소 / 로깅 ---
     data_dir: Path = Path("./data")
     duckdb_path: Path = Path("./data/qus.duckdb")

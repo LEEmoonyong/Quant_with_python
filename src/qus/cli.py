@@ -564,6 +564,21 @@ def _make_patterns() -> object:
     return ChartPatterns()
 
 
+def _make_fundamentals() -> object | None:
+    """`FundamentalSet` 구현. `FMP_API_KEY` 가 없으면 `None` (선택 포트).
+
+    키가 없는 것은 정상 상태다 — PER/EPS 조건을 쓰지 않는 전략은 그대로 돌고,
+    쓰는 전략만 `ctx.require_fundamentals()` 에서 명확한 오류를 본다.
+    """
+    from qus.adapters.indicators.fmp_fundamentals import FmpFundamentals
+
+    key = Secrets().fmp_api_key
+    if not key:
+        log.info("FMP_API_KEY not set; PER/EPS conditions unavailable")
+        return None
+    return FmpFundamentals(key)
+
+
 def _make_talib() -> object | None:
     """`TalibFunctionSet` 구현을 만든다. TA-Lib 이 없으면 `None`.
 
@@ -1064,6 +1079,7 @@ def _build_paper(
         candles=_make_candles(),  # type: ignore[arg-type]  # 선택 포트 (D-015)
         talib_functions=_make_talib(),  # type: ignore[arg-type]  # 선택 포트
         patterns=_make_patterns(),  # type: ignore[arg-type]  # 선택 포트가 아니다
+        fundamentals=_make_fundamentals(),  # type: ignore[arg-type]  # 선택 포트
         order_type=getattr(args, "order_type", OrderType.MARKETABLE_LIMIT),
         plans=getattr(args, "symbol_plans", None),
     )

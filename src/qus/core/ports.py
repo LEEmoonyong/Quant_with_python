@@ -419,6 +419,45 @@ class ChartPatternSet(Protocol):
 
 
 @runtime_checkable
+class FundamentalSet(Protocol):
+    """재무 지표 — PER · EPS. **선택 포트** (`CandlestickSet` 과 같은 성격).
+
+    `IndicatorSet` 과 근본적으로 다른 것: **봉에서 계산되지 않는다.** 분기 실적은
+    외부에서 받아야 하고, 발표 시점이 봉과 무관하게 띄엄띄엄 있다.
+
+    ## 시점 규칙 — 그 날짜에 **이미 공시된** 값만 쓴다
+
+    구현은 봉 날짜마다 "그 날짜 이하의 가장 최근 실적"을 골라야 한다. 미래 실적을
+    끌어다 쓰면 그것이 곧 look-ahead 이고, 재무 조건은 그 사고가 특히 나기 쉽다
+    (분기 값 하나가 90일치 판정을 바꾼다).
+
+    ## 값이 없으면 NaN
+
+    `IndicatorSet` 과 같은 규약이다. 실적이 아직 없거나 EPS 가 0 이하면(적자 기업의
+    PER 은 뜻이 없다) NaN 이고, 비교는 그 봉에서 False 가 된다.
+    """
+
+    def names(self) -> list[str]:
+        """지원하는 지표 이름 (소문자, 정렬됨). 예: `["eps", "per"]`."""
+        ...
+
+    def series(
+        self,
+        name: str,
+        symbol: str,
+        dates: Sequence[date],
+        closes: Sequence[Decimal],
+    ) -> list[float]:
+        """봉별 지표 계열. 입력과 길이가 같고, 값이 없는 구간은 NaN.
+
+        `closes` 를 받는 이유: PER 은 **그 봉의 종가 / 그 시점 EPS** 라 가격이
+        필요하다. EPS 는 가격을 쓰지 않지만 시그니처를 하나로 두어 호출부가
+        지표마다 분기하지 않게 한다.
+        """
+        ...
+
+
+@runtime_checkable
 class MarketCalendar(Protocol):
     """미국 주식 거래 캘린더.
 

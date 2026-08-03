@@ -18,12 +18,18 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from qus.core.errors import LookAheadError, StrategyError
 from qus.core.models import Bar, Position
-from qus.core.ports import CandlestickSet, ChartPatternSet, IndicatorSet, TalibFunctionSet
+from qus.core.ports import (
+    CandlestickSet,
+    ChartPatternSet,
+    FundamentalSet,
+    IndicatorSet,
+    TalibFunctionSet,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +85,13 @@ class StrategyContext:
     "패턴 조건이 한 번도 참이 되지 않는 전략"보다 낫다.
     """
 
+    fundamentals: FundamentalSet | None = None
+    """재무 지표(PER·EPS). **`None` 일 수 있다** — `FMP_API_KEY` 가 없으면 그렇다.
+
+    `candles` 와 같은 성격의 선택 포트다. 재무 조건을 쓰는 전략만
+    `require_fundamentals()` 로 꺼내며, 없으면 시끄럽게 실패한다.
+    """
+
     def position_of(self, symbol: str) -> Position | None:
         """보유 중이 아니면 None."""
         return self.positions.get(symbol)
@@ -123,6 +136,23 @@ class StrategyContext:
                 "patterns= 를 넘길 것"
             )
         return self.patterns
+
+    def require_fundamentals(self) -> FundamentalSet:
+        """재무 지표를 꺼낸다. 없으면 **시끄럽게 실패한다.**
+
+        조용히 NaN 을 흘리면 "PER 조건이 한 번도 참이 되지 않는 전략"이 되고,
+        전략이 틀린 건지 키가 없는 건지 구분할 수 없다.
+        """
+        if self.fundamentals is None:
+            raise StrategyError(
+                "이 전략은 재무 지표(PER/EPS)가 필요한데 FundamentalSet 이 주입되지 "
+                "않았다 — `.env` 에 FMP_API_KEY 를 넣을 것"
+            )
+        return self.fundamentals
+
+    def days(self) -> list[date]:
+        """봉의 날짜(UTC 기준). 재무 지표가 "그 시점 실적"을 고르는 근거다."""
+        return [bar.ts.date() for bar in self.history]
 
     def closes(self) -> list[Decimal]:
         """종가 배열. `indicators` 에 그대로 넘기는 용도.

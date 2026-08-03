@@ -55,7 +55,11 @@ from typing import ClassVar
 
 from qus.core.errors import StrategyError
 from qus.core.models import Bar, Side, Signal, Timeframe
-from qus.core.ports import CandlestickSet, ChartPatternSet, TalibFunctionSet
+from qus.core.ports import (
+    CandlestickSet,
+    ChartPatternSet,
+    TalibFunctionSet,
+)
 from qus.core.strategy.base import ParamSpec, Strategy
 from qus.core.strategy.context import StrategyContext
 
@@ -82,8 +86,12 @@ _PRICES: frozenset[str] = frozenset({"open", "high", "low", "close", "volume"})
 
 #: 피연산자 종류.
 _KINDS: frozenset[str] = frozenset(
-    {"indicator", "price", "const", "talib", "window", "pattern", "candle"}
+    {"indicator", "price", "const", "talib", "window", "pattern", "candle", "fundamental"}
 )
+
+#: 재무 지표. **봉에서 계산되지 않는다** — 외부에서 받은 분기 실적이 근거다.
+#: 인자가 없다(기간을 고를 수 없다). 자바도 `PER`/`EPS` 두 개뿐이다.
+_FUNDAMENTALS: frozenset[str] = frozenset({"per", "eps"})
 
 #: 구간 피연산자 — **현재 봉을 제외한** 직전 N봉의 최고/최저.
 #:
@@ -136,6 +144,8 @@ class Operand:
       `pattern(double_top) < 0` 처럼 `const 0` 과 비교해서 쓴다
     - `candle` — TA-Lib 캔들패턴 61종(`CDLENGULFING` 등). 출력 규약이 `pattern`
       과 같다. **numpy 짝이 없어 TA-Lib 설치가 필요하다**
+    - `fundamental` — `per`/`eps`. 봉이 아니라 분기 실적에서 온다.
+      **`FMP_API_KEY` 가 필요하고**, 값이 없는 구간은 NaN 이다
 
     `indicator` 와 `talib` 은 이름이 겹칠 수 있다(`rsi` vs `RSI`). `kind` 가
     바로 옆에 있으므로 애매해지지 않는다 — 접두사를 붙이지 않는 이유다.
@@ -361,6 +371,17 @@ def parse_operand(
         return Operand(kind="const", value=value)
 
     name = str(raw.get("name", "")).strip().lower()
+    if kind == "fundamental":
+        # 인자가 없다. 기간을 고를 수 있는 것처럼 보이면 사용자가 `per(period=12)`
+        # 같은 것을 적고, 그 값이 조용히 무시된다.
+        if name not in _FUNDAMENTALS:
+            raise StrategyError(
+                f"모르는 재무 지표다: {name!r} (가능: {', '.join(sorted(_FUNDAMENTALS))})"
+            )
+        if raw.get("args"):
+            raise StrategyError(f"{name} 은 인자를 받지 않는다: {raw.get('args')!r}")
+        return Operand(kind="fundamental", name=name)
+
     if kind == "window":
         if name not in _WINDOWS:
             raise StrategyError(
@@ -580,6 +601,10 @@ def operand_warmup(
                 "CandlestickSet 이 주입되지 않았다 — `uv sync --extra talib` 로 설치할 것"
             )
         return candles.lookback(operand.name, operand.args)
+    if operand.kind == "fundamental":
+        # 실적은 봉을 쌓아서 만드는 값이 아니다. 첫 봉부터 값이 있을 수 있고,
+        # 없으면 NaN 이라 비교가 False 가 된다 — 워밍업으로 막을 것이 없다.
+        return 1
     if operand.kind == "window":
         # 직전 N봉을 보려면 현재 봉까지 N+1 개가 필요하다.
         return int(operand.args["period"]) + 1
@@ -675,6 +700,15 @@ def _series(operand: Operand, ctx: StrategyContext) -> _Series:
         return _pattern_series(operand, ctx)
     if operand.kind == "candle":
         return _candle_series(operand, ctx)
+    if operand.kind == "fundamental":
+        # 심볼은 현재 봉에서 가져온다 — 멀티심볼에서 히스토리가 종목별이므로
+        # 마지막 봉의 심볼이 곧 이 계열의 종목이다.
+        current = ctx.current_bar
+        if current is None:
+            return []
+        return ctx.require_fundamentals().series(
+            operand.name, current.symbol, ctx.days(), ctx.closes()
+        )
 
     ind = ctx.indicators
     a = operand.args
@@ -957,6 +991,7 @@ def available_indicators() -> dict[str, list[str]]:
         "prices": sorted(_PRICES),
         "operators": sorted(_OPERATORS),
         # 구간 항목 — 현재 봉을 제외한 직전 N봉의 최고/최저. 돌파 전략의 재료다.
+        "fundamentals": sorted(_FUNDAMENTALS),
         "windows": sorted(_WINDOWS),
         # `mult` 는 선택 인자다 — 없으면 1 배. 거래량 배수·돌파 확인폭을 여기로 준다.
         "window_args": {name: ["period", _WINDOW_MULT] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]

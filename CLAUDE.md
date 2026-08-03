@@ -160,7 +160,12 @@ Phase 4 코딩(1~10) + Phase 4-1 4개 작업이 끝났다:
 ATR트레일링 → 샹들리에 → 익절 → 보유기간. **ATR 배수는 퍼센트가 아니라 배수다.**
 
 **자바 규칙을 여기서 전부 적을 수 있는가 → `docs/JAVA_RULE_PARITY.md`.**
-캔들패턴 61종(`kind="candle"`)·평균거래량(`window:avg_volume`)·구간 배수(`mult`)를
-더해 **자바 화면 179개 + 지표 조합 39묶음이 전부 옮겨진다.** 못 옮기는 것 5개
-(INSIDE_BAR_BREAKOUT · HIGHER_HIGH_BREAKOUT · OBV_RISING · ATR_RATIO 계열 · PER/EPS)는
-그 문서에 이유와 함께 적혀 있고, `tests/unit/test_java_parity.py` 가 표를 검증한다.
+캔들패턴 61종(`kind="candle"`)·평균거래량(`window:avg_volume`)·구간 배수(`mult`)·
+재무 PER/EPS(`kind="fundamental"`, FMP)를 더해 **자바 화면 179개 + 지표 조합
+41묶음이 옮겨진다.** 못 옮기는 것 4개(INSIDE_BAR_BREAKOUT · HIGHER_HIGH_BREAKOUT ·
+OBV_RISING · ATR_RATIO 계열)는 그 문서에 이유와 함께 적혀 있고,
+`tests/unit/test_java_parity.py` 가 표를 검증한다.
+
+**★ 자바의 PER 이 틀렸다.** `FundamentalDataService.toTtm` 이 연간·분기 EPS 를
+섞어 더한다 — 실측(AAPL)으로 PER 이 9.6 vs 26.3 으로 갈렸다. 파이썬은 분기만
+쓴다. **자바에서 PER 조건으로 고른 전략의 검증 결과는 믿으면 안 된다.**

@@ -118,6 +118,11 @@ CASES: list[tuple[str, dict]] = [
     # -- 패턴 -----------------------------------------------------------
     ("DOUBLE_TOP", cond({"kind": "pattern", "name": "double_top"}, "<", const(0))),
     ("TALIB:CDLDOJI", cond({"kind": "candle", "name": "CDLDOJI"}, ">", const(0))),
+    # -- 재무 -----------------------------------------------------------
+    # ⚠️ 표현은 되지만 **자바 TTM 계산이 틀렸다** (연간·분기를 섞어 더한다).
+    # 자세한 것은 문서의 "재무 지표" 절과 `test_fundamentals.py`.
+    ("PER", cond({"kind": "fundamental", "name": "per"}, "<", const(15))),
+    ("EPS", cond({"kind": "fundamental", "name": "eps"}, ">", const(5))),
 ]
 
 
@@ -133,7 +138,7 @@ def test_자바_규칙을_파이썬으로_적을_수_있다(java_id, rule):
 
 def test_대조표가_비어_있지_않다():
     """★ 누가 CASES 를 비우면 위 테스트가 0건으로 통과한다. 그걸 막는다."""
-    assert len(CASES) >= 39
+    assert len(CASES) >= 41
 
 
 # ----------------------------------------------------------------------
@@ -156,16 +161,16 @@ def test_구간_피연산자는_개별_봉을_가리킬_수_없다():
         )
 
 
-def test_재무_지표는_아예_없다():
-    """자바 `PER`/`EPS` 는 `ValuationEntryRule` 로 돈다.
+def test_재무_지표는_기술적_지표가_아니다():
+    """`kind="indicator"` 로는 안 된다 — `kind="fundamental"` 을 써야 한다.
 
-    파이썬에는 재무 데이터가 없다 — 지표 이름으로도 잡히지 않는다.
-    데이터 소스를 붙이면 이 테스트를 지우고 표에 넣을 것.
+    봉에서 계산되는 값이 아니므로 같은 자리에 두지 않았다. 위 CASES 에 올바른
+    표현이 있다.
     """
-    from qus.core.errors import StrategyError, ValidationError
+    from qus.core.errors import StrategyError
 
     for name in ("per", "eps"):
-        with pytest.raises((StrategyError, ValidationError)):
+        with pytest.raises(StrategyError, match="모르는 지표"):
             parse_rules(
                 {"entry": [cond(ind(name, period=1), ">", const(10))], "exit": []},
                 talib=TA,

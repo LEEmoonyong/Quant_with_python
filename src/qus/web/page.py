@@ -1291,6 +1291,14 @@ function indicatorOptions() {
   }
   // 캔들패턴 — 자바에서 고를 수 있는 것을 여기서도 고를 수 있어야 한다.
   // TA-Lib 미설치면 서버가 빈 목록을 주므로 그룹 자체가 안 나온다.
+  // 재무 지표 — 봉이 아니라 분기 실적에서 온다. 인자가 없다.
+  const fun = RULE_META.fundamentals || [];
+  if (fun.length) {
+    html += `<optgroup label="재무 ${fun.length}개 · FMP 키 필요 (분기 실적 기준)">` +
+      fun.map(f => `<option value="fundamental:${esc(f)}">${esc(f)} — ` +
+        `${f === "per" ? "주가수익비율 (종가 ÷ TTM EPS)" : "주당순이익 (TTM)"}</option>`
+      ).join("") + `</optgroup>`;
+  }
   const cdl = Object.keys(RULE_META.candles || {});
   if (cdl.length) {
     html += `<optgroup label="캔들패턴 ${cdl.length}개 · TA-Lib (성립 시 ±100 → 0과 비교)">` +
@@ -1390,6 +1398,8 @@ function wireCondRow(row) {
       if (kind === "talib") renderTalibArgs(name);
       else if (kind === "pattern") renderPatternArgs(name);
       else if (kind === "candle") renderCandleArgs(name);
+      // 재무 지표는 인자가 없다. 기간을 고를 수 있는 것처럼 보이면 안 된다.
+      else if (kind === "fundamental") { taOutSel.style.display = "none"; argsBox.innerHTML = ""; }
       else renderIndicatorArgs(name);
     };
     const sync = () => {
@@ -1430,6 +1440,7 @@ function readOperand(row, side) {
   if (kind === "window") return {kind: "window", name, args};
   if (kind === "pattern") return {kind: "pattern", name, args};
   if (kind === "candle") return {kind: "candle", name, args};
+  if (kind === "fundamental") return {kind: "fundamental", name};
   if (kind !== "talib") return {kind: "indicator", name, args};
 
   const info = talibInfo(name);

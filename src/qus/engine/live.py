@@ -41,6 +41,7 @@ from qus.core.ports import (
     BrokerPort,
     CandlestickSet,
     ChartPatternSet,
+    FundamentalSet,
     IndicatorSet,
     StateStore,
     TalibFunctionSet,
@@ -73,6 +74,7 @@ class LiveEngine:
         candles: CandlestickSet | None = None,
         talib_functions: TalibFunctionSet | None = None,
         patterns: ChartPatternSet | None = None,
+        fundamentals: FundamentalSet | None = None,
         order_type: OrderType = OrderType.MARKETABLE_LIMIT,
         plans: Mapping[str, SymbolPlan] | None = None,
     ) -> None:
@@ -101,6 +103,8 @@ class LiveEngine:
         # 차트 패턴은 선택 포트가 아니다(표준 라이브러리 구현). 그래도 엔진이
         # 직접 만들지 않는다 — 엔진은 core 만 import 한다. 배선은 구성 지점의 일이다.
         self._patterns = patterns
+        # 재무 지표는 FMP_API_KEY 가 있을 때만 주입된다 (선택 포트).
+        self._fundamentals = fundamentals
 
         self._portfolio = Portfolio(cash_usd=initial_cash)
         # 심볼별 히스토리 (Phase 4-1 ④-b). 전략이 보는 `ctx.history` 는 **그 심볼의
@@ -397,6 +401,7 @@ class LiveEngine:
             candles=self._candles,
             talib_functions=self._talib_functions,
             patterns=self._patterns,
+            fundamentals=self._fundamentals,
         )
 
 
