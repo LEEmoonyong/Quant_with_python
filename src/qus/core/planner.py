@@ -101,6 +101,18 @@ class ScaleRule:
     step_pct: Decimal = Decimal(0)
 
 
+#: ATR 설정의 하한. **자바가 클램프하는 값**이며, 여기서는 그 아래를 거부한다
+#: (자바는 `Math.max` 로 올려 잡는다 — 조용히 다른 값이 되지 않게 D-006).
+_MIN_ATR_PERIOD = 2
+_MIN_ATR_STOP_MULT = Decimal("0.01")  # 자바 `AtrStopLossExitRule` 은 "0 초과"만 본다
+_MIN_ATR_TRAIL_MULT = Decimal("0.5")  # 자바 트레일링·샹들리에는 0.5 로 끌어올린다
+
+#: ATR 트레일링/샹들리에가 고점을 찾는 구간. **자바 상수 그대로**이며 파라미터가
+#: 아니다 (`Math.min(200, i)` / `Math.min(100, i)`). 열어 두면 자바와 갈린다.
+_ATR_TRAIL_LOOKBACK = 200
+_CHANDELIER_LOOKBACK = 100
+
+
 @dataclass(frozen=True, slots=True)
 class SymbolPlan:
     """심볼 하나의 실행 설정. **비어 있는 값은 엔진 기본값을 쓴다.**
@@ -144,9 +156,34 @@ class SymbolPlan:
     손절이 걸렸는데 "보유기간 만료"로 기록되면 왜 팔렸는지 오해한다.
     """
 
+    # -- ATR 배수 청산 (자바 3종) -----------------------------------------
+    # 퍼센트 청산은 "얼마나 잃으면"이고 ATR 청산은 "얼마나 흔들리면"이다. 변동성이
+    # 큰 종목에 고정 퍼센트를 쓰면 노이즈에 털리고, 작은 종목에는 손절이 너무 멀다.
+    atr_period: int | None = None
+    """ATR 기간. 아래 세 배수가 공유한다. 자바 기본값은 14 이며 **2 이상**이다."""
+
+    atr_stop_mult: Decimal | None = None
+    """ATR 손절: `평단 - ATR × 배수` 에 닿으면 청산 (자바 `AtrStopLossExitRule`)."""
+
+    atr_trailing_mult: Decimal | None = None
+    """ATR 트레일링: `직전 고점 - ATR × 배수` 에 닿으면 청산.
+
+    자바 `AtrTrailingStopExitRule` 이다. 고점은 **보유 시작부터가 아니라 직전
+    200봉**에서 찾는다 — 퍼센트 트레일링(`trailing_pct`)과 기준이 다르다.
+    """
+
+    chandelier_mult: Decimal | None = None
+    """샹들리에 청산: `직전 100봉 고점 - ATR × 배수` **미만**이면 청산.
+
+    자바 `ChandelierExitRule` 이다. ATR 트레일링과 거의 같고 **구간(100 vs 200)과
+    경계(`<` vs `<=`)만 다르다.** 합치지 않은 이유는 자바가 둘을 따로 두기
+    때문이다 — 합치면 저쪽에서 고른 것과 다른 계산이 된다.
+    """
+
     def __post_init__(self) -> None:
         if self.max_bars_held is not None and self.max_bars_held < 1:
             raise ValidationError(f"max_bars_held 는 1 이상이어야 한다: {self.max_bars_held}")
+        self._check_atr()
         for name in ("stop_pct", "take_profit_pct", "trailing_pct"):
             value = getattr(self, name)
             if value is None:
@@ -157,6 +194,38 @@ class SymbolPlan:
             # 둘 다 설정한 사람의 의도가 아니다.
             if not (Decimal(0) < value < Decimal(1)):
                 raise ValidationError(f"{name} 은 0 과 1 사이여야 한다 (0.05 = 5%): {value}")
+
+    def _check_atr(self) -> None:
+        """ATR 설정 검증. **자바처럼 조용히 올려 잡지 않고 거부한다** (D-006).
+
+        자바는 `Math.max(2, atrPeriod)` / `Math.max(0.5, multiplier)` 로 값을
+        끌어올린다. 여기서 같이 클램프하면 사용자가 적은 0.3 이 0.5 로 바뀐 것을
+        아무도 모른 채 다른 전략이 돈다. 거부하고 **자바가 실제로 쓴 값**을 적게 한다.
+        """
+        mults = ("atr_stop_mult", "atr_trailing_mult", "chandelier_mult")
+        used = [m for m in mults if getattr(self, m) is not None]
+        if self.atr_period is None:
+            if used:
+                raise ValidationError(f"{used} 를 쓰려면 atr_period 가 필요하다 (자바 기본값 14)")
+            return
+        if self.atr_period < _MIN_ATR_PERIOD:
+            raise ValidationError(
+                f"atr_period 는 {_MIN_ATR_PERIOD} 이상이어야 한다: {self.atr_period}"
+            )
+        for name in mults:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, Decimal):
+                raise ValidationError(f"{name} 은 Decimal 이어야 한다: {value!r}")
+            # 자바가 트레일링·샹들리에를 0.5 로 끌어올리므로, 그 아래 값은 저쪽에서
+            # 실제로 쓰이지 않는다. 손절은 자바도 "0 초과"만 본다.
+            least = _MIN_ATR_STOP_MULT if name == "atr_stop_mult" else _MIN_ATR_TRAIL_MULT
+            if value < least:
+                raise ValidationError(
+                    f"{name} 은 {least} 이상이어야 한다: {value} "
+                    f"(자바는 이 값을 {least} 로 올려서 쓴다 — 그 값을 적을 것)"
+                )
 
 
 @dataclass(slots=True)
@@ -186,8 +255,23 @@ _NO_PLAN = SymbolPlan()
 #: 모듈이라 어긋날 수 없고, 리포트에 그대로 실려 "왜 팔았나"의 답이 된다.
 WINDOW_EXIT_REASON = "window_end: 매매 기간 종료로 전량 청산"
 
+
 #: 보호 청산(손절·익절·트레일링)의 사유 **접두사**. 뒤에 어느 조건이 걸렸는지 붙는다.
 #: `WINDOW_EXIT_REASON` 과 같은 취지로, 이 사유가 붙은 매도는 **분할을 무시하고 전량**이다.
+def _window_high(ctx: StrategyContext, lookback: int) -> Decimal | None:
+    """직전 `lookback` 봉의 최고 고가. **현재 봉을 포함한다.**
+
+    자바 `Indicators.highest(bars, max(0, i - lookback), i + 1)` 과 같은 구간이다
+    (`i + 1` 이므로 현재 봉 포함). `rules.py` 의 `window` 피연산자는 현재 봉을
+    빼는데, 그쪽은 **돌파**를 표현하는 것이고 이쪽은 **트레일링 기준 고점**이라
+    현재 봉의 고가도 기준이 되어야 한다.
+    """
+    if not ctx.history:
+        return None
+    window = ctx.history[max(0, len(ctx.history) - 1 - lookback) :]
+    return max(b.high for b in window)
+
+
 PROTECTIVE_EXIT_REASON = "protective_exit"
 
 
@@ -334,6 +418,9 @@ class SignalPlanner:
             and plan.take_profit_pct is None
             and plan.trailing_pct is None
             and plan.max_bars_held is None
+            and plan.atr_stop_mult is None
+            and plan.atr_trailing_mult is None
+            and plan.chandelier_mult is None
         ):
             return signals
 
@@ -350,10 +437,27 @@ class SignalPlanner:
             line = avg * (Decimal(1) - plan.stop_pct)
             if bar.low <= line:
                 hit = f"손절 {plan.stop_pct * 100}% (평단 {avg} → {line})"
+        if hit is None and plan.atr_stop_mult is not None:
+            # 자바 `AtrStopLossExitRule`: `평단 - 현재가 >= ATR × 배수`
+            distance = self._atr_distance(ctx, plan, plan.atr_stop_mult)
+            if distance is not None and bar.low <= avg - distance:
+                hit = f"ATR 손절 {plan.atr_stop_mult}배 (평단 {avg} → {avg - distance})"
         if hit is None and plan.trailing_pct is not None:
             line = peak * (Decimal(1) - plan.trailing_pct)
             if bar.low <= line:
                 hit = f"트레일링 {plan.trailing_pct * 100}% (고점 {peak} → {line})"
+        if hit is None and plan.atr_trailing_mult is not None:
+            # 자바 `AtrTrailingStopExitRule`: 고점은 **직전 200봉**에서 찾고 `<=` 다.
+            distance = self._atr_distance(ctx, plan, plan.atr_trailing_mult)
+            top = _window_high(ctx, _ATR_TRAIL_LOOKBACK)
+            if distance is not None and top is not None and bar.low <= top - distance:
+                hit = f"ATR 트레일링 {plan.atr_trailing_mult}배 (고점 {top} → {top - distance})"
+        if hit is None and plan.chandelier_mult is not None:
+            # 자바 `ChandelierExitRule`: 구간 100봉, 경계는 **`<`** (같으면 안 판다).
+            distance = self._atr_distance(ctx, plan, plan.chandelier_mult)
+            top = _window_high(ctx, _CHANDELIER_LOOKBACK)
+            if distance is not None and top is not None and bar.low < top - distance:
+                hit = f"샹들리에 {plan.chandelier_mult}배 (고점 {top} → {top - distance})"
         if hit is None and plan.take_profit_pct is not None:
             line = avg * (Decimal(1) + plan.take_profit_pct)
             if bar.high >= line:
@@ -373,6 +477,29 @@ class SignalPlanner:
                 reason=f"{PROTECTIVE_EXIT_REASON}: {hit}",
             )
         ]
+
+    def _atr_distance(
+        self, ctx: StrategyContext, plan: SymbolPlan, mult: Decimal
+    ) -> Decimal | None:
+        """`ATR × 배수` 를 가격 단위로. 아직 ATR 이 없으면 `None`.
+
+        자바의 시작 가드(`i < atrPeriod`)와 `atr <= 0` 검사에 해당한다. 값이 없는데
+        0 으로 때우면 손절선이 평단과 같아져 진입 즉시 청산된다.
+
+        `IndicatorSet.atr` 은 `float` 를 준다(지표는 float, D-007). 가격과 빼려면
+        `Decimal` 이어야 하므로 여기서 한 번만 올린다 — `Decimal - float` 은
+        TypeError 다. `float()` 캐스팅은 하지 않는다(core 순수성).
+        """
+        period = plan.atr_period
+        if period is None:
+            return None
+        series = ctx.indicators.atr(ctx.highs(), ctx.lows(), ctx.closes(), period)
+        if not series:
+            return None
+        value = series[-1]
+        if value != value or value <= 0:  # NaN 또는 0 이하
+            return None
+        return Decimal(str(value)) * mult
 
     def apply_window(self, bar: Bar, ctx: StrategyContext, signals: list[Signal]) -> list[Signal]:
         """전략이 낸 신호에 티커 매매 기간을 적용한다.

@@ -156,6 +156,19 @@ class ExitSpec:
     max_bars_held: int | None = None
     """최대 보유기간(봉 수). 진입 봉이 0회차다."""
 
+    # -- ATR 배수 청산 (자바 3종) -----------------------------------------
+    atr_period: int | None = None
+    """ATR 기간. 아래 세 배수가 공유한다 (자바 기본값 14)."""
+
+    atr_stop_mult: Decimal | None = None
+    """ATR 손절 배수. `평단 - ATR × 배수`."""
+
+    atr_trailing_mult: Decimal | None = None
+    """ATR 트레일링 배수. `직전 200봉 고점 - ATR × 배수`."""
+
+    chandelier_mult: Decimal | None = None
+    """샹들리에 배수. `직전 100봉 고점 - ATR × 배수` 미만이면 청산."""
+
     scale: ScaleSpec = field(default_factory=ScaleSpec)
 
     def to_dict(self) -> dict[str, Any]:
@@ -166,12 +179,22 @@ class ExitSpec:
             **self.scale.to_dict(),
         }
         # 돈·비율은 문자열로 (D-007). 없는 값은 아예 싣지 않는다.
-        for key in ("stop_pct", "take_profit_pct", "trailing_pct"):
+        for key in (
+            "stop_pct",
+            "take_profit_pct",
+            "trailing_pct",
+            "atr_stop_mult",
+            "atr_trailing_mult",
+            "chandelier_mult",
+        ):
             value = getattr(self, key)
             if value is not None:
                 out[key] = str(value)
-        if self.max_bars_held is not None:
-            out["max_bars_held"] = self.max_bars_held  # 봉 수는 정수다
+        # 봉 수·기간은 정수다
+        for key in ("max_bars_held", "atr_period"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
         return out
 
 
@@ -213,6 +236,10 @@ class TickerConfig:
             take_profit_pct=self.exit.take_profit_pct,
             trailing_pct=self.exit.trailing_pct,
             max_bars_held=self.exit.max_bars_held,
+            atr_period=self.exit.atr_period,
+            atr_stop_mult=self.exit.atr_stop_mult,
+            atr_trailing_mult=self.exit.atr_trailing_mult,
+            chandelier_mult=self.exit.chandelier_mult,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -427,6 +454,12 @@ def _build_exit(raw: object, where: str) -> ExitSpec:
         take_profit_pct=_optional_pct(data.get("take_profit_pct"), f"{where}.exit.take_profit_pct"),
         trailing_pct=_optional_pct(data.get("trailing_pct"), f"{where}.exit.trailing_pct"),
         max_bars_held=_optional_int(data.get("max_bars_held"), f"{where}.exit.max_bars_held"),
+        atr_period=_optional_int(data.get("atr_period"), f"{where}.exit.atr_period"),
+        atr_stop_mult=_optional_pct(data.get("atr_stop_mult"), f"{where}.exit.atr_stop_mult"),
+        atr_trailing_mult=_optional_pct(
+            data.get("atr_trailing_mult"), f"{where}.exit.atr_trailing_mult"
+        ),
+        chandelier_mult=_optional_pct(data.get("chandelier_mult"), f"{where}.exit.chandelier_mult"),
         scale=_build_scale(data, f"{where}.exit"),
     )
     if not (spec.stop or spec.strategy or spec.end_of_window):

@@ -309,3 +309,151 @@ def test_보유기간은_1_이상이어야_한다(bad: int):
 
     with pytest.raises(ValidationError):
         SymbolPlan(max_bars_held=bad)
+
+
+# ======================================================================
+# ★ ATR 배수 청산 — 자바 3종 (AtrStopLoss · AtrTrailingStop · Chandelier)
+# ======================================================================
+# 퍼센트 청산은 "얼마나 잃으면"이고 ATR 청산은 "얼마나 흔들리면"이다. 자바에서
+# 이 셋으로 고른 전략을 여기서 적을 수 없어 옮겨 왔다.
+#
+# ## 검산하기 좋은 시계열
+#
+# 고가 105 / 저가 95 / 종가 100 이면 참범위가 매 봉 10 이라 Wilder 평활을 거쳐도
+# **ATR = 10** 이다. 그러면 배수가 곧 가격 거리가 된다.
+#
+# ## ★ 판정하는 봉이 ATR 을 바꾼다
+#
+# 자바는 `atrAt(bars, i)` — **현재 봉을 포함한** ATR 을 쓴다. 그래서 손절선을
+# 건드리려고 저가를 낮추면 그 봉의 참범위가 커지고 ATR 도 같이 커져 **선이 함께
+# 내려간다.** "저가를 1 낮추면 선도 1 낮아진다"가 아니라는 뜻이다.
+#
+# 아래 숫자는 그 되먹임까지 풀어서 나온 경계다. 세 규칙 모두 저가 95 에서
+# 갈린다 (손절 0.5배, 트레일링·샹들리에 1.0배).
+
+
+def atr10_history(n: int = 40, symbol: str = "AAPL") -> list[Bar]:
+    """ATR 이 정확히 10 인 봉들. 종가 100, 고가 105, 저가 95."""
+    return [bar(high="105", low="95", close="100", i=i, symbol=symbol) for i in range(n)]
+
+
+def atr_ctx(position: Position | None, history: list[Bar]) -> StrategyContext:
+    return StrategyContext(
+        now=history[-1].ts,
+        history=history,
+        positions={position.symbol: position} if position else {},
+        equity_usd=D("100000"),
+        cash_usd=D("100000"),
+        indicators=NumpyIndicators(),
+        params={},
+    )
+
+
+def fire(plan_kw: dict, *, low: str) -> list:
+    """마지막 봉의 저가만 바꿔 넣고 판정한다. 고가·종가는 그대로 105/100."""
+    history = atr10_history()
+    last = bar(high="105", low=low, close="100", i=len(history))
+    history.append(last)
+    return planner(**plan_kw).apply_protective(last, atr_ctx(held(), history), [])
+
+
+def test_ATR_이_10_인_시계열이다():
+    """검산의 전제. 여기가 틀리면 아래 숫자가 전부 뜻을 잃는다."""
+    history = atr10_history()
+    series = NumpyIndicators().atr(
+        [b.high for b in history], [b.low for b in history], [b.close for b in history], 14
+    )
+
+    assert series[-1] == pytest.approx(10.0)
+
+
+def test_ATR_손절은_평단에서_ATR_배수만큼_내려간다():
+    """자바 `AtrStopLossExitRule`: `평단 - 현재가 >= ATR × 배수`.
+
+    평단 100, ATR 10, 배수 0.5 → 선 95.
+    """
+    plan = {"atr_period": 14, "atr_stop_mult": D("0.5")}
+
+    assert fire(plan, low="95")[0].side is Side.SELL
+    assert fire(plan, low="95.01") == []
+
+
+def test_ATR_손절_사유에_배수와_선이_적힌다():
+    signals = fire({"atr_period": 14, "atr_stop_mult": D("0.5")}, low="90")
+
+    assert PROTECTIVE_EXIT_REASON in signals[0].reason
+    assert "ATR 손절 0.5배" in signals[0].reason
+
+
+def test_ATR_트레일링은_평단이_아니라_고점에서_뺀다():
+    """자바 `AtrTrailingStopExitRule`: `가격 <= 직전 200봉 고점 - ATR × 배수`.
+
+    ★ 기준이 **고점 105** 다. 평단(100)이었다면 배수 1.0 의 선이 90 이었을 것이다.
+    """
+    plan = {"atr_period": 14, "atr_trailing_mult": D("1")}
+
+    assert fire(plan, low="95")[0].side is Side.SELL, "경계는 <= 라 같으면 판다"
+    assert fire(plan, low="95.01") == []
+
+
+def test_샹들리에는_경계가_다르다():
+    """자바 `ChandelierExitRule` 은 `<` 다 — 선에 **정확히** 닿으면 팔지 않는다.
+
+    ATR 트레일링과 거의 같지만 구간(100봉 vs 200봉)과 이 경계가 다르다.
+    합치면 자바에서 고른 것과 다른 계산이 된다.
+    """
+    plan = {"atr_period": 14, "chandelier_mult": D("1")}
+
+    assert fire(plan, low="95") == [], "샹들리에는 같으면 안 판다 (트레일링은 판다)"
+    assert fire(plan, low="94.9")[0].side is Side.SELL
+
+
+def test_ATR_이_아직_없으면_청산하지_않는다():
+    """★ 값이 없는데 0 으로 때우면 손절선이 평단과 같아져 진입 즉시 청산된다."""
+    history = atr10_history(n=3)
+    last = bar(high="105", low="1", close="100", i=3)
+    history.append(last)
+
+    engine = SignalPlanner(
+        target_weight_pct=D(20),
+        plans={"AAPL": SymbolPlan(atr_period=14, atr_stop_mult=D("0.5"))},
+    )
+
+    assert engine.apply_protective(last, atr_ctx(held(), history), []) == []
+
+
+def test_퍼센트_손절이_ATR_손절보다_먼저다():
+    """둘 다 걸리면 먼저 적힌 쪽이 사유가 된다. 순서가 곧 우선순위다."""
+    signals = fire({"stop_pct": D("0.02"), "atr_period": 14, "atr_stop_mult": D("0.5")}, low="90")
+
+    assert "손절 2.00%" in signals[0].reason
+    assert "ATR" not in signals[0].reason
+
+
+def test_ATR_설정이_없으면_아무_일도_없다():
+    """기존 그룹이 조용히 새 동작을 얻으면 안 된다."""
+    assert fire({}, low="1") == []
+
+
+# -- 설정 검증 ---------------------------------------------------------
+def test_배수를_쓰려면_기간이_필요하다():
+    from qus.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="atr_period 가 필요"):
+        SymbolPlan(atr_stop_mult=D("2"))
+
+
+def test_자바가_끌어올리는_값은_거부한다():
+    """★ 자바는 `Math.max(0.5, mult)` 로 조용히 올린다. 여기서 같이 클램프하면
+    사용자가 적은 0.3 이 0.5 로 바뀐 것을 아무도 모른 채 다른 전략이 돈다."""
+    from qus.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="0.5 이상"):
+        SymbolPlan(atr_period=14, atr_trailing_mult=D("0.3"))
+
+
+def test_기간은_2_이상이다():
+    from qus.core.errors import ValidationError
+
+    with pytest.raises(ValidationError, match="2 이상"):
+        SymbolPlan(atr_period=1, atr_stop_mult=D("2"))

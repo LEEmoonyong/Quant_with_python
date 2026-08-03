@@ -920,6 +920,16 @@ function tickerRow(presets) {
       <label>트레일링% <input data-t="trailing_pct" size="4" placeholder="고점 대비"></label>
       <label>최대보유(봉) <input data-t="max_bars_held" size="4" placeholder="예: 20"></label>
     </div>
+    <div>
+      <label>ATR기간 <input data-t="atr_period" size="4" placeholder="예: 14"></label>
+      <label>ATR손절× <input data-t="atr_stop_mult" size="4" placeholder="예: 2"></label>
+      <label>ATR트레일× <input data-t="atr_trailing_mult" size="4" placeholder="예: 3"></label>
+      <label>샹들리에× <input data-t="chandelier_mult" size="4" placeholder="예: 3"></label>
+    </div>
+    <div class="sub"><b>ATR 배수는 퍼센트가 아니라 배수다</b> — 2 는 "ATR 의 2배"다.
+      변동성이 큰 종목에 고정 퍼센트를 쓰면 노이즈에 털리고, 작은 종목에는 손절이
+      너무 멀다. <b>ATR기간을 비우면 세 배수 모두 동작하지 않는다.</b>
+      트레일 기준 고점은 직전 200봉, 샹들리에는 100봉이다(자바와 같은 값).</div>
     <div class="sub"><b>비율을 비우면 그 조건은 동작하지 않는다</b> — 체크만 해서는
       아무 일도 일어나지 않는다. 손절·트레일링은 저가가, 익절은 고가가 선에 닿으면
       <b>전량</b> 판다. 신호는 마감 봉에서 나고 체결은 다음 봉 시가라
@@ -1013,10 +1023,13 @@ function fillTickerRow(row, t) {
       el.value = trim(String(Number(exit[from]) * 100));
     }
   });
-  if (exit.max_bars_held !== undefined && exit.max_bars_held !== null) {
-    const el = row.querySelector('[data-t="max_bars_held"]');
-    if (el) el.value = exit.max_bars_held;
-  }
+  // 봉 수·기간·배수는 **그대로** 싣는다 (퍼센트 변환을 하지 않는다).
+  ["max_bars_held", "atr_period", "atr_stop_mult", "atr_trailing_mult",
+   "chandelier_mult"].forEach(k => {
+    if (exit[k] === undefined || exit[k] === null || exit[k] === "") return;
+    const el = row.querySelector(`[data-t="${k}"]`);
+    if (el) el.value = exit[k];
+  });
   ["stop", "strategy", "end_of_window"].forEach(k => {
     const el = row.querySelector(`[data-t="${k}"]`);
     if (el && exit[k] !== undefined) el.checked = !!exit[k];
@@ -1049,8 +1062,12 @@ function readTickers(form) {
       const raw = v(key);
       if (raw) t.exit[out] = String(Number(raw) / 100);
     });
-    // 보유기간은 **봉 수**라 퍼센트 변환을 하지 않는다.
-    if (v("max_bars_held")) t.exit.max_bars_held = v("max_bars_held");
+    // 보유기간(봉 수)·ATR 기간·ATR 배수는 퍼센트가 아니다. 100 으로 나누면
+    // "ATR 2배"가 "ATR 0.02배"가 되어 진입 즉시 청산된다.
+    ["max_bars_held", "atr_period", "atr_stop_mult", "atr_trailing_mult",
+     "chandelier_mult"].forEach(k => {
+      if (v(k)) t.exit[k] = v(k);
+    });
     // 빈 칸은 아예 보내지 않는다 — 서버가 defaults 로 채운다.
     ["weight_pct", "timeframe", "order_type", "start", "end"].forEach(k => {
       if (v(k)) t[k] = v(k);
