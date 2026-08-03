@@ -1256,8 +1256,10 @@ function indicatorOptions() {
   const win = RULE_META.windows || [];
   let html = win.length
     ? `<optgroup label="구간 ${win.length}개 (직전 N봉, 현재 봉 제외)">` +
-      win.map(w => `<option value="window:${esc(w)}">${esc(w)} — 직전 N봉의 ` +
-        `${w === "highest" ? "최고가" : "최저가"}</option>`).join("") + `</optgroup>`
+      win.map(w => {
+        const what = w === "highest" ? "최고가" : w === "lowest" ? "최저가" : "평균 거래량";
+        return `<option value="window:${esc(w)}">${esc(w)} — 직전 N봉의 ${what}</option>`;
+      }).join("") + `</optgroup>`
     : "";
   html += `<optgroup label="지표 ${ind.length}개 (numpy·TA-Lib 값 일치)">` +
     ind.map(i => `<option value="indicator:${esc(i)}">${esc(i)}</option>`).join("") +
@@ -1325,8 +1327,10 @@ function wireCondRow(row) {
         || (RULE_META.window_args || {})[name] || []);
       taOutSel.style.display = "none";
       argsBox.innerHTML = names.map(n => {
-        const def = n === "nbdev" ? 2 : (n === "period" ? 20 : (n === "fast" ? 12 :
-          n === "slow" ? 26 : n === "signal" ? 9 : n === "fastk" ? 14 : 3));
+        // 기본값 표. `mult` 는 1(배수 없음)이 기본이다.
+        const DEFAULTS = {mult: 1, nbdev: 2, period: 20, fast: 12, slow: 26,
+                          signal: 9, fastk: 14};
+        const def = DEFAULTS[n] !== undefined ? DEFAULTS[n] : 3;
         return ` ${esc(n)}<input data-arg="${esc(n)}" size="4" value="${def}">`;
       }).join("");
     };

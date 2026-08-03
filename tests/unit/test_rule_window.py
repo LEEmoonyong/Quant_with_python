@@ -34,6 +34,7 @@ from qus.core.strategy.rules import (
     evaluate,
     operand_warmup,
     parse_condition,
+    parse_operand,
 )
 
 D = Decimal
@@ -156,3 +157,127 @@ def test_설명에_기간이_보인다():
     """리포트의 '왜 샀나'에 그대로 실린다."""
     text = Operand(kind="window", name="highest", args={"period": 20}).describe()
     assert "highest" in text and "20" in text
+
+
+# ----------------------------------------------------------------------
+# ★ 평균 거래량 — 자바 `VolumeFilter` 를 표현하기 위한 것
+# ----------------------------------------------------------------------
+# 자바:
+#     for (j = i - lookbackPeriod; j < i; j++) sum += bars.get(j).volume();
+#     return bars.get(i).volume() >= (sum / lookbackPeriod) * minRatio;
+#
+# 즉 **현재 봉을 뺀** 직전 N봉 평균이고, 분모가 `lookbackPeriod` 로 고정이다.
+# 파이썬에는 평균 거래량을 만들 연산자가 아예 없어서 이 필터를 옮겨 적을 수
+# 없었다 — `talib:SMA` 는 입력이 `close` 고정이고 `highest/lowest` 는 고·저만 본다.
+
+
+def vol_bars(volumes: list[str]) -> list[Bar]:
+    """거래량만 다른 봉들. 가격은 전부 같게 둔다."""
+    return [
+        Bar(
+            symbol="AAPL",
+            ts=NOW + timedelta(minutes=15 * i),
+            tf=Timeframe.M15,
+            open=D("100"),
+            high=D("101"),
+            low=D("99"),
+            close=D("100"),
+            volume=D(v),
+        )
+        for i, v in enumerate(volumes)
+    ]
+
+
+def vol_cond(op: str, period: int, mult: float | None = None) -> object:
+    args: dict = {"period": period}
+    if mult is not None:
+        args["mult"] = mult
+    return parse_condition(
+        {
+            "left": {"kind": "price", "name": "volume"},
+            "op": op,
+            "right": {"kind": "window", "name": "avg_volume", "args": args},
+        }
+    )
+
+
+def test_평균거래량은_현재_봉을_뺀다():
+    """★ 현재 봉을 넣으면 자기 자신이 분모에 섞여 판정이 무뎌진다."""
+    # 직전 3봉이 100,100,100 → 평균 100. 현재 봉 400 은 평균에 안 들어간다.
+    history = vol_bars(["100", "100", "100", "400"])
+
+    assert evaluate(vol_cond(">", 3), ctx(history)) is True
+
+
+def test_구간이_모자라면_판정하지_않는다():
+    """★ 자바가 `sum / lookbackPeriod` 로 **고정 분모**를 쓴다.
+
+    앞부분에서 짧은 구간을 같은 분모로 나누면 평균이 실제보다 작게 나와
+    "거래량이 터졌다"가 거짓으로 참이 된다. 그래서 `None` 이다.
+    """
+    history = vol_bars(["100", "100", "400"])  # 직전 2봉뿐인데 period=5
+
+    assert evaluate(vol_cond(">", 5), ctx(history)) is False
+
+
+def test_배수를_주면_문턱이_올라간다():
+    """자바의 `minRatio`. 없으면 배수 1 이다."""
+    # 직전 3봉 평균 100. 현재 150.
+    history = vol_bars(["100", "100", "100", "150"])
+
+    assert evaluate(vol_cond(">=", 3), ctx(history)) is True  # 1.0배 = 100
+    assert evaluate(vol_cond(">=", 3, 1.5), ctx(history)) is True  # 1.5배 = 150
+    assert evaluate(vol_cond(">=", 3, 2.0), ctx(history)) is False  # 2.0배 = 200
+
+
+def test_배수는_고가_저가에도_붙는다():
+    """자바 `BreakoutEntryRule` 의 `breakoutConfirmPct` 를 이걸로 적는다."""
+    history = bars(["100", "100", "100", "101"])
+    tight = parse_condition(
+        {
+            "left": {"kind": "price", "name": "close"},
+            "op": ">",
+            "right": {"kind": "window", "name": "highest", "args": {"period": 3}},
+        }
+    )
+    strict = parse_condition(
+        {
+            "left": {"kind": "price", "name": "close"},
+            "op": ">",
+            "right": {"kind": "window", "name": "highest", "args": {"period": 3, "mult": 1.05}},
+        }
+    )
+
+    assert evaluate(tight, ctx(history)) is True
+    assert evaluate(strict, ctx(history)) is False, "5% 확인폭을 붙이면 이 돌파는 부족하다"
+
+
+def test_평균거래량은_기간_1도_받는다():
+    """자바 `VolumeFilter` 가 `lookbackPeriod >= 1` 이다. 저쪽 전략을 못 적으면 안 된다."""
+    operand = parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 1}})
+
+    assert operand.args["period"] == 1
+
+
+def test_고가_저가는_여전히_2_이상이다():
+    """직전 한 봉의 최고가는 돌파의 뜻이 없다 (자바도 2 이상)."""
+    with pytest.raises(StrategyError, match="2 이상"):
+        parse_operand({"kind": "window", "name": "highest", "args": {"period": 1}})
+
+
+@pytest.mark.parametrize("mult", [0, -1])
+def test_배수는_0보다_커야_한다(mult):
+    with pytest.raises(StrategyError, match="0보다 커야"):
+        parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 5, "mult": mult}})
+
+
+def test_오타난_인자를_거부한다():
+    """조용히 무시하면 사용자가 바꿨다고 믿는 값이 반영되지 않는다."""
+    with pytest.raises(StrategyError, match="모르는 인자"):
+        parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 5, "ratio": 1.5}})
+
+
+def test_평균거래량_워밍업은_기간_더하기_1():
+    operand = parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 20}})
+
+    assert operand_warmup(operand) == 21

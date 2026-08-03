@@ -93,10 +93,21 @@ _KINDS: frozenset[str] = frozenset(
 #:
 #: 정의는 자바 `Indicators.highest(bars, i - period, i)` 와 같다 (toExclusive = i).
 #: `highest` 는 `high` 의 최댓값, `lowest` 는 `low` 의 최솟값이다.
-_WINDOWS: frozenset[str] = frozenset({"highest", "lowest"})
+_WINDOWS: frozenset[str] = frozenset({"highest", "lowest", "avg_volume"})
 
-#: 구간 피연산자의 최소 기간. 1 이면 "직전 한 봉"이라 돌파의 뜻이 없다(자바도 2 이상).
+#: 구간 피연산자의 최소 기간. `highest`/`lowest` 는 1 이면 "직전 한 봉"이라 돌파의
+#: 뜻이 없다(자바도 2 이상). `avg_volume` 은 자바 `VolumeFilter` 가 1 을 허용하므로
+#: 거기에 맞춘다 — 저쪽에서 만든 전략을 여기서 못 적으면 안 된다.
 _MIN_WINDOW_PERIOD = 2
+_MIN_AVG_VOLUME_PERIOD = 1
+
+#: 구간 피연산자에 곱할 배수. 없으면 1 배다.
+#:
+#: 왜 조건식에 곱셈을 넣지 않고 피연산자의 인자로 두는가: `left <op> right` 에
+#: 산술을 허용하면 규칙이 작은 수식 언어가 되고, "왜 이 신호가 났나"를 사람이
+#: 추적하기 어려워진다. 배수는 자바가 실제로 쓰는 두 곳(거래량 `minRatio`,
+#: 돌파 확인 `breakoutConfirmPct`)에만 필요하므로 인자로 충분하다.
+_WINDOW_MULT = "mult"
 
 #: 피연산자 계열의 타입. **앞쪽에 `None` 이 올 수 있다** — 봉이 모자란 구간이다.
 #: 지표는 그 구간을 NaN 으로 채우고(`_at` 이 걸러낸다), 구간 항목은 `None` 을 쓴다.
@@ -118,7 +129,9 @@ class Operand:
     - `const` — `value` 를 그대로 쓴다
     - `talib` — `name` 이 TA-Lib 함수명(대문자). 다중 출력은 `MACD.macdsignal`
       처럼 성분을 고른다. **numpy 짝이 없어 TA-Lib 설치가 필요하다**
-    - `window` — `highest`/`lowest`. 현재 봉을 **제외한** 직전 N봉의 고·저
+    - `window` — `highest`/`lowest`/`avg_volume`. 현재 봉을 **제외한** 직전 N봉의
+      고가·저가·평균거래량. 선택 인자 `mult` 로 배수를 준다(자바의 거래량
+      `minRatio`, 돌파 확인폭에 해당)
     - `pattern` — 자바에서 옮긴 차트 패턴 20종. 성립하면 `±100`, 아니면 `0` 이므로
       `pattern(double_top) < 0` 처럼 `const 0` 과 비교해서 쓴다
     - `candle` — TA-Lib 캔들패턴 61종(`CDLENGULFING` 등). 출력 규약이 `pattern`
@@ -360,11 +373,23 @@ def parse_operand(
         period = window_args["period"]
         if not isinstance(period, int | float) or isinstance(period, bool):
             raise StrategyError(f"{name}.period 는 숫자여야 한다: {period!r}")
-        if int(period) != period or int(period) < _MIN_WINDOW_PERIOD:
-            raise StrategyError(
-                f"{name}.period 는 {_MIN_WINDOW_PERIOD} 이상의 정수여야 한다: {period!r}"
-            )
-        return Operand(kind="window", name=name, args={"period": int(period)})
+        least = _MIN_AVG_VOLUME_PERIOD if name == "avg_volume" else _MIN_WINDOW_PERIOD
+        if int(period) != period or int(period) < least:
+            raise StrategyError(f"{name}.period 는 {least} 이상의 정수여야 한다: {period!r}")
+        # `float` 로 선언한다 — `mult` 가 실수이기 때문이다. `period` 는 int 로
+        # 넣지만 int 는 float 자리에 들어간다.
+        window_operand_args: dict[str, float] = {"period": int(period)}
+        if _WINDOW_MULT in window_args:
+            mult = window_args[_WINDOW_MULT]
+            if not isinstance(mult, int | float) or isinstance(mult, bool):
+                raise StrategyError(f"{name}.mult 는 숫자여야 한다: {mult!r}")
+            if mult <= 0:
+                raise StrategyError(f"{name}.mult 는 0보다 커야 한다: {mult}")
+            window_operand_args[_WINDOW_MULT] = mult  # 캐스팅 없이 (D-007)
+        unknown = sorted(set(window_args) - {"period", _WINDOW_MULT})
+        if unknown:
+            raise StrategyError(f"{name}: 모르는 인자다(오타?) {unknown} (사용 가능: period, mult)")
+        return Operand(kind="window", name=name, args=window_operand_args)
 
     if kind == "price":
         if name not in _PRICES:
@@ -593,24 +618,42 @@ def spec_warmup(
 
 
 def _window_series(operand: Operand, ctx: StrategyContext) -> _Series:
-    """직전 N봉의 최고/최저 계열. **현재 봉은 빼고** 센다.
+    """직전 N봉의 최고/최저/평균거래량 계열. **현재 봉은 빼고** 센다.
 
-    자바 `Indicators.highest(bars, i - period, i)` 와 같은 구간이다. 값이 없는
-    앞부분(봉이 모자란 구간)은 `None` 이라 비교가 False 가 된다 — 워밍업이 이미
-    막지만, 계산 자체가 터지지는 않게 한다.
+    자바 `Indicators.highest(bars, i - period, i)` 및 `VolumeFilter` 의 루프
+    (`for j = i - lookbackPeriod; j < i`)와 같은 구간이다. 값이 없는 앞부분(봉이
+    모자란 구간)은 `None` 이라 비교가 False 가 된다 — 워밍업이 이미 막지만,
+    계산 자체가 터지지는 않게 한다.
 
-    가격에서 뽑으므로 `Decimal` 이다. float 로 바꾸지 않는다 (D-007).
+    가격·거래량에서 뽑으므로 `Decimal` 이다. float 로 바꾸지 않는다 (D-007).
+    `mult` 도 `Decimal` 로 올려서 곱한다 — `Decimal * float` 은 TypeError 다.
     """
     period = int(operand.args["period"])
-    highest = operand.name == "highest"
+    mult = Decimal(str(operand.args[_WINDOW_MULT])) if _WINDOW_MULT in operand.args else None
+    name = operand.name
     values: list[Decimal | None] = []
     for i in range(len(ctx.history)):
         window = ctx.history[max(0, i - period) : i]
-        if not window:
+        if name == "avg_volume":
+            # ★ 평균만 구간이 꽉 차야 한다. 자바 `VolumeFilter` 가 `sum / lookbackPeriod`
+            # 로 **고정 분모**를 쓰기 때문이다 — 앞부분에서 짧은 구간을 같은 분모로
+            # 나누면 평균이 실제보다 작게 나와 "거래량이 터졌다"가 거짓으로 참이 된다.
+            #
+            # `highest`/`lowest` 는 반대로 부분 구간을 그대로 쓴다. 자바의
+            # `Indicators.highest(bars, max(0, i - period), i)` 가 그렇고, 모자란
+            # 구간을 막는 것은 워밍업의 일이다 (자바도 규칙 쪽 `i < minBars` 가드다).
+            if len(window) < period:
+                values.append(None)
+                continue
+            picked = sum((b.volume for b in window), Decimal(0)) / period
+        elif not window:
             values.append(None)
             continue
-        picked = max(b.high for b in window) if highest else min(b.low for b in window)
-        values.append(picked)
+        elif name == "highest":
+            picked = max(b.high for b in window)
+        else:  # lowest
+            picked = min(b.low for b in window)
+        values.append(picked if mult is None else picked * mult)
     return values
 
 
@@ -915,7 +958,8 @@ def available_indicators() -> dict[str, list[str]]:
         "operators": sorted(_OPERATORS),
         # 구간 항목 — 현재 봉을 제외한 직전 N봉의 최고/최저. 돌파 전략의 재료다.
         "windows": sorted(_WINDOWS),
-        "window_args": {name: ["period"] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
+        # `mult` 는 선택 인자다 — 없으면 1 배. 거래량 배수·돌파 확인폭을 여기로 준다.
+        "window_args": {name: ["period", _WINDOW_MULT] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
     }
 
 
