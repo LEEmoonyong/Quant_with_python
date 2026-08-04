@@ -49,6 +49,13 @@ DEFAULT_GROUP_DIR = Path("config/groups")
 #: 프리셋과 같은 규칙 — 파일명이 되므로 엄격히 제한한다.
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
+#: 인정하는 검증 기록의 출처. **자바뿐이다** (D-019).
+#:
+#: 파이썬 백테스트를 없앴으므로 `service.import_backtest` 가 유일한 기록 생성
+#: 경로이고, 그것은 항상 이 값을 쓴다. 출처가 다르거나 없으면 없앤 엔진에서
+#: 나온 기록이다 — 믿지 않기로 한 근거로 자동매매를 돌릴 수는 없다.
+_VALID_BACKTEST_SOURCE = "java"
+
 #: 그룹이 쓸 수 있는 주문 유형. **시장가는 KIS 가 제공하지 않는다** (KIS_NOTES §12):
 #: 미국 주식 매수에 일반 시장가 코드가 없고 모의투자는 매수·매도 모두 지정가만이다.
 #: `MARKETABLE_LIMIT` 이 그 대체재로, 즉시 체결을 노리는 지정가다 (§3-6).
@@ -701,8 +708,24 @@ def check_runnable(
             preset = load_preset(name, preset_dir)  # 없으면 ConfigError
             if preset.backtest is None:
                 raise ConfigError(
-                    f"검증되지 않은 전략이다: {name}. 백테스트를 통과한 프리셋만 "
-                    "자동매매에 넣을 수 있다"
+                    f"검증되지 않은 전략이다: {name}. 검증 기록이 있는 프리셋만 "
+                    "자동매매에 넣을 수 있다 — 전략 검증 탭에서 자바 결과를 가져올 것"
+                )
+            # ★ 검증 기록의 **출처**를 본다 (D-019).
+            #
+            # 파이썬 백테스트는 없앴다. 그런데 그 엔진이 남긴 기록은 프리셋 파일에
+            # 그대로 남아 있고, `backtest is None` 만 보면 **없앤 엔진의 성적으로
+            # 게이트를 통과한다.** 믿지 않기로 한 근거로 자동매매를 돌리는 셈이다.
+            #
+            # 새 기록은 `service.import_backtest` 만 만들고 항상 `source: "java"` 다.
+            # 그러니 출처가 없다는 것은 곧 "없앤 엔진에서 나왔다"는 뜻이다.
+            source = str(preset.backtest.get("source", "")).strip()
+            if source != _VALID_BACKTEST_SOURCE:
+                raise ConfigError(
+                    f"{name}: 검증 기록의 출처가 '{source or '(없음)'}' 이다. "
+                    f"'{_VALID_BACKTEST_SOURCE}' 만 인정한다 — 파이썬 백테스트는 "
+                    "없앴고(D-019) 그 시절 기록은 근거가 되지 않는다. "
+                    "자바에서 다시 검증해 전략 검증 탭으로 가져올 것"
                 )
             if preset.timeframe != ticker.timeframe:
                 raise ConfigError(

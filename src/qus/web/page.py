@@ -508,7 +508,12 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
 function presetOptions(presets) {
   return presets.map(p => {
     const tf = p.timeframe ? ` · ${p.timeframe}` : "";
-    const mark = p.validated ? "" : " — 미검증(시작 불가)";
+    // ★ 게이트 5 는 **출처가 java 인 기록만** 인정한다 (D-019). 없앤 파이썬
+    // 엔진의 기록으로 "검증됨"이라고 보여 주면 시작 버튼에서야 막힌다.
+    const src = p.backtest && p.backtest.source;
+    const mark = !p.validated ? " — 미검증(시작 불가)"
+      : src === "java" ? ""
+      : " — 출처 없음(시작 불가, 자바에서 다시 검증할 것)";
     return `<option value="${esc(p.name)}">` +
       `${esc((p.label || p.name) + tf + mark)}</option>`;
   }).join("");
@@ -667,7 +672,12 @@ async function loadTradeTab(env) {
     ? table(presets, [
         {label: "ID", key: "name"}, {label: "이름", key: "label"},
         {label: "TF", key: "timeframe"},
-        {label: "검증", get: p => p.validated ? "OK" : "미검증 — 그룹에 못 넣음"},
+        {label: "검증", get: p => {
+          if (!p.validated) return "미검증 — 그룹에 못 넣음";
+          const src = p.backtest && p.backtest.source;
+          return src === "java" ? "자바 검증됨"
+            : "출처 없음 — 그룹에 못 넣음 (자바에서 다시 검증할 것)";
+        }},
         {label: "수익률", num: true,
          get: p => p.backtest ? p.backtest.total_return_pct + "%" : "—"},
         {label: "규칙", get: p => describeRules(p.rules)}])
@@ -1617,8 +1627,9 @@ async function loadBacktest() {
   const presets = await api("/api/presets");
   $("imp-preset").innerHTML = presets.length
     ? presets.map(p => {
-        const src = p.backtest ? (p.backtest.source === "java" ? " · 자바 검증됨"
-          : " · 검증됨") : " · 미검증";
+        const src = !p.backtest ? " · 미검증"
+          : p.backtest.source === "java" ? " · 자바 검증됨"
+          : " · 출처 없음(시작 불가)";
         return `<option value="${esc(p.name)}">${esc(p.label || p.name)}` +
           ` (${esc(p.timeframe)})${src}</option>`;
       }).join("")

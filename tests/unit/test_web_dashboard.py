@@ -1236,12 +1236,29 @@ def test_전략_목록_옵션이_실제로_만들어진다():
     """
     html = _run_helpers(
         "presetOptions(["
-        '{name: "rsi-dip", label: "RSI 눌림목 매수", timeframe: "1d", validated: true},'
+        '{name: "rsi-dip", label: "RSI 눌림목 매수", timeframe: "1d", validated: true,'
+        ' backtest: {source: "java"}},'
         '{name: "cc", label: "CCC", timeframe: "5m", validated: false}])'
     )
     assert isinstance(html, str)
     assert '<option value="rsi-dip">RSI 눌림목 매수 · 1d</option>' in html
     assert '<option value="cc">CCC · 5m — 미검증(시작 불가)</option>' in html
+
+
+def test_출처_없는_검증은_시작_불가라고_적는다():
+    """★ 게이트 5 가 막을 것을 목록에서 미리 알려 준다.
+
+    없앤 파이썬 엔진의 기록으로 "검증됨"이라고 보여 주면, 사용자가 그룹에 넣고
+    시작 버튼을 눌러서야 막힌다.
+    """
+    html = _run_helpers(
+        "presetOptions(["
+        '{name: "old", label: "옛 전략", timeframe: "1d", validated: true,'
+        " backtest: {fills: 10}}])"
+    )
+
+    assert "출처 없음(시작 불가" in html
+    assert "자바에서 다시 검증" in html
 
 
 def test_전략이_없으면_옵션도_비어_있다():

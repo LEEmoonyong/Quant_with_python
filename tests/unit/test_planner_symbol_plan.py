@@ -258,7 +258,8 @@ def test_그룹_경로가_args_에_티커_설정을_실어_준다(tmp_path, monk
             cash=D("100000"),
             stop_pct=D("0.05"),
             created_at=TS,
-            backtest={"digest": "abc"},
+            # 게이트 5 는 출처가 java 인 기록만 인정한다 (D-019).
+            backtest={"source": "java", "digest": "abc"},
         ),
         tmp_path / "config" / "strategies",
     )

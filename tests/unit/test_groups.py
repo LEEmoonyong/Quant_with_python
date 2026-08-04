@@ -63,7 +63,9 @@ def make_preset(tmp_path: Path, name: str = "p1", *, validated: bool = True, tf:
         cash=D("100000"),
         stop_pct=D("0.05"),
         created_at=NOW,
-        backtest={"digest": "abc123", "fills": 10} if validated else None,
+        # ★ `source: "java"` 가 없으면 게이트 5가 막는다 — 없앤 파이썬 엔진의
+        # 기록으로 자동매매가 돌면 안 된다 (D-019).
+        backtest=({"source": "java", "fills": 10} if validated else None),
     )
     save_preset(preset, tmp_path / "presets")
     return preset
@@ -501,7 +503,7 @@ def make_talib_preset(tmp_path: Path, name: str = "p1") -> Preset:
         cash=D("100000"),
         stop_pct=D("0.05"),
         created_at=NOW,
-        backtest={"digest": "abc123", "fills": 10},
+        backtest={"source": "java", "fills": 10},
     )
     save_preset(preset, tmp_path / "presets")
     return preset
@@ -595,3 +597,59 @@ def test_하루짜리_그룹은_하루도_매수하지_못한다(tmp_path: Path)
     summary = run_check(tmp_path, g=g)
 
     assert summary["entry_open"] == [], "종료일에는 새 진입이 막힌다"
+
+
+# ======================================================================
+# ★ 게이트 5 — 검증 기록의 **출처**를 본다 (D-019)
+# ======================================================================
+# 파이썬 백테스트는 없앴다. 그런데 그 엔진이 남긴 기록은 프리셋 파일에 그대로
+# 남아 있었고, `backtest is None` 만 보던 게이트는 **그 성적으로 통과시켰다.**
+# 믿지 않기로 한 근거로 자동매매를 돌리는 셈이다.
+#
+# 실측(2026-08-04): 기존 프리셋 5개가 전부 출처 없이 "검증됨"이었고, 그중 둘은
+# **체결 0건**이었다. 그룹 `jj` 가 그 프리셋으로 게이트를 통과하고 있었다.
+
+
+def with_source(tmp_path: Path, backtest: dict | None) -> None:
+    """검증 기록만 바꾼 프리셋을 저장한다. 나머지는 `make_preset` 과 같다."""
+    preset = Preset(
+        name="p1",
+        label="전략 p1",
+        rules={"entry": [], "exit": []},
+        timeframe="1d",
+        symbols=("AAPL",),
+        cash=D("100000"),
+        stop_pct=D("0.05"),
+        created_at=NOW,
+        backtest=backtest,
+    )
+    save_preset(preset, tmp_path / "presets")
+
+
+def test_출처가_java_면_통과한다(tmp_path: Path):
+    with_source(tmp_path, {"source": "java", "fills": 10})
+
+    assert run_check(tmp_path)["presets"][0]["name"] == "p1"
+
+
+def test_출처가_없으면_거부한다(tmp_path: Path):
+    """★ 없앤 파이썬 엔진이 남긴 기록이다. 그 성적으로 자동매매를 돌릴 수 없다."""
+    with_source(tmp_path, {"fills": 10, "digest": "abc"})
+
+    with pytest.raises(ConfigError, match=r"출처가 '\(없음\)'"):
+        run_check(tmp_path)
+
+
+def test_출처가_다르면_거부한다(tmp_path: Path):
+    with_source(tmp_path, {"source": "python", "fills": 10})
+
+    with pytest.raises(ConfigError, match="출처가 'python'"):
+        run_check(tmp_path)
+
+
+def test_거부_메시지가_할_일을_알려준다(tmp_path: Path):
+    """막기만 하고 방법을 안 알려주면 사용자가 막힌다."""
+    with_source(tmp_path, {"fills": 10})
+
+    with pytest.raises(ConfigError, match="자바에서 다시 검증"):
+        run_check(tmp_path)

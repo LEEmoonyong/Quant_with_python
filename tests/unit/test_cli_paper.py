@@ -185,7 +185,8 @@ def test_TF_가_섞인_그룹은_봉_소스가_두_개다(tmp_path: Path, settin
                 cash=Decimal("100000"),
                 stop_pct=Decimal("0.05"),
                 created_at=now,
-                backtest={"digest": "abc"},
+                # 게이트 5 는 출처가 java 인 기록만 인정한다 (D-019).
+                backtest={"source": "java", "digest": "abc"},
             ),
             tmp_path / "config" / "strategies",
         )

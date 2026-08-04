@@ -395,7 +395,8 @@ def put_preset(tmp_path: Path, name: str = "p1", tf: str = "1d") -> None:
             cash=D("100000"),
             stop_pct=D("0.05"),
             created_at=NOW,
-            backtest={"digest": "abc"},
+            # 게이트 5 는 출처가 java 인 기록만 인정한다 (D-019).
+            backtest={"source": "java", "digest": "abc"},
         ),
         tmp_path / "presets",
     )
