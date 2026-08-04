@@ -255,3 +255,192 @@ def test_파이썬_기록은_파이썬으로_덮을_수_있다(tmp_path: Path):
     service.record_backtest("j1", {**result, "fills": 20}, directory=tmp_path, now=NOW)
 
     assert load("j1", tmp_path).backtest["fills"] == 20
+
+
+# ======================================================================
+# ★ 자바 규칙 대조 — 옮겨 적기가 틀리면 여기서 걸린다
+# ======================================================================
+# 이 워크플로를 고른 이유가 "자바에서 본 것과 다른 것을 실행하지 않기 위해서"인데,
+# 정작 그 한 지점만 검사가 없었다 (실측 2026-08-04):
+#
+#   자바에서 본 전략   RSI(14) < 30
+#   파이썬에 적은 것   RSI(14) < 70   ← 오타
+#   가져오기           validated=True, source=java
+#   게이트 5           통과
+#
+# 사람이 손으로 옮기는 구조라 오타는 **반드시** 난다. 임계값 하나가 뒤집히면
+# 정반대 전략이 되고 화면에는 "자바 검증됨 · 수익률 35.2%" 라고 뜬다.
+
+
+def rsi_rules(threshold: float, period: int = 14) -> dict:
+    return {
+        "entry": [
+            {
+                "left": {"kind": "indicator", "name": "rsi", "args": {"period": period}},
+                "op": "<",
+                "right": {"kind": "const", "value": threshold},
+            }
+        ],
+        "exit": [],
+    }
+
+
+def preset_with_rules(directory, rules: dict, name: str = "mine") -> None:
+    service.create_preset(
+        {"name": name, "timeframe": "1d", "stop_pct": "0.05", "rules": rules},
+        directory=directory,
+        now=NOW,
+    )
+
+
+JAVA_RESULT = {
+    "symbol": "AAPL",
+    "bars": 500,
+    "fills": 40,
+    "total_return_pct": "35.2",
+    "max_drawdown_pct": "12.0",
+}
+
+
+def test_규칙이_같으면_대조됨으로_기록된다(tmp_path):
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    out = service.import_backtest(
+        "mine", {**JAVA_RESULT, "rules": rsi_rules(30)}, directory=tmp_path, now=NOW
+    )
+
+    assert out["rules_matched"] is True
+    assert out["backtest"]["rules_matched"] is True
+
+
+def test_임계값이_다르면_거부한다(tmp_path):
+    """★ 30 과 70 은 정반대 전략이다. 이걸 놓치면 워크플로가 무의미하다."""
+    preset_with_rules(tmp_path, rsi_rules(70))  # 오타
+
+    with pytest.raises(ConfigError, match="자바 규칙과 이 전략의 규칙이 다르다"):
+        service.import_backtest(
+            "mine", {**JAVA_RESULT, "rules": rsi_rules(30)}, directory=tmp_path, now=NOW
+        )
+
+
+def test_거부_메시지가_양쪽_규칙을_보여준다(tmp_path):
+    """어디가 다른지 안 보이면 사용자가 찾을 수 없다."""
+    preset_with_rules(tmp_path, rsi_rules(70))
+
+    with pytest.raises(ConfigError) as exc:
+        service.import_backtest(
+            "mine", {**JAVA_RESULT, "rules": rsi_rules(30)}, directory=tmp_path, now=NOW
+        )
+
+    assert "< 70" in str(exc.value), "파이썬 쪽 규칙"
+    assert "< 30" in str(exc.value), "자바 쪽 규칙"
+
+
+def test_기간이_다르면_거부한다(tmp_path):
+    preset_with_rules(tmp_path, rsi_rules(30, period=14))
+
+    with pytest.raises(ConfigError, match="규칙이 다르다"):
+        service.import_backtest(
+            "mine",
+            {**JAVA_RESULT, "rules": rsi_rules(30, period=21)},
+            directory=tmp_path,
+            now=NOW,
+        )
+
+
+# -- 표기가 달라도 같은 규칙이면 통과해야 한다 --------------------------
+def test_기본값을_명시해도_같은_규칙이다(tmp_path):
+    """`offset: 0` 이 있고 없고는 같은 규칙이다. dict 를 직접 비교하면 여기서 갈린다."""
+    preset_with_rules(tmp_path, rsi_rules(30))
+    verbose = rsi_rules(30)
+    verbose["entry"][0]["left"]["offset"] = 0
+    verbose["entry"][0]["left"]["mult"] = 1
+
+    out = service.import_backtest(
+        "mine", {**JAVA_RESULT, "rules": verbose}, directory=tmp_path, now=NOW
+    )
+
+    assert out["rules_matched"] is True
+
+
+def test_정수와_실수는_같은_값이다(tmp_path):
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    out = service.import_backtest(
+        "mine", {**JAVA_RESULT, "rules": rsi_rules(30.0)}, directory=tmp_path, now=NOW
+    )
+
+    assert out["rules_matched"] is True
+
+
+def test_JSON_문자열로_보내도_된다(tmp_path):
+    """자바가 문자열로 뱉을 수 있다. 화면의 textarea 도 문자열을 준다."""
+    import json as _json
+
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    out = service.import_backtest(
+        "mine",
+        {**JAVA_RESULT, "rules": _json.dumps(rsi_rules(30))},
+        directory=tmp_path,
+        now=NOW,
+    )
+
+    assert out["rules_matched"] is True
+
+
+# -- 안 보내는 경우 -----------------------------------------------------
+def test_규칙을_안_보내면_대조_안_됨으로_기록된다(tmp_path):
+    """★ 자바 쪽에 내보내기가 아직 없을 수 있다. 없는 것을 필수로 만들면
+    지금 있는 흐름이 통째로 막힌다 — 대신 기록에 남겨 화면이 표시한다."""
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    out = service.import_backtest("mine", JAVA_RESULT, directory=tmp_path, now=NOW)
+
+    assert out["rules_matched"] is False
+    assert out["backtest"]["rules_matched"] is False
+    assert out["validated"] is True, "대조를 안 했다고 검증까지 막지는 않는다"
+
+
+def test_빈_문자열도_대조_안_함이다(tmp_path):
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    out = service.import_backtest(
+        "mine", {**JAVA_RESULT, "rules": "   "}, directory=tmp_path, now=NOW
+    )
+
+    assert out["rules_matched"] is False
+
+
+# -- 잘못된 입력 --------------------------------------------------------
+def test_JSON_이_아니면_거부한다(tmp_path):
+    preset_with_rules(tmp_path, rsi_rules(30))
+
+    with pytest.raises(ConfigError, match="JSON 이 아니다"):
+        service.import_backtest(
+            "mine", {**JAVA_RESULT, "rules": "{not json"}, directory=tmp_path, now=NOW
+        )
+
+
+def test_파이썬이_표현할_수_없는_규칙은_거부한다(tmp_path):
+    """★ 덤으로 얻는 것 — 자바가 보낸 규칙도 유효해야 한다."""
+    preset_with_rules(tmp_path, rsi_rules(30))
+    bogus = {
+        "entry": [
+            {
+                "left": {"kind": "indicator", "name": "없는지표", "args": {"period": 14}},
+                "op": "<",
+                "right": {"kind": "const", "value": 30},
+            }
+        ],
+        "exit": [],
+    }
+
+    # 규칙 파싱이 내는 예외는  다. 둘 다  라 HTTP 계층은
+    # 같게 다루지만, 테스트는 실제 타입을 적는다.
+    from qus.core.errors import StrategyError
+
+    with pytest.raises(StrategyError, match="모르는 지표"):
+        service.import_backtest(
+            "mine", {**JAVA_RESULT, "rules": bogus}, directory=tmp_path, now=NOW
+        )

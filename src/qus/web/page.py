@@ -291,10 +291,21 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     <label>메모 <input id="imp-note" size="28" placeholder="자바 워크포워드 통과 등"></label>
     <button type="submit">가져오기</button>
     <span id="imp-status"></span>
+    <div style="margin-top:6px">
+      <label style="display:block">자바 규칙 JSON (선택이지만 <b>강력히 권장</b>)
+        <textarea id="imp-rules" rows="4" style="width:100%;font-family:monospace"
+          placeholder='자바의 "파이썬용 규칙 복사" 결과를 붙여넣는다'
+          ></textarea></label>
+    </div>
   </form>
   <div class="sub">★ <b>MDD 와 수익률은 화면에 보이는 퍼센트 그대로</b> 적는다
     (-8.5%면 <code>-8.5</code>). 체결이 0이거나 MDD 가 -100% 이하면 거부된다 —
     손으로 옮겨 적는 값이라 오타 하나가 검증을 통과시킨다.</div>
+  <div class="sub">★★ <b>규칙 JSON 을 붙여넣으면 이 전략의 규칙과 대조한다.</b>
+    다르면 거부된다 — 자바에서 <code>RSI &lt; 30</code> 을 보고 여기에
+    <code>RSI &lt; 70</code> 으로 잘못 적어도, 붙여넣지 않으면 아무도 모른다.
+    이 워크플로가 막으려던 것이 바로 그것이다. 비워 두면 통과하지만
+    <b>"규칙 대조 안 됨"</b> 으로 기록된다.</div>
 </section>
 
 <section id="data">
@@ -675,8 +686,9 @@ async function loadTradeTab(env) {
         {label: "검증", get: p => {
           if (!p.validated) return "미검증 — 그룹에 못 넣음";
           const src = p.backtest && p.backtest.source;
-          return src === "java" ? "자바 검증됨"
-            : "출처 없음 — 그룹에 못 넣음 (자바에서 다시 검증할 것)";
+          if (src !== "java") return "출처 없음 — 그룹에 못 넣음 (자바에서 다시 검증할 것)";
+          return p.backtest.rules_matched ? "자바 검증됨 · 규칙 대조됨"
+            : "자바 검증됨 · 규칙 대조 안 됨";
         }},
         {label: "수익률", num: true,
          get: p => p.backtest ? p.backtest.total_return_pct + "%" : "—"},
@@ -1751,9 +1763,14 @@ $("imp-form").onsubmit = async (e) => {
         total_return_pct: val("imp-ret"), max_drawdown_pct: val("imp-mdd"),
         win_rate_pct: val("imp-win"), sharpe: val("imp-sharpe"),
         start: val("imp-start"), end: val("imp-end"), note: val("imp-note"),
+        // 빈 문자열이면 서버가 "대조 안 함"으로 처리한다.
+        rules: val("imp-rules"),
       })});
+    const matched = r.rules_matched
+      ? '<span class="ok">규칙 대조됨</span>'
+      : '<span class="warn">규칙 대조 안 됨 — 옮겨 적기가 맞는지 아무도 확인하지 않았다</span>';
     st.innerHTML = ` <span class="ok">${esc(r.preset)} 검증됨 (출처 ${esc(r.source)})` +
-      ` — 자동매매에 넣을 수 있다</span>`;
+      ` — 자동매매에 넣을 수 있다</span> · ${matched}`;
     loadBacktest();
   } catch (err) {
     st.innerHTML = ` <span class="err">${esc(err.message)}</span>`;

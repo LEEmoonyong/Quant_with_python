@@ -1176,6 +1176,9 @@ def import_backtest(
     if not symbol:
         raise ConfigError("symbol 은 필수다 — 무엇으로 검증했는지 모르는 기록은 인정하지 않는다")
 
+    # ★ 자바 규칙과 대조한다 (아래 `_match_rules`). 옮겨 적기가 틀리면 여기서 걸린다.
+    matched = _match_rules(preset, body.get("rules"))
+
     bars = int(_num(body.get("bars"), "bars"))
     fills = int(_num(body.get("fills"), "fills"))
     _reject_worthless_backtest(bars, fills)
@@ -1192,6 +1195,9 @@ def import_backtest(
     record: dict[str, Any] = {
         # ★ 출처. 이 숫자가 우리 엔진에서 나온 것이 아님을 나중에도 알아야 한다.
         "source": "java",
+        # 자바 규칙과 대조했는가. **False 면 옮겨 적기가 맞는지 아무도 확인하지
+        # 않았다는 뜻**이다 — 화면이 그렇게 표시한다.
+        "rules_matched": matched,
         "symbol": symbol,
         "bars": bars,
         "fills": fills,
@@ -1209,8 +1215,75 @@ def import_backtest(
         record["note"] = str(body["note"]).strip()
 
     save(replace(preset, symbols=(symbol,), backtest=record), directory)
-    log.warning("preset validated from java result", name=name, symbol=symbol, fills=fills)
-    return {"preset": name, "validated": True, "source": "java", "backtest": record}
+    log.warning(
+        "preset validated from java result",
+        name=name,
+        symbol=symbol,
+        fills=fills,
+        rules_matched=matched,
+    )
+    return {
+        "preset": name,
+        "validated": True,
+        "source": "java",
+        "rules_matched": matched,
+        "backtest": record,
+    }
+
+
+def _match_rules(preset: object, raw: object) -> bool:
+    """자바가 보낸 규칙이 이 프리셋의 규칙과 **같은지** 확인한다.
+
+    ## 왜 필요한가 (실측 2026-08-04)
+
+    이 워크플로를 고른 이유가 "자바에서 본 것과 다른 것을 실행하지 않기 위해서"인데,
+    정작 그 한 지점만 검사가 없었다. 자바에서 `RSI < 30` 을 보고 파이썬에 `RSI < 70`
+    으로 잘못 적어도 자바 성적이 그대로 붙고 게이트 5를 통과했다. 사람이 손으로
+    옮기는 구조라 오타는 **반드시** 난다.
+
+    ## 표기가 달라도 같은 규칙이면 통과해야 한다
+
+    `"cci"` 와 `"CCI"`, `offset: 0` 이 있고 없고, `30` 과 `30.0` 은 같은 규칙이다.
+    그래서 dict 를 직접 비교하지 않고 **양쪽을 같은 파서에 통과시켜** `RuleSpec`
+    으로 만든 뒤 비교한다. `Operand` 가 frozen dataclass 라 `==` 가 정확하고,
+    파싱이 대소문자·기본값·타입을 한 곳에서 정규화한다.
+
+    덤으로 **자바가 보낸 규칙도 유효해야 한다** — 파이썬이 표현할 수 없는 것을
+    보내면 그 자리에서 걸린다.
+
+    ## 안 보내면 거부하지 않는다
+
+    자바 쪽에 내보내기가 아직 없을 수 있다. 그때는 `False` 를 돌려주고 기록에
+    남긴다 — 화면이 "규칙 대조 안 됨"으로 표시한다. 없는 것을 필수로 만들면
+    지금 있는 흐름이 통째로 막힌다.
+    """
+    from qus.core.strategy.rules import parse_rules
+
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return False
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError as exc:
+            raise ConfigError(f"자바 규칙이 JSON 이 아니다: {exc}") from None
+    if not isinstance(raw, Mapping):
+        raise ConfigError("자바 규칙은 {'entry': [...], 'exit': [...]} 객체여야 한다")
+
+    kw = {
+        "talib": optional_talib(),
+        "patterns": _chart_patterns(),
+        "candles": _optional_candles(),
+    }
+    theirs = parse_rules(raw, **kw)  # type: ignore[arg-type]
+    ours = parse_rules(preset.rules, **kw)  # type: ignore[attr-defined,arg-type]
+    if theirs == ours:
+        return True
+
+    raise ConfigError(
+        "자바 규칙과 이 전략의 규칙이 다르다. 옮겨 적기가 틀렸거나 자바에서 "
+        "다른 전략을 복사한 것이다. "
+        f"[파이썬] {ours.describe()} / [자바] {theirs.describe()}"
+    )
 
 
 def record_backtest(

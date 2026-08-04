@@ -24,6 +24,7 @@
 | `docs/PHASE4_HANDOFF.md` | **Phase 4 를 시작할 때 반드시.** 물어볼 KIS 스펙 목록·진행 순서·멈춤 지점 |
 | `docs/JAVA_RULE_PARITY.md` | **자바에서 고른 전략을 옮겨 적을 때.** 규칙별 파이썬 표현과 못 옮기는 것 |
 | `docs/JAVA_TTM_FIX_TASK.md` | 자바 PER 결함을 고칠 때 붙여넣을 프롬프트 |
+| `docs/JAVA_RULE_EXPORT_TASK.md` | 자바에 "파이썬용 규칙 복사"를 만들 때 붙여넣을 프롬프트 |
 | `.env.example` | 환경변수 키 이름 확인 |
 
 ## 2. 절대 규칙 (위반 시 되돌릴 것)
