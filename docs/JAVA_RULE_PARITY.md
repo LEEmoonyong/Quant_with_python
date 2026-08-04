@@ -18,7 +18,7 @@
 | 차트 패턴 | 20 | ✅ 전부 |
 | 지표 조합 규칙 | 39 묶음 | ✅ 전부 |
 | 재무 (PER·EPS) | 2 | ✅ 자바와 값 일치 (2026-08-03 양쪽 수정 완료) |
-| **표현 불가** | **4** | ❌ 아래 참고 |
+| **표현 불가** | **0** | ✅ `offset` 으로 전부 닫혔다 |
 
 ## 자바가 쓰는 표현 방식과의 차이
 
@@ -132,41 +132,38 @@
 
 ---
 
-## ❌ 옮길 수 없는 것 4개
+## ★ `offset`·`mult` — 못 옮기던 4개가 이것으로 닫혔다
 
-### 1. `INSIDE_BAR_BREAKOUT`
+못 옮기던 것들의 공통점은 **개별 과거 봉을 가리킬 방법이 없다**는 것이었다.
+피연산자에 두 속성을 더해서 전부 풀린다:
 
-```java
-insideBar = prev.high < prev2.high && prev.low > prev2.low;
-breakout  = curr.close > prev2.high;
+- `offset` — **N봉 전의 값**을 쓴다 (0 이면 현재 봉)
+- `mult` — 계열에 곱할 배수 (1 이면 그대로)
+
+**`args` 가 아니라 피연산자 최상위 키다.** `args` 는 종류마다 이름이 정해져 있고
+모르는 키를 거부하므로, 공통 속성을 거기 섞으면 종류마다 예외를 뚫어야 한다.
+
+```json
+{"kind": "indicator", "name": "atr", "args": {"period": 14},
+ "offset": 10, "mult": 1.5}
 ```
 
-**직전 1봉과 2봉을 각각** 참조해야 한다. 파이썬 `window` 는 "직전 N봉의 최고/최저"
-라 개별 봉을 가리킬 수 없고, 최소 기간도 2다.
+| 자바 | 파이썬 |
+|---|---|
+| `INSIDE_BAR_BREAKOUT` | `high[-1] < high[-2]` AND `low[-1] > low[-2]` AND `close > high[-2]` |
+| `HIGHER_HIGH_BREAKOUT` | `highest(N) > highest(N)[-N]` AND `close > highest(N)` |
+| `OBV_RISING` (`OBV_DELTA > 0`) | `OBV > OBV[-5]` |
+| `BOLLINGER_SQUEEZE_BREAKOUT` · `ATR_EXPANSION_BREAKOUT` (`ATR_RATIO > r`) | `atr(14) > atr(14)[-10] × r` |
 
-### 2. `HIGHER_HIGH_BREAKOUT`
+**뺄셈·나눗셈을 조건식에 넣지 않고 전부 부등호로 표현된다.** `a - b > 0` 은
+`a > b` 이고, `a / b > r` 은 (b > 0 일 때) `a > b × r` 이다.
 
-```java
-high1 = highest(i - N,     i);
-high2 = highest(i - 2N, i - N);
-if (high1 <= high2) HOLD;      // 고점이 높아지고 있는가
-return close > high1;
-```
+### 제약
 
-**서로 다른 오프셋의 구간 두 개**를 비교한다. 파이썬 `window` 는 항상 현재
-봉에서 역산하므로 `[i-2N, i-N]` 구간을 가리킬 수 없다.
-
-### 3. `OBV_RISING`
-
-자바는 `OBV_DELTA > 0` — **OBV 의 변화량**이다. 파이썬은 `talib:OBV` 로 OBV 자체는
-낼 수 있지만 그 변화량을 만들 방법이 없다 (`talib:ROC` 는 입력이 `close` 고정).
-
-### 4. `BOLLINGER_SQUEEZE_BREAKOUT` · `ATR_EXPANSION_BREAKOUT`
-
-둘 다 `ATR_RATIO > expansionRatio` — **현재 ATR / 과거 ATR 비율**이다. 파이썬에는
-두 지표의 비율을 만들 연산자가 없다(조건식에 산술을 넣지 않는 설계).
-
-> `PER`·`EPS` 는 여기서 빠졌다 — 아래 "재무 지표" 절로 옮겼다.
+- `offset` 은 **0 이상의 정수**다. 음수는 미래 봉을 가리키는 셈이라 거부한다
+- `offset` 만큼 **워밍업이 늘어난다** — 없는 값으로 신호를 내면 안 된다
+- `mult` 은 `pattern`·`candle`·`const` 에 쓸 수 없다. 패턴은 `±100` 이라 배수가
+  뜻이 없고, 상수는 값을 직접 고치면 된다
 
 ---
 

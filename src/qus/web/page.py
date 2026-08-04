@@ -1285,7 +1285,13 @@ function operandFields(side) {
     <input data-f="${side}-const" size="6" value="${right ? 30 : 0}"
       style="display:${right ? "" : "none"}">
     <select data-f="${side}-taout" style="display:none"></select>
-    <span data-f="${side}-args"></span>`;
+    <span data-f="${side}-args"></span>
+    <span data-f="${side}-shared" style="display:none">
+      <label title="N봉 전의 값을 쓴다. 0 이면 현재 봉.">
+        ←<input data-f="${side}-offset" size="2" value="0"></label>
+      <label title="계열에 곱할 배수. 1 이면 그대로.">
+        ×<input data-f="${side}-mult" size="4" value="1"></label>
+    </span>`;
 }
 
 function indicatorOptions() {
@@ -1424,8 +1430,16 @@ function wireCondRow(row) {
       else if (kind === "fundamental") { taOutSel.style.display = "none"; argsBox.innerHTML = ""; }
       else renderIndicatorArgs(name);
     };
+    const sharedBox = row.querySelector(`[data-f="${side}-shared"]`);
     const sync = () => {
       const k = kindSel.value;
+      // `offset`(N봉 전)·`mult`(배수)는 상수를 뺀 모든 종류가 받는다.
+      // 패턴류는 ±100 이라 배수가 뜻이 없으므로 배수 칸만 감춘다.
+      const [pickKind] = splitPick(indSel.value);
+      sharedBox.style.display = k === "const" ? "none" : "";
+      const multBox = sharedBox.querySelector(`[data-f="${side}-mult"]`).parentElement;
+      const isPat = k === "indicator" && (pickKind === "pattern" || pickKind === "candle");
+      multBox.style.display = isPat ? "none" : "";
       indSel.style.display = k === "indicator" ? "" : "none";
       argsBox.style.display = k === "indicator" ? "" : "none";
       priceSel.style.display = k === "price" ? "" : "none";
@@ -1446,12 +1460,25 @@ function splitPick(value) {
   return at < 0 ? ["indicator", value] : [value.slice(0, at), value.slice(at + 1)];
 }
 
+// `offset`·`mult` 는 상수를 뺀 모든 피연산자에 붙는다. 기본값이면 싣지 않는다 —
+// 프리셋 YAML 에 `offset: 0` 이 잔뜩 쌓이면 읽기 어려워진다.
+function withShared(row, side, operand) {
+  const off = Number(row.querySelector(`[data-f="${side}-offset"]`).value || 0);
+  const mul = Number(row.querySelector(`[data-f="${side}-mult"]`).value || 1);
+  if (off) operand.offset = off;
+  if (mul && mul !== 1 && operand.kind !== "pattern" && operand.kind !== "candle") {
+    operand.mult = mul;
+  }
+  return operand;
+}
+
 function readOperand(row, side) {
   const k = row.querySelector(`[data-f="${side}-kind"]`).value;
   if (k === "const")
     return {kind: "const", value: Number(row.querySelector(`[data-f="${side}-const"]`).value)};
   if (k === "price")
-    return {kind: "price", name: row.querySelector(`[data-f="${side}-price"]`).value};
+    return withShared(row, side,
+      {kind: "price", name: row.querySelector(`[data-f="${side}-price"]`).value});
 
   const args = {};
   row.querySelectorAll(`[data-f="${side}-args"] [data-arg]`).forEach(i => {
@@ -1459,21 +1486,21 @@ function readOperand(row, side) {
   });
   // 목록은 하나지만 서버로는 종류가 갈려 나간다 — 값의 접두사가 그 답이다.
   const [kind, name] = splitPick(row.querySelector(`[data-f="${side}-ind"]`).value);
-  if (kind === "window") return {kind: "window", name, args};
-  if (kind === "pattern") return {kind: "pattern", name, args};
-  if (kind === "candle") return {kind: "candle", name, args};
-  if (kind === "fundamental") return {kind: "fundamental", name};
-  if (kind !== "talib") return {kind: "indicator", name, args};
+  if (kind === "window") return withShared(row, side, {kind: "window", name, args});
+  if (kind === "pattern") return withShared(row, side, {kind: "pattern", name, args});
+  if (kind === "candle") return withShared(row, side, {kind: "candle", name, args});
+  if (kind === "fundamental") return withShared(row, side, {kind: "fundamental", name});
+  if (kind !== "talib") return withShared(row, side, {kind: "indicator", name, args});
 
   const info = talibInfo(name);
   // 출력이 하나면 성분을 붙이지 않는다. 여러 개면 반드시 붙인다 — 서버가
   // 성분 없는 다중 출력을 거부한다(어느 계열인지 알 수 없으므로).
   const out = row.querySelector(`[data-f="${side}-taout"]`).value;
-  return {
+  return withShared(row, side, {
     kind: "talib",
     name: (info && info.outputs.length > 1) ? name + "." + out : name,
     args,
-  };
+  });
 }
 
 function readConditions(kind) {

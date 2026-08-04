@@ -189,16 +189,13 @@ def vol_bars(volumes: list[str]) -> list[Bar]:
 
 
 def vol_cond(op: str, period: int, mult: float | None = None) -> object:
-    args: dict = {"period": period}
+    # ★ `mult` 은 `args` 가 아니라 **피연산자 최상위**다. `args` 는 종류마다
+    # 이름이 정해져 있고 모르는 키를 거부하므로, 공통 속성을 거기 섞으면
+    # 종류마다 예외를 뚫어야 한다.
+    right: dict = {"kind": "window", "name": "avg_volume", "args": {"period": period}}
     if mult is not None:
-        args["mult"] = mult
-    return parse_condition(
-        {
-            "left": {"kind": "price", "name": "volume"},
-            "op": op,
-            "right": {"kind": "window", "name": "avg_volume", "args": args},
-        }
-    )
+        right["mult"] = mult
+    return parse_condition({"left": {"kind": "price", "name": "volume"}, "op": op, "right": right})
 
 
 def test_평균거래량은_현재_봉을_뺀다():
@@ -244,7 +241,12 @@ def test_배수는_고가_저가에도_붙는다():
         {
             "left": {"kind": "price", "name": "close"},
             "op": ">",
-            "right": {"kind": "window", "name": "highest", "args": {"period": 3, "mult": 1.05}},
+            "right": {
+                "kind": "window",
+                "name": "highest",
+                "args": {"period": 3},
+                "mult": 1.05,
+            },
         }
     )
 
@@ -268,7 +270,13 @@ def test_고가_저가는_여전히_2_이상이다():
 @pytest.mark.parametrize("mult", [0, -1])
 def test_배수는_0보다_커야_한다(mult):
     with pytest.raises(StrategyError, match="0보다 커야"):
-        parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 5, "mult": mult}})
+        parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 5}, "mult": mult})
+
+
+def test_배수를_args_에_넣으면_알려_준다():
+    """★ 조용히 무시하면 사용자가 건 배수가 반영되지 않는다."""
+    with pytest.raises(StrategyError, match="피연산자 최상위의 mult"):
+        parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 5, "mult": 1.5}})
 
 
 def test_오타난_인자를_거부한다():
@@ -281,3 +289,140 @@ def test_평균거래량_워밍업은_기간_더하기_1():
     operand = parse_operand({"kind": "window", "name": "avg_volume", "args": {"period": 20}})
 
     assert operand_warmup(operand) == 21
+
+
+# ----------------------------------------------------------------------
+# ★ offset — "N봉 전의 값". 자바 규칙 4개가 이것 하나로 풀린다
+# ----------------------------------------------------------------------
+# 못 옮기던 것들의 공통점이 **개별 과거 봉을 가리킬 방법이 없다**는 것이었다:
+#
+#   INSIDE_BAR_BREAKOUT   prev.high < prev2.high  →  high[-1] < high[-2]
+#   HIGHER_HIGH_BREAKOUT  highest(i-2N, i-N)      →  highest(N)[-N]
+#   OBV_RISING            OBV[i] - OBV[i-5] > 0   →  OBV > OBV[-5]
+#   ATR_RATIO             ATR[i] / ATR[i-10] > r  →  atr > atr[-10] × r
+#
+# 뺄셈·나눗셈을 조건식에 넣지 않고도 전부 부등호로 표현된다.
+
+
+def offset_cond(op: str, left_off: int, right_off: int, name: str = "high") -> object:
+    def side(off: int) -> dict:
+        out: dict = {"kind": "price", "name": name}
+        if off:
+            out["offset"] = off
+        return out
+
+    return parse_condition({"left": side(left_off), "op": op, "right": side(right_off)})
+
+
+def test_offset_은_N봉_전의_값이다():
+    history = bars(["10", "20", "30", "40"])
+
+    # 현재(40) > 1봉 전(30)
+    assert evaluate(offset_cond(">", 0, 1), ctx(history)) is True
+    # 1봉 전(30) > 2봉 전(20)
+    assert evaluate(offset_cond(">", 1, 2), ctx(history)) is True
+    # 2봉 전(20) > 현재(40) 는 거짓
+    assert evaluate(offset_cond(">", 2, 0), ctx(history)) is False
+
+
+def test_봉이_모자라면_값이_없다():
+    """★ 앞쪽 offset 개는 값이 없다. 없는 값으로 신호를 내면 안 된다."""
+    history = bars(["10", "20"])
+
+    assert evaluate(offset_cond(">", 0, 5), ctx(history)) is False
+
+
+def test_offset_이_워밍업을_늘린다():
+    """워밍업이 안 늘면 값이 없는 구간에서 신호가 난다."""
+    plain = parse_operand({"kind": "indicator", "name": "sma", "args": {"period": 20}})
+    shifted = parse_operand(
+        {"kind": "indicator", "name": "sma", "args": {"period": 20}, "offset": 5}
+    )
+
+    assert operand_warmup(shifted) == operand_warmup(plain) + 5
+
+
+def test_음수_offset_은_거부한다():
+    """★ 미래 봉을 가리키는 셈이다 — look-ahead 를 자료구조로 막는다."""
+    with pytest.raises(StrategyError, match="0 이상의 정수"):
+        parse_operand({"kind": "price", "name": "close", "offset": -1})
+
+
+def test_소수_offset_은_거부한다():
+    with pytest.raises(StrategyError, match="0 이상의 정수"):
+        parse_operand({"kind": "price", "name": "close", "offset": 1.5})
+
+
+def test_패턴에는_배수를_쓸_수_없다():
+    """성립 여부를 ±100 으로 내므로 배수가 뜻이 없다. 조용히 받으면 오해한다."""
+    with pytest.raises(StrategyError, match="mult 를 쓸 수 없다"):
+        parse_operand({"kind": "pattern", "name": "double_top", "mult": 2})
+
+
+def test_상수에는_배수를_쓸_수_없다():
+    """값을 직접 고치면 된다. 두 가지 방법이 있으면 프리셋이 갈린다."""
+    with pytest.raises(StrategyError, match="mult 를 쓸 수 없다"):
+        parse_operand({"kind": "const", "value": 30, "mult": 2})
+
+
+def test_설명에_offset_과_배수가_보인다():
+    """리포트에서 "왜 이 신호가 났나"를 추적하려면 적혀 있어야 한다."""
+    operand = parse_operand(
+        {"kind": "indicator", "name": "atr", "args": {"period": 14}, "offset": 10, "mult": 1.5}
+    )
+
+    assert operand.describe() == "atr(period=14)[-10]×1.5"
+
+
+def test_자바_INSIDE_BAR_BREAKOUT_을_적을_수_있다():
+    """★ 직전 1·2봉을 각각 참조한다 — offset 이 없으면 표현할 수 없었다.
+
+    자바: `prev.high < prev2.high && prev.low > prev2.low && close > prev2.high`
+    """
+    # 2봉 전이 큰 봉(고가 50/저가 10), 1봉 전이 그 안에 갇힌 봉, 현재가 돌파
+    history = [
+        *bars(["20", "20"]),
+        Bar(
+            symbol="AAPL",
+            ts=NOW + timedelta(minutes=15 * 2),
+            tf=Timeframe.M15,
+            open=D("30"),
+            high=D("50"),
+            low=D("10"),
+            close=D("30"),
+            volume=D(1000),
+        ),
+        Bar(
+            symbol="AAPL",
+            ts=NOW + timedelta(minutes=15 * 3),
+            tf=Timeframe.M15,
+            open=D("30"),
+            high=D("40"),
+            low=D("20"),
+            close=D("30"),
+            volume=D(1000),
+        ),
+        Bar(
+            symbol="AAPL",
+            ts=NOW + timedelta(minutes=15 * 4),
+            tf=Timeframe.M15,
+            open=D("55"),
+            high=D("60"),
+            low=D("55"),
+            close=D("60"),
+            volume=D(1000),
+        ),
+    ]
+    inside_high = offset_cond("<", 1, 2, "high")
+    inside_low = offset_cond(">", 1, 2, "low")
+    breakout = parse_condition(
+        {
+            "left": {"kind": "price", "name": "close"},
+            "op": ">",
+            "right": {"kind": "price", "name": "high", "offset": 2},
+        }
+    )
+
+    assert evaluate(inside_high, ctx(history)) is True, "1봉 전 고가 40 < 2봉 전 50"
+    assert evaluate(inside_low, ctx(history)) is True, "1봉 전 저가 20 > 2봉 전 10"
+    assert evaluate(breakout, ctx(history)) is True, "현재 종가 60 > 2봉 전 고가 50"

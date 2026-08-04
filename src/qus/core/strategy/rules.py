@@ -48,7 +48,7 @@ core 에서 `float()` 을 부르지 않아도 된다.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from math import isnan
 from typing import ClassVar
@@ -109,13 +109,33 @@ _WINDOWS: frozenset[str] = frozenset({"highest", "lowest", "avg_volume"})
 _MIN_WINDOW_PERIOD = 2
 _MIN_AVG_VOLUME_PERIOD = 1
 
-#: 구간 피연산자에 곱할 배수. 없으면 1 배다.
+#: 피연산자 **공통** 속성 두 개. `args` 가 아니라 피연산자 최상위에 둔다 —
+#: `args` 는 종류마다 이름이 정해져 있고 모르는 키를 거부하므로, 공통 속성을
+#: 거기 섞으면 종류마다 예외를 뚫어야 한다.
 #:
-#: 왜 조건식에 곱셈을 넣지 않고 피연산자의 인자로 두는가: `left <op> right` 에
-#: 산술을 허용하면 규칙이 작은 수식 언어가 되고, "왜 이 신호가 났나"를 사람이
-#: 추적하기 어려워진다. 배수는 자바가 실제로 쓰는 두 곳(거래량 `minRatio`,
-#: 돌파 확인 `breakoutConfirmPct`)에만 필요하므로 인자로 충분하다.
-_WINDOW_MULT = "mult"
+#: `mult` — 계열에 곱할 배수. 없으면 1 배.
+#: `offset` — **N봉 전의 값**을 쓴다. 없으면 0(현재 봉).
+#:
+#: ## 왜 조건식에 산술을 넣지 않고 피연산자 속성으로 두는가
+#:
+#: `left <op> right` 에 산술을 허용하면 규칙이 작은 수식 언어가 되고, "왜 이
+#: 신호가 났나"를 사람이 추적하기 어려워진다. 이 둘만 있으면 자바가 실제로 쓰는
+#: 형태가 전부 표현되므로 더 열 이유가 없다:
+#:
+#: | 자바 | 파이썬 |
+#: |---|---|
+#: | `VolumeFilter(minRatio)` | `volume >= avg_volume(20) mult=1.5` |
+#: | `breakoutConfirmPct` | `close > highest(20) mult=1.005` |
+#: | `ATR_RATIO > r` | `atr(14) > atr(14) offset=10 mult=r` |
+#: | `OBV_DELTA > 0` | `OBV > OBV offset=5` |
+#: | `INSIDE_BAR_BREAKOUT` | `high offset=1 < high offset=2` AND … |
+#: | `HIGHER_HIGH_BREAKOUT` | `highest(N) > highest(N) offset=N` AND … |
+_MULT = "mult"
+_OFFSET = "offset"
+
+#: `mult` 을 받지 않는 종류. 패턴류는 성립 여부를 `±100` 으로 내므로 배수가 뜻이
+#: 없고, 상수는 값을 직접 고치면 된다.
+_NO_MULT: frozenset[str] = frozenset({"pattern", "candle", "const"})
 
 #: 피연산자 계열의 타입. **앞쪽에 `None` 이 올 수 있다** — 봉이 모자란 구간이다.
 #: 지표는 그 구간을 NaN 으로 채우고(`_at` 이 걸러낸다), 구간 항목은 `None` 을 쓴다.
@@ -156,7 +176,25 @@ class Operand:
     args: Mapping[str, float] = field(default_factory=dict)
     value: float = 0.0
 
+    mult: float = 1.0
+    """계열에 곱할 배수. 1 이면 그대로."""
+
+    offset: int = 0
+    """**N봉 전의 값**을 쓴다. 0 이면 현재 봉.
+
+    앞쪽 `offset` 개는 값이 없어(`None`) 비교가 False 가 된다. 워밍업도 그만큼
+    늘어난다 — 없는 값으로 신호를 내면 안 된다.
+    """
+
     def describe(self) -> str:
+        base = self._describe_base()
+        if self.offset:
+            base += f"[-{self.offset}]"
+        if self.mult != 1:
+            base += f"×{_num(self.mult)}"
+        return base
+
+    def _describe_base(self) -> str:
         if self.kind == "const":
             return str(self.value)
         if self.kind == "price":
@@ -342,6 +380,31 @@ def _parse_candle_operand(raw: Mapping[str, object], candles: CandlestickSet | N
     return Operand(kind="candle", name=name, args=args)
 
 
+def _parse_shared(raw: Mapping[str, object], kind: str) -> tuple[float, int]:
+    """모든 피연산자가 받는 `mult`·`offset`. 최상위 키로 읽는다.
+
+    잘못된 값은 조용히 무시하지 않고 거부한다 — 사용자가 바꿨다고 믿는 값이
+    반영되지 않는 것이 이 코드베이스에서 가장 자주 나온 결함이다.
+    """
+    mult = raw.get(_MULT, 1)
+    if not isinstance(mult, int | float) or isinstance(mult, bool):
+        raise StrategyError(f"mult 는 숫자여야 한다: {mult!r}")
+    if mult <= 0:
+        raise StrategyError(f"mult 는 0보다 커야 한다: {mult}")
+    if mult != 1 and kind in _NO_MULT:
+        raise StrategyError(
+            f"{kind} 피연산자에는 mult 를 쓸 수 없다 "
+            "(패턴은 ±100 이라 배수가 뜻이 없고, 상수는 값을 직접 고치면 된다)"
+        )
+
+    offset = raw.get(_OFFSET, 0)
+    if not isinstance(offset, int | float) or isinstance(offset, bool):
+        raise StrategyError(f"offset 은 숫자여야 한다: {offset!r}")
+    if int(offset) != offset or int(offset) < 0:
+        raise StrategyError(f"offset 은 0 이상의 정수여야 한다: {offset!r}")
+    return mult, int(offset)
+
+
 def parse_operand(
     raw: Mapping[str, object],
     *,
@@ -356,6 +419,20 @@ def parse_operand(
     `patterns` 도 `kind="pattern"` 에 대해 똑같이 동작한다.
     """
     kind = str(raw.get("kind", "")).strip().lower()
+    mult, offset = _parse_shared(raw, kind)
+    built = _parse_by_kind(raw, kind, talib=talib, patterns=patterns, candles=candles)
+    return replace(built, mult=mult, offset=offset)
+
+
+def _parse_by_kind(
+    raw: Mapping[str, object],
+    kind: str,
+    *,
+    talib: TalibFunctionSet | None,
+    patterns: ChartPatternSet | None,
+    candles: CandlestickSet | None,
+) -> Operand:
+    """종류별 파싱. `mult`/`offset` 은 `parse_operand` 가 따로 붙인다."""
     if kind == "talib":
         return _parse_talib_operand(raw, talib)
     if kind == "pattern":
@@ -397,20 +474,13 @@ def parse_operand(
         least = _MIN_AVG_VOLUME_PERIOD if name == "avg_volume" else _MIN_WINDOW_PERIOD
         if int(period) != period or int(period) < least:
             raise StrategyError(f"{name}.period 는 {least} 이상의 정수여야 한다: {period!r}")
-        # `float` 로 선언한다 — `mult` 가 실수이기 때문이다. `period` 는 int 로
-        # 넣지만 int 는 float 자리에 들어간다.
-        window_operand_args: dict[str, float] = {"period": int(period)}
-        if _WINDOW_MULT in window_args:
-            mult = window_args[_WINDOW_MULT]
-            if not isinstance(mult, int | float) or isinstance(mult, bool):
-                raise StrategyError(f"{name}.mult 는 숫자여야 한다: {mult!r}")
-            if mult <= 0:
-                raise StrategyError(f"{name}.mult 는 0보다 커야 한다: {mult}")
-            window_operand_args[_WINDOW_MULT] = mult  # 캐스팅 없이 (D-007)
-        unknown = sorted(set(window_args) - {"period", _WINDOW_MULT})
+        unknown = sorted(set(window_args) - {"period"})
         if unknown:
-            raise StrategyError(f"{name}: 모르는 인자다(오타?) {unknown} (사용 가능: period, mult)")
-        return Operand(kind="window", name=name, args=window_operand_args)
+            raise StrategyError(
+                f"{name}: 모르는 인자다(오타?) {unknown} (사용 가능: period). "
+                "배수는 args 가 아니라 피연산자 최상위의 mult 로 준다"
+            )
+        return Operand(kind="window", name=name, args={"period": int(period)})
 
     if kind == "price":
         if name not in _PRICES:
@@ -574,6 +644,18 @@ def operand_warmup(
     구간에서 신호를 내는 전략"으로 조용히 둔갑한다. 그래서 `talib` 이 없으면
     어림값을 쓰지 않고 **실패한다.**
     """
+    # `offset` 만큼 더 필요하다. 없는 값으로 신호를 내면 안 된다.
+    return operand.offset + _base_warmup(operand, talib=talib, patterns=patterns, candles=candles)
+
+
+def _base_warmup(
+    operand: Operand,
+    *,
+    talib: TalibFunctionSet | None,
+    patterns: ChartPatternSet | None,
+    candles: CandlestickSet | None,
+) -> int:
+    """`offset` 을 뺀 순수 워밍업."""
     if operand.kind == "talib":
         if talib is None:
             raise StrategyError(
@@ -654,7 +736,6 @@ def _window_series(operand: Operand, ctx: StrategyContext) -> _Series:
     `mult` 도 `Decimal` 로 올려서 곱한다 — `Decimal * float` 은 TypeError 다.
     """
     period = int(operand.args["period"])
-    mult = Decimal(str(operand.args[_WINDOW_MULT])) if _WINDOW_MULT in operand.args else None
     name = operand.name
     values: list[Decimal | None] = []
     for i in range(len(ctx.history)):
@@ -678,11 +759,48 @@ def _window_series(operand: Operand, ctx: StrategyContext) -> _Series:
             picked = max(b.high for b in window)
         else:  # lowest
             picked = min(b.low for b in window)
-        values.append(picked if mult is None else picked * mult)
+        values.append(picked)
     return values
 
 
+def _shift(values: _Series, offset: int) -> _Series:
+    """계열을 `offset` 봉만큼 뒤로 민다. 앞쪽은 값이 없다(`None`).
+
+    `values[i]` 가 `원본[i - offset]` 이 된다 — 즉 "N봉 전의 값"이다.
+    """
+    if offset <= 0:
+        return values
+    blanks: list[Decimal | None] = [None] * offset
+    return [*blanks, *values[:-offset]] if offset < len(values) else blanks[: len(values)]
+
+
+def _scale(values: _Series, mult: float) -> _Series:
+    """계열에 배수를 곱한다. `Decimal` 계열은 `Decimal` 로 곱한다.
+
+    `Decimal * float` 은 TypeError 라 배수를 올려서 곱한다. `float()` 캐스팅은
+    쓰지 않는다 (core 순수성, D-007).
+    """
+    if mult == 1:
+        return values
+    factor = Decimal(str(mult))
+    out: list[Decimal | float | None] = []
+    for v in values:
+        if v is None:
+            out.append(None)
+        elif isinstance(v, Decimal):
+            out.append(v * factor)
+        else:
+            out.append(v * mult)
+    return out  # type: ignore[return-value]
+
+
 def _series(operand: Operand, ctx: StrategyContext) -> _Series:
+    """피연산자의 계열. `mult`·`offset` 은 여기 한 곳에서만 적용한다."""
+    base = _series_raw(operand, ctx)
+    return _shift(_scale(base, operand.mult), operand.offset)
+
+
+def _series_raw(operand: Operand, ctx: StrategyContext) -> _Series:
     """피연산자를 히스토리와 같은 길이의 계열로 만든다.
 
     가격은 `Decimal`, 지표는 `float` 인 채로 둔다 — 섞지 않고 **비교만** 하므로
@@ -994,7 +1112,7 @@ def available_indicators() -> dict[str, list[str]]:
         "fundamentals": sorted(_FUNDAMENTALS),
         "windows": sorted(_WINDOWS),
         # `mult` 는 선택 인자다 — 없으면 1 배. 거래량 배수·돌파 확인폭을 여기로 준다.
-        "window_args": {name: ["period", _WINDOW_MULT] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
+        "window_args": {name: ["period"] for name in sorted(_WINDOWS)},  # type: ignore[dict-item]
     }
 
 

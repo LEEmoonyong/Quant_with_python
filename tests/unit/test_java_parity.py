@@ -50,8 +50,17 @@ def const(value: float) -> dict:
     return {"kind": "const", "value": value}
 
 
-def win(name: str, **args: float) -> dict:
-    return {"kind": "window", "name": name, "args": args}
+def win(name: str, *, mult: float = 1.0, **args: float) -> dict:
+    """`mult` 은 `args` 가 아니라 피연산자 최상위다."""
+    out: dict = {"kind": "window", "name": name, "args": args}
+    if mult != 1.0:
+        out["mult"] = mult
+    return out
+
+
+def shift(operand: dict, offset: int) -> dict:
+    """N봉 전의 값. 자바의 `bars.get(i - N)` 에 해당한다."""
+    return {**operand, "offset": offset}
 
 
 def cond(left: dict, op: str, right: dict) -> dict:
@@ -113,6 +122,20 @@ CASES: list[tuple[str, dict]] = [
     ("BREAKOUT", cond(px("close"), ">", win("highest", period=20))),
     ("N_DAY_BREAKOUT_55", cond(px("close"), ">", win("highest", period=55))),
     ("BREAKOUT(확인폭)", cond(px("close"), ">", win("highest", period=20, mult=1.005))),
+    # -- offset 이 있어야 적을 수 있는 것들 -------------------------------
+    ("OBV_RISING", cond(ta("OBV"), ">", shift(ta("OBV"), 5))),
+    (
+        "ATR_RATIO(BOLLINGER_SQUEEZE / ATR_EXPANSION)",
+        cond(ind("atr", period=14), ">", {**shift(ind("atr", period=14), 10), "mult": 1.5}),
+    ),
+    ("INSIDE_BAR_BREAKOUT(1)", cond(shift(px("high"), 1), "<", shift(px("high"), 2))),
+    ("INSIDE_BAR_BREAKOUT(2)", cond(shift(px("low"), 1), ">", shift(px("low"), 2))),
+    ("INSIDE_BAR_BREAKOUT(3)", cond(px("close"), ">", shift(px("high"), 2))),
+    (
+        "HIGHER_HIGH_BREAKOUT(1)",
+        cond(win("highest", period=10), ">", shift(win("highest", period=10), 10)),
+    ),
+    ("HIGHER_HIGH_BREAKOUT(2)", cond(px("close"), ">", win("highest", period=10))),
     ("BREAKOUT_FAILURE", cond(px("close"), "<", win("lowest", period=20))),
     ("VOLUME_SPIKE_BREAKOUT", cond(px("volume"), ">=", win("avg_volume", period=20, mult=1.5))),
     # -- 패턴 -----------------------------------------------------------
@@ -138,23 +161,19 @@ def test_자바_규칙을_파이썬으로_적을_수_있다(java_id, rule):
 
 def test_대조표가_비어_있지_않다():
     """★ 누가 CASES 를 비우면 위 테스트가 0건으로 통과한다. 그걸 막는다."""
-    assert len(CASES) >= 41
+    assert len(CASES) >= 48
 
 
 # ----------------------------------------------------------------------
 # ❌ 옮길 수 없는 것 — **여기 적힌 이유가 사라지면 이 테스트를 지우고 표에 넣을 것**
 # ----------------------------------------------------------------------
-def test_구간_피연산자는_개별_봉을_가리킬_수_없다():
-    """자바 `INSIDE_BAR_BREAKOUT` 이 `prev.high` / `prev2.high` 를 각각 본다.
-
-    `window` 는 "직전 N봉의 최고/최저"라 개별 봉을 가리키지 못하고, `highest`/
-    `lowest` 의 최소 기간도 2다. 이 제약이 풀리면 표에 넣을 것.
-    """
+def test_offset_은_음수를_받지_않는다():
+    """미래 봉을 가리키는 셈이라 look-ahead 다. 자료구조로 막는다."""
     from qus.core.errors import StrategyError
 
-    with pytest.raises(StrategyError, match="2 이상"):
+    with pytest.raises(StrategyError, match="0 이상의 정수"):
         parse_rules(
-            {"entry": [cond(px("close"), ">", win("highest", period=1))], "exit": []},
+            {"entry": [cond(px("close"), ">", shift(px("high"), -1))], "exit": []},
             talib=TA,
             patterns=PT,
             candles=CD,

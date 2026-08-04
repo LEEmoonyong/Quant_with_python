@@ -163,9 +163,11 @@ ATR트레일링 → 샹들리에 → 익절 → 보유기간. **ATR 배수는 �
 **자바 규칙을 여기서 전부 적을 수 있는가 → `docs/JAVA_RULE_PARITY.md`.**
 캔들패턴 61종(`kind="candle"`)·평균거래량(`window:avg_volume`)·구간 배수(`mult`)·
 재무 PER/EPS(`kind="fundamental"`, FMP)를 더해 **자바 화면 179개 + 지표 조합
-41묶음이 옮겨진다.** 못 옮기는 것 4개(INSIDE_BAR_BREAKOUT · HIGHER_HIGH_BREAKOUT ·
-OBV_RISING · ATR_RATIO 계열)는 그 문서에 이유와 함께 적혀 있고,
-`tests/unit/test_java_parity.py` 가 표를 검증한다.
+48묶음이 전부 옮겨진다 — 못 옮기는 것이 없다.**
+
+마지막 4개(INSIDE_BAR_BREAKOUT · HIGHER_HIGH_BREAKOUT · OBV_RISING · ATR_RATIO)는
+피연산자에 `offset`(N봉 전의 값)·`mult`(배수)를 더해 닫혔다. 둘 다 `args` 가 아니라
+**피연산자 최상위 키**다. `tests/unit/test_java_parity.py` 가 표를 검증한다.
 
 **재무 PER/EPS 는 양쪽 값이 일치한다** (2026-08-03 양쪽 수정 완료). TTM 규칙은
 "분기 4개 합, 없으면 연간 그대로"이고 공시 지연 45일을 둔다 —
