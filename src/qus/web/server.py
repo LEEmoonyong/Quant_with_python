@@ -205,6 +205,22 @@ class DashboardServer:
     def session_status(self) -> dict[str, Any]:
         return sessions.status(self.secrets.data_dir, self.secrets.kill_switch_file)
 
+    def supervise_session(self) -> dict[str, Any]:
+        """죽은 세션을 되살린다. 감독 스레드가 주기적으로 부른다.
+
+        **게이트를 다시 통과시킨다** — 되살리는 것은 새로 띄우는 것과 같은
+        위험이고, 그 사이에 매매 기간이 끝났거나 프리셋이 검증을 잃었을 수 있다.
+        """
+        info = sessions.read_session(self.secrets.data_dir)
+        if info is None:
+            return {"action": "none", "reason": "돌고 있는 세션 기록이 없다"}
+        return sessions.supervise(
+            data_dir=self.secrets.data_dir,
+            kill_switch=self.secrets.kill_switch_file,
+            can_run=lambda: self.check_group(info.group),
+            now=lambda: self.now(),
+        )
+
     def start_group(self, name: str) -> dict[str, Any]:
         """★ 자동매매 세션을 띄운다.
 
@@ -824,3 +840,49 @@ def serve(
     httpd = ThreadingHTTPServer((host, port), _Handler)
     httpd.dashboard = dashboard  # type: ignore[attr-defined]
     return httpd
+
+
+#: 감독 스레드가 세션 생사를 확인하는 주기(초).
+#:
+#: 짧게 잡을 이유가 없다. 세션이 죽은 뒤 되살아나기까지 어차피 백오프
+#: (`RESTART_BACKOFF_SEC`)를 기다리며, 그 사이에 주문이 나가지 않는 것은
+#: 되살려도 마찬가지다.
+SUPERVISE_INTERVAL_SEC = 15.0
+
+
+def start_supervisor(
+    dashboard: DashboardServer,
+    *,
+    interval_sec: float = SUPERVISE_INTERVAL_SEC,
+) -> threading.Event:
+    """세션 감독 스레드를 띄우고 **중지 신호**를 돌려준다.
+
+    ## 왜 대시보드 안에서 도는가
+
+    감독자는 죽은 프로세스를 되살리는 쪽이므로 **죽는 프로세스와 달라야 한다.**
+    세션 자신은 자기를 되살릴 수 없다. 별도 감독 프로세스를 하나 더 만드는 방법도
+    있지만, 그러면 "그 감독자는 누가 지키나"가 되고 운영 대상이 하나 늘어난다.
+
+    대시보드는 이미 사람이 띄워 두는 장시간 프로세스이고 그룹을 시작하는 주체다.
+    같은 자리에 두는 것이 자연스럽다.
+
+    **한계는 분명하다: 대시보드가 꺼져 있으면 되살리지 못한다.** PC 를 꺼도
+    도는 것은 이 계층이 아니라 서버(VPS)의 일이다.
+
+    데몬 스레드라 대시보드를 끄면 같이 사라진다 — 감독자만 남아 도는 일이 없다.
+    """
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval_sec):
+            try:
+                result = dashboard.supervise_session()
+            except Exception as exc:  # noqa: BLE001 - 감독자가 죽으면 아무도 안 지킨다
+                log.error("supervisor tick failed", error=str(exc))
+                continue
+            if result.get("action") not in ("none", "wait"):
+                log.warning("supervisor acted", **{k: v for k, v in result.items() if v != ""})
+
+    threading.Thread(target=loop, name="session-supervisor", daemon=True).start()
+    log.info("session supervisor started", interval_sec=interval_sec)
+    return stop

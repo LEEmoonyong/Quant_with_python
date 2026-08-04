@@ -1311,7 +1311,7 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
     from qus.groups import DEFAULT_GROUP_DIR
     from qus.presets import DEFAULT_PRESET_DIR
     from qus.universe import DEFAULT_UNIVERSE_PATH
-    from qus.web.server import DashboardServer, serve
+    from qus.web.server import DashboardServer, serve, start_supervisor
 
     secrets = Secrets()
     dashboard = DashboardServer(
@@ -1336,6 +1336,9 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         now=ctx.now,
     )
     httpd = serve(dashboard, host=args.host, port=args.port)
+    # 자동매매 세션이 죽으면 되살린다. **대시보드가 떠 있는 동안만** 동작한다 —
+    # PC 를 꺼도 도는 것은 이 계층이 아니라 서버(VPS)의 일이다.
+    start_supervisor(dashboard)
     # server_address 는 IPv4/IPv6 에 따라 타입이 갈린다. 표시용으로 문자열 고정.
     host, port = str(httpd.server_address[0]), httpd.server_address[1]
 

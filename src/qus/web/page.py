@@ -696,14 +696,36 @@ async function loadGroups(env) {
   const groupsBox = sec.querySelector("[data-groups]");
 
   const st = await api("/api/session");
-  sessionBox.innerHTML = st.running
-    ? `<div class="danger"><b>세션 실행 중</b> — 그룹 <b>${esc(st.session.group)}</b>
+  // ★ 재시작 횟수를 반드시 보여준다. Phase 4 DoD 가 "4주간 **크래시 0회**"인데,
+  // 자동으로 되살아난 것을 감추면 그 조건을 사람이 확인할 방법이 없다.
+  const restarts = (st.session && st.session.restarts) || 0;
+  const crashNote = restarts
+    ? `<div class="err"><b>자동 재시작 ${restarts}회</b> — 무중단이 아니었다.
+        최초 시작 ${esc(st.session.first_started_at)},
+        마지막 크래시 ${esc(st.session.last_crash_at || "-")}.
+        <b>로그를 확인할 것.</b></div>`
+    : "";
+  if (st.running) {
+    sessionBox.innerHTML = `<div class="danger"><b>세션 실행 중</b> — 그룹
+        <b>${esc(st.session.group)}</b>
         (${esc(st.session.env)}, PID ${esc(st.session.pid)}, 시작 ${esc(st.session.started_at)})
         <button data-stop-session>중지</button>
         <span data-stop-status></span>
         <div class="sub">중지는 킬스위치로 한다 — 세션이 스냅샷을 저장하고 스스로 나간다.</div>
-       </div>`
-    : '<div class="box sub">돌고 있는 세션이 없다.</div>';
+       </div>${crashNote}`;
+  } else if (st.crashed) {
+    // 죽은 기록을 지우지 않으므로 여기까지 온다. 감독자가 되살리는 중일 수도,
+    // 포기했을 수도 있다 — 어느 쪽인지 말해 준다.
+    const gaveUp = st.session.give_up_reason;
+    sessionBox.innerHTML = `<div class="err"><b>세션이 죽어 있다</b> — 그룹
+        <b>${esc(st.session.group)}</b> (PID ${esc(st.session.pid)})
+        <div class="sub">${gaveUp
+          ? "<b>자동 재시작을 포기했다: " + esc(gaveUp) + "</b> 사람이 봐야 한다."
+          : "대시보드가 떠 있으면 잠시 뒤 자동으로 되살린다 (게이트를 다시 통과해야 한다)."}</div>
+       </div>${crashNote}`;
+  } else {
+    sessionBox.innerHTML = '<div class="box sub">돌고 있는 세션이 없다.</div>';
+  }
   const stopBtn = sessionBox.querySelector("[data-stop-session]");
   if (stopBtn) stopBtn.onclick = async () => {
     const out = sessionBox.querySelector("[data-stop-status]");
