@@ -5,8 +5,17 @@
 > 이 문서는 그 대조표이며, **`tests/unit/test_java_parity.py` 가 내용을 검증한다**
 > — 표에 적힌 파이썬 표현이 실제로 파싱되지 않으면 테스트가 깨진다.
 
-작성 2026-08-03. 자바 쪽 기준: `frontend/src/config/indicatorSchema.ts` +
-`api/service/RuleEngine.java` + `api/service/RuleFactory.java`.
+작성 2026-08-03, **2026-08-04 정정**. 자바 쪽 기준:
+`frontend/src/config/indicatorSchema.ts` + `api/service/RuleEngine.java` +
+`api/service/RuleFactory.java` + 각 `backtest/rule/*.java`.
+
+> ⚠️ **2026-08-04 정정**: 이 표의 조건 7곳이 틀려 있었다. 처음 만들 때 규칙
+> **이름**과 `RuleEngine` 의 한 줄만 보고 적었고, 각 Rule 클래스의 `evaluate()`
+> 를 열어 보지 않았다. 자바 쪽 내보내기(`PythonRuleExporter`)를 만들면서
+> 드러났다. 아래 "이름만 보고 적으면 틀리는 것들" 절에 전부 모아 뒀다.
+>
+> **표를 보고 옮겨 적는 것만으로는 안전하지 않다.** 자바의 "파이썬용 규칙 복사"
+> 로 뽑은 JSON 을 가져오기에 붙여넣어 **대조받는 것**이 유일하게 확실한 방법이다.
 
 ---
 
@@ -51,36 +60,48 @@
 | `PRICE_CROSSES_ABOVE_SMA` | `close cross_above sma(20)` |
 | `PRICE_CROSSES_ABOVE_EMA` | `close cross_above ema(20)` |
 | `PRICE_ABOVE_SMA` / `PRICE_ABOVE_MA_TREND` | `close > sma(200)` |
-| `PRICE_CLOSES_BELOW_SMA` / `PRICE_BELOW_SMA_EXIT` | `close cross_below sma(20)` |
-| `PRICE_CLOSES_BELOW_EMA` | `close cross_below ema(20)` |
+| `PRICE_CLOSES_BELOW_SMA` / `PRICE_BELOW_SMA_EXIT` | `close < sma(20)` |
+| `PRICE_CLOSES_BELOW_EMA` | `close < ema(20)` |
 
 ### 오실레이터
 
 | 자바 | 파이썬 |
 |---|---|
-| `RSI` / `RSI_OVERSOLD_REVERSAL` | `rsi(14) < 30` |
+| `RSI` / `RSI_OVERSOLD_REVERSAL` (되돌림 **기본 켜짐**) | `rsi(14) cross_above 30` **AND** `rsi(14) < 70` |
+| `RSI` (`requireRebound: false`) | `rsi(14) <= 30` |
 | `RSI_CENTERLINE_CROSS_UP` | `rsi(14) cross_above 50` |
-| `RSI_DROPS_BELOW` | `rsi(14) < 30` |
-| `RSI_OVERBOUGHT_EXIT` | `rsi(14) > 70` |
+| `RSI_DROPS_BELOW` | `rsi(14) cross_below 30` |
+| `RSI_OVERBOUGHT_EXIT` | `rsi(14) >= 70` |
 | `STOCH_K_CROSSES_ABOVE_D` | `stoch.k cross_above stoch.d` |
 | `STOCH_OVERSOLD_REBOUND` | `stoch.k cross_above 20` |
-| `STOCH_OVERBOUGHT_CROSS` | `stoch.k cross_below 80` |
+| `STOCH_OVERBOUGHT_CROSS` | `stoch.k cross_below stoch.d` |
 | `MACD_CROSSES_ABOVE_SIGNAL` | `macd.line cross_above macd.signal` |
 | `MACD_BEARISH_CROSS` | `macd.line cross_below macd.signal` |
 | `MACD_CROSSES_ABOVE_ZERO` | `macd.line cross_above 0` |
 | `MACD_BELOW_ZERO` | `macd.line < 0` |
 | `CCI_CROSSES_ABOVE_100` | `talib:CCI cross_above -100` |
 | `CCI_CROSSES_ABOVE_ZERO` | `talib:CCI cross_above 0` |
-| `CCI_DROPS_BELOW_100` | `talib:CCI cross_below 100` |
-| `CCI_DROPS_BELOW_ZERO` | `talib:CCI cross_below 0` |
+| `CCI_DROPS_BELOW_100` | `talib:CCI < 100` |
+| `CCI_DROPS_BELOW_ZERO` | `talib:CCI < 0` |
 | `ADX_TREND_STRENGTH` | `adx(14) > 25` |
 | `ADX_WEAK_TREND` | `adx(14) < 20` |
 | `ROC_TURNS_POSITIVE` | `talib:ROC cross_above 0` |
 | `MOMENTUM_ABOVE_THRESHOLD` | `talib:MOM > 0` |
 
-**`CCI_CROSSES_ABOVE_100` 의 기준값은 `-100` 이다.** 이름과 다르다 — 자바
-`RuleEngine` 이 `CROSSES_ABOVE, -100` 으로 넘긴다. 이름만 보고 100 으로 적으면
-다른 전략이 된다.
+### ★ 이름만 보고 적으면 틀리는 것들
+
+전부 자바 원본(`RuleEngine`·각 Rule 클래스)에서 확인한 값이다.
+
+| 자바 | 함정 |
+|---|---|
+| `CCI_CROSSES_ABOVE_100` | 기준값이 **-100** 이다. `RuleEngine` 이 `CROSSES_ABOVE, -100` 을 넘긴다 |
+| `RSI` (진입) | **되돌림이 기본**이라 조건이 **둘**이다. `rsi < 30` 한 줄로 적으면 자바가 사지 않는 자리에서 산다 |
+| `STOCH_OVERBOUGHT_CROSS` | 80 이 아니라 **%D** 와 비교한다 (`STOCH_K_MINUS_D` x↓ 0) |
+| `PRICE_CLOSES_BELOW_*` · `CCI_DROPS_BELOW_*` | **교차가 아니라 단순 비교**(`LT`)다. 교차는 한 번만, 비교는 유지되는 내내 참이다 |
+| `RSI_OVERBOUGHT_EXIT` · `BOLLINGER_UPPER_TOUCH` | 경계가 `>=` 다 |
+| `RSI` (되돌림 끔) | 경계가 `<=` 다 |
+| `BREAKOUT` (`useCloseOnly`) | **저항선이 낮아지지 않았을 것**도 함께 본다 (조건 2개) |
+| `breakoutConfirmPct` | 자바가 `resistance * (1 + pct)` 로 쓴다 — **100 으로 나누지 않는다.** `0.5` 는 0.5% 가 아니라 **50%** 이고 경계는 `>=` 다 |
 
 ### 볼린저
 
@@ -94,9 +115,9 @@
 
 | 자바 | 파이썬 |
 |---|---|
-| `BREAKOUT` / `DONCHIAN_BREAKOUT` / `N_DAY_BREAKOUT_20` / `PRICE_BREAKOUT_ABOVE_HH` | `close > highest(period=20)` |
-| `N_DAY_BREAKOUT_55` | `close > highest(period=55)` |
-| `BREAKOUT` + `breakoutConfirmPct=0.5` | `close > highest(period=20, mult=1.005)` |
+| `BREAKOUT` / `DONCHIAN_BREAKOUT` / `N_DAY_BREAKOUT_20` / `PRICE_BREAKOUT_ABOVE_HH` | `close > highest(20)` **AND** `highest(20) >= highest(21)` |
+| `N_DAY_BREAKOUT_55` | `close > highest(55)` **AND** `highest(55) >= highest(56)` |
+| `BREAKOUT` + `breakoutConfirmPct=0.5` | `close >= highest(20) mult=1.5` |
 | `BREAKOUT_FAILURE` / `DONCHIAN_BREAKDOWN` | `close < lowest(period=20)` |
 | `VOLUME` / `VOLUME_SPIKE_BREAKOUT` | `volume >= avg_volume(period=20, mult=1.5)` |
 

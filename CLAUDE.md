@@ -178,6 +178,12 @@ ATR트레일링 → 샹들리에 → 익절 → 보유기간. **ATR 배수는 �
 피연산자에 `offset`(N봉 전의 값)·`mult`(배수)를 더해 닫혔다. 둘 다 `args` 가 아니라
 **피연산자 최상위 키**다. `tests/unit/test_java_parity.py` 가 표를 검증한다.
 
+**★ 표를 보고 옮겨 적는 것만으로는 안전하지 않다.** 자바의 "파이썬용 규칙 복사"
+(`GET /api/strategies/user/{id}/python-rules`)로 뽑은 JSON 을 전략 검증 탭에
+붙여넣으면 `service._match_rules` 가 대조하고 **다르면 거부한다.** 안 붙여넣으면
+`rules_matched: false` 로 남고 화면이 "규칙 대조 안 됨"으로 표시한다.
+실제로 2026-08-04 에 이 대조가 **내 대조표의 오류 7곳**을 잡아냈다.
+
 **재무 PER/EPS 는 양쪽 값이 일치한다** (2026-08-03 양쪽 수정 완료). TTM 규칙은
 "분기 4개 합, 없으면 연간 그대로"이고 공시 지연 45일을 둔다 —
 `_REPORT_LAG_DAYS` 와 자바 `FundamentalSeries.REPORT_LAG_DAYS` 가 같아야 한다.

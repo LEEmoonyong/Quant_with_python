@@ -83,18 +83,31 @@ CASES: list[tuple[str, dict]] = [
     ("PRICE_CROSSES_ABOVE_SMA", cond(px("close"), "cross_above", ind("sma", period=20))),
     ("PRICE_CROSSES_ABOVE_EMA", cond(px("close"), "cross_above", ind("ema", period=20))),
     ("PRICE_ABOVE_MA_TREND", cond(px("close"), ">", ind("sma", period=200))),
-    ("PRICE_CLOSES_BELOW_SMA", cond(px("close"), "cross_below", ind("sma", period=20))),
-    ("PRICE_CLOSES_BELOW_EMA", cond(px("close"), "cross_below", ind("ema", period=20))),
+    # ★ 청산 쪽 `PRICE_CLOSES_BELOW_*` 와 `CCI_DROPS_BELOW_*` 는 자바가 `LT` 를
+    # 넘긴다 — **교차가 아니라 단순 비교**다. 교차로 적으면 한 번만 나가고,
+    # 단순 비교는 조건이 유지되는 내내 참이다.
+    ("PRICE_CLOSES_BELOW_SMA", cond(px("close"), "<", ind("sma", period=20))),
+    ("PRICE_CLOSES_BELOW_EMA", cond(px("close"), "<", ind("ema", period=20))),
     # -- 오실레이터 -----------------------------------------------------
-    ("RSI_OVERSOLD_REVERSAL", cond(ind("rsi", period=14), "<", const(30))),
+    # ★ 자바 `RsiOversoldEntryRule` 은 **되돌림이 기본**이다(`requireRebound=true`):
+    #   wasInOversold && rsi > oversold && rsi < overbought
+    # "rsi < 30" 한 줄로 적으면 자바가 사지 않는 자리에서 파이썬이 산다.
+    ("RSI_OVERSOLD_REVERSAL(1)", cond(ind("rsi", period=14), "cross_above", const(30))),
+    ("RSI_OVERSOLD_REVERSAL(2)", cond(ind("rsi", period=14), "<", const(70))),
+    # 되돌림을 끄면 한 줄이지만 경계가 `<=` 다 (자바 `rsi <= oversold`).
+    ("RSI(되돌림 끔)", cond(ind("rsi", period=14), "<=", const(30))),
     ("RSI_CENTERLINE_CROSS_UP", cond(ind("rsi", period=14), "cross_above", const(50))),
-    ("RSI_OVERBOUGHT_EXIT", cond(ind("rsi", period=14), ">", const(70))),
+    ("RSI_OVERBOUGHT_EXIT", cond(ind("rsi", period=14), ">=", const(70))),
     (
         "STOCH_K_CROSSES_ABOVE_D",
         cond(ind("stoch.k", **STOCH), "cross_above", ind("stoch.d", **STOCH)),
     ),
     ("STOCH_OVERSOLD_REBOUND", cond(ind("stoch.k", **STOCH), "cross_above", const(20))),
-    ("STOCH_OVERBOUGHT_CROSS", cond(ind("stoch.k", **STOCH), "cross_below", const(80))),
+    # ★ 이름과 달리 80 이 아니라 **%D** 와 비교한다 (`STOCH_K_MINUS_D` x↓ 0).
+    (
+        "STOCH_OVERBOUGHT_CROSS",
+        cond(ind("stoch.k", **STOCH), "cross_below", ind("stoch.d", **STOCH)),
+    ),
     (
         "MACD_CROSSES_ABOVE_SIGNAL",
         cond(ind("macd.line", **MACD), "cross_above", ind("macd.signal", **MACD)),
@@ -108,8 +121,8 @@ CASES: list[tuple[str, dict]] = [
     # ★ 이름은 100 인데 자바가 넘기는 기준값은 -100 이다. 이름만 보고 적으면 다른 전략이 된다.
     ("CCI_CROSSES_ABOVE_100", cond(ta("CCI", timeperiod=14), "cross_above", const(-100))),
     ("CCI_CROSSES_ABOVE_ZERO", cond(ta("CCI", timeperiod=14), "cross_above", const(0))),
-    ("CCI_DROPS_BELOW_100", cond(ta("CCI", timeperiod=14), "cross_below", const(100))),
-    ("CCI_DROPS_BELOW_ZERO", cond(ta("CCI", timeperiod=14), "cross_below", const(0))),
+    ("CCI_DROPS_BELOW_100", cond(ta("CCI", timeperiod=14), "<", const(100))),
+    ("CCI_DROPS_BELOW_ZERO", cond(ta("CCI", timeperiod=14), "<", const(0))),
     ("ADX_TREND_STRENGTH", cond(ind("adx", period=14), ">", const(25))),
     ("ADX_WEAK_TREND", cond(ind("adx", period=14), "<", const(20))),
     ("ROC_TURNS_POSITIVE", cond(ta("ROC", timeperiod=10), "cross_above", const(0))),
@@ -119,9 +132,20 @@ CASES: list[tuple[str, dict]] = [
     ("BOLLINGER_UPPER_TOUCH", cond(px("close"), ">=", ind("bbands.upper", **BB))),
     ("BB_MEAN_REVERSION", cond(px("close"), "cross_above", ind("bbands.middle", **BB))),
     # -- 돌파 · 거래량 ---------------------------------------------------
-    ("BREAKOUT", cond(px("close"), ">", win("highest", period=20))),
+    # ★ `useCloseOnly` 면 **저항선이 낮아지지 않았을 것**도 함께 본다:
+    #   close > highest(20) && highest(20) >= highest(21)
+    ("BREAKOUT(1)", cond(px("close"), ">", win("highest", period=20))),
+    (
+        "BREAKOUT(2)",
+        cond(win("highest", period=20), ">=", win("highest", period=21)),
+    ),
     ("N_DAY_BREAKOUT_55", cond(px("close"), ">", win("highest", period=55))),
-    ("BREAKOUT(확인폭)", cond(px("close"), ">", win("highest", period=20, mult=1.005))),
+    # ★ 자바는 `resistance * (1 + breakoutConfirmPct)` 다 — **100 으로 나누지
+    # 않는다.** 이름이 `Pct` 지만 0.5 는 0.5% 가 아니라 50% 다. 경계도 `>=` 다.
+    (
+        "BREAKOUT(확인폭 0.5)",
+        cond(px("close"), ">=", win("highest", period=20, mult=1.5)),
+    ),
     # -- offset 이 있어야 적을 수 있는 것들 -------------------------------
     ("OBV_RISING", cond(ta("OBV"), ">", shift(ta("OBV"), 5))),
     (
@@ -161,7 +185,7 @@ def test_자바_규칙을_파이썬으로_적을_수_있다(java_id, rule):
 
 def test_대조표가_비어_있지_않다():
     """★ 누가 CASES 를 비우면 위 테스트가 0건으로 통과한다. 그걸 막는다."""
-    assert len(CASES) >= 48
+    assert len(CASES) >= 51
 
 
 # ----------------------------------------------------------------------
