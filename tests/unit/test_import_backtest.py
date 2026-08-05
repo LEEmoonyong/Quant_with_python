@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from qus.core.errors import ConfigError
+from qus.core.errors import ConfigError, QusError
 from qus.presets import Preset, load, save
 from qus.web import service
 
@@ -444,3 +444,124 @@ def test_파이썬이_표현할_수_없는_규칙은_거부한다(tmp_path):
         service.import_backtest(
             "mine", {**JAVA_RESULT, "rules": bogus}, directory=tmp_path, now=NOW
         )
+
+
+# ======================================================================
+# ★ 자바 규칙으로 전략을 **만든다** — 옮겨 적는 단계를 없앤다
+# ======================================================================
+# 원래 흐름은 "자바에서 보고 → 사람이 파이썬에서 똑같이 만들고 → 성적을 붙인다"
+# 였다. 그 가운데 단계가 오타가 나는 유일한 자리다. 자바가 규칙을 기계가 읽을 수
+# 있게 내보내 주는 지금, 옮겨 적을 이유가 없다.
+#
+# 비교해서 잡는 것보다 **틀릴 자리를 없애는 편**이 낫다.
+
+#: 자바 `PythonRuleExporterTest` 가 고정한 실제 출력.
+JAVA_JSON = (
+    '{"entry":[{"left":{"kind":"indicator","name":"rsi","args":{"period":14}},'
+    '"op":"<=","right":{"kind":"const","value":30}}],"exit":[]}'
+)
+
+
+def test_없는_전략이면_자바_규칙으로_만든다(tmp_path):
+    out = service.import_backtest(
+        "java-rsi",
+        {**JAVA_RESULT, "rules": JAVA_JSON, "timeframe": "1d"},
+        directory=tmp_path,
+        now=NOW,
+    )
+
+    assert out["created"] is True
+    assert out["validated"] is True
+    made = load("java-rsi", tmp_path)
+    assert made.rules["entry"][0]["op"] == "<=", "자바 규칙 그대로여야 한다"
+    assert made.rules["entry"][0]["right"]["value"] == 30
+    assert made.timeframe == "1d"
+    assert made.backtest["source"] == "java"
+
+
+def test_만들어_쓰면_대조는_동어반복이다(tmp_path):
+    """같은 JSON 으로 만들었으니 당연히 같다. **그게 목적이다.**"""
+    out = service.import_backtest(
+        "java-rsi",
+        {**JAVA_RESULT, "rules": JAVA_JSON, "timeframe": "1d"},
+        directory=tmp_path,
+        now=NOW,
+    )
+
+    assert out["rules_matched"] is True
+
+
+def test_이미_있으면_만들지_않고_대조만_한다(tmp_path):
+    """★ 사용자가 고치던 전략을 덮어쓰면 안 된다."""
+    preset_with_rules(tmp_path, rsi_rules(30), name="mine")
+
+    out = service.import_backtest(
+        "mine",
+        {**JAVA_RESULT, "rules": rsi_rules(30), "timeframe": "5m"},
+        directory=tmp_path,
+        now=NOW,
+    )
+
+    assert out["created"] is False
+    assert load("mine", tmp_path).timeframe == "1d", "TF 를 덮어쓰지 않았다"
+
+
+def test_TF_가_없으면_만들지_않는다(tmp_path):
+    """★ 규칙 JSON 에 TF 가 없다. 추측하면 티커 설정과 어긋나 그룹이 안 뜬다."""
+    with pytest.raises(ConfigError, match="타임프레임이 필요하다"):
+        service.import_backtest(
+            "java-rsi", {**JAVA_RESULT, "rules": JAVA_JSON}, directory=tmp_path, now=NOW
+        )
+
+
+def test_규칙도_없으면_무엇이_필요한지_알려준다(tmp_path):
+    with pytest.raises(ConfigError, match="자바 규칙 JSON 을 함께 붙여넣으면"):
+        service.import_backtest("no-such", JAVA_RESULT, directory=tmp_path, now=NOW)
+
+
+def test_만들_때도_규칙_검증을_거친다(tmp_path):
+    """★ `create_preset` 을 그대로 쓰므로 오타난 지표·인자가 여기서 걸린다."""
+    bogus = {
+        "entry": [
+            {
+                "left": {"kind": "pattern", "name": "없는패턴"},
+                "op": ">",
+                "right": {"kind": "const", "value": 0},
+            }
+        ],
+        "exit": [],
+    }
+
+    with pytest.raises(QusError, match="모르는 차트 패턴"):
+        service.import_backtest(
+            "bad", {**JAVA_RESULT, "rules": bogus, "timeframe": "1d"}, directory=tmp_path, now=NOW
+        )
+    assert not (tmp_path / "bad.yaml").exists(), "실패했으면 파일이 남으면 안 된다"
+
+
+def test_손절을_지정할_수_있다(tmp_path):
+    service.import_backtest(
+        "java-rsi",
+        {**JAVA_RESULT, "rules": JAVA_JSON, "timeframe": "1d", "stop_pct": "0.03"},
+        directory=tmp_path,
+        now=NOW,
+    )
+
+    assert load("java-rsi", tmp_path).stop_pct == Decimal("0.03")
+
+
+def test_YAML_이_깨진_파일을_덮어쓰지_않는다(tmp_path):
+    """★ `exists` 가 `load` 의 성공 여부가 아니라 **파일 유무**를 보는 이유다.
+
+    깨진 파일을 "없다"로 삼키면 사용자가 고치던 것이 사라진다.
+    """
+    (tmp_path / "broken.yaml").write_text("{{{ 깨진 YAML", encoding="utf-8")
+
+    with pytest.raises(ConfigError):
+        service.import_backtest(
+            "broken",
+            {**JAVA_RESULT, "rules": JAVA_JSON, "timeframe": "1d"},
+            directory=tmp_path,
+            now=NOW,
+        )
+    assert "깨진 YAML" in (tmp_path / "broken.yaml").read_text(encoding="utf-8")

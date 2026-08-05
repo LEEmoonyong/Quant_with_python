@@ -1170,6 +1170,9 @@ def import_backtest(
 
     from qus.presets import load, save
 
+    # ★ 없는 전략이면 **자바 규칙으로 만들어 준다** (아래 `_create_from_java`).
+    # 사람이 옮겨 적는 단계 자체가 사라지므로 오타가 날 자리가 없다.
+    created = _create_from_java(name, body, directory=directory, now=now)
     preset = load(name, directory)  # 없으면 예외 — 그대로 올린다
 
     symbol = str(body.get("symbol", "")).strip().upper()
@@ -1227,8 +1230,72 @@ def import_backtest(
         "validated": True,
         "source": "java",
         "rules_matched": matched,
+        "created": created,
         "backtest": record,
     }
+
+
+def _create_from_java(
+    name: str, body: Mapping[str, Any], *, directory: str | Path, now: datetime
+) -> bool:
+    """없는 전략이면 자바 규칙으로 만든다. 이미 있으면 아무것도 하지 않는다.
+
+    ## 왜 만들어 주나
+
+    원래 흐름은 "자바에서 보고 → 사람이 파이썬에서 똑같이 만들고 → 성적을 붙인다"
+    였다. 그 가운데 단계가 **오타가 나는 유일한 자리**다. 자바가 규칙을 기계가
+    읽을 수 있게 내보내 주는 지금, 옮겨 적을 이유가 없다.
+
+    만들어서 쓰면 대조가 **동어반복**이 된다(같은 JSON 으로 만들었으니 당연히
+    같다). 그게 목적이다 — 비교해서 잡는 것보다 **틀릴 자리를 없애는 편**이 낫다.
+
+    ## 규칙만으로는 전략이 되지 않는다
+
+    자바의 "파이썬용 규칙 복사"는 `{"entry": [...], "exit": [...]}` 만 준다.
+    전략에는 그 밖에 **TF** 가 필요하다(전략의 속성이고, 티커 설정과 맞지 않으면
+    그룹이 시작되지 않는다). 손절은 기본값이 있지만 TF 는 추측할 수 없다 —
+    없으면 만들지 않고 무엇이 필요한지 알려 준다.
+
+    보호 청산(손절·익절·트레일링·ATR·보유기간)은 **규칙이 아니라 티커 설정**이라
+    여기서 만들지 않는다. 자바 내보내기도 그것들을 규칙 JSON 에서 빼고 따로
+    보여 준다 — 사용자가 그룹 화면에서 옮겨 적는다.
+    """
+    from qus.presets import exists
+
+    if exists(name, directory):
+        return False
+
+    rules = body.get("rules")
+    if rules is None or (isinstance(rules, str) and not rules.strip()):
+        raise ConfigError(
+            f"{name!r} 전략이 없다. 자바 규칙 JSON 을 함께 붙여넣으면 그걸로 만들어 준다"
+        )
+    timeframe = str(body.get("timeframe", "")).strip()
+    if not timeframe:
+        raise ConfigError(
+            f"{name!r} 전략을 만들려면 타임프레임이 필요하다. 자바 규칙 JSON 에는 없는 "
+            "값이라 화면에서 골라야 한다 — 티커 설정의 TF 와 같아야 그룹이 시작된다"
+        )
+
+    if isinstance(rules, str):
+        try:
+            rules = json.loads(rules)
+        except ValueError as exc:
+            raise ConfigError(f"자바 규칙이 JSON 이 아니다: {exc}") from None
+
+    create_preset(
+        {
+            "name": name,
+            "label": str(body.get("label") or "").strip() or name,
+            "rules": rules,
+            "timeframe": timeframe,
+            "stop_pct": body.get("stop_pct", "0.05"),
+        },
+        directory=directory,
+        now=now,
+    )
+    log.warning("preset created from java rules", name=name, timeframe=timeframe)
+    return True
 
 
 def _match_rules(preset: object, raw: object) -> bool:

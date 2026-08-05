@@ -278,6 +278,11 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
     출처가 <code>java</code> 로 남는다.</div>
   <form id="imp-form">
     <label>전략 <select id="imp-preset"></select></label>
+    <span id="imp-new-box" style="display:none">
+      <label>새 이름 <input id="imp-new-name" size="14" placeholder="java-rsi-dip"></label>
+      <label>TF <select id="imp-new-tf"></select></label>
+      <label>손절% <input id="imp-new-stop" size="4" value="5"></label>
+    </span>
     <label>심볼 <input id="imp-symbol" size="7" placeholder="AAPL"></label>
     <label>봉 수 <input id="imp-bars" size="7" placeholder="17383"></label>
     <label>체결 <input id="imp-fills" size="6" placeholder="1473"></label>
@@ -301,7 +306,13 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <div class="sub">★ <b>MDD 와 수익률은 화면에 보이는 퍼센트 그대로</b> 적는다
     (-8.5%면 <code>-8.5</code>). 체결이 0이거나 MDD 가 -100% 이하면 거부된다 —
     손으로 옮겨 적는 값이라 오타 하나가 검증을 통과시킨다.</div>
-  <div class="sub">★★ <b>규칙 JSON 을 붙여넣으면 이 전략의 규칙과 대조한다.</b>
+  <div class="sub">★ <b>전략을 고르지 않고 "새 전략 만들기"를 택하면, 붙여넣은 규칙
+    JSON 으로 전략이 <u>자동으로 만들어진다</u>.</b> 손으로 옮겨 적는 단계가 없으니
+    오타가 날 자리도 없다. 이름과 TF 만 정하면 된다 —
+    <b>TF 는 규칙 JSON 에 없고</b>, 티커 설정의 TF 와 같아야 그룹이 시작된다.
+    보호 청산(손절·익절·트레일링·ATR)은 규칙이 아니라 <b>티커 설정</b>이라 자바
+    화면에 따로 표시되며, 그룹 화면에서 옮겨 적는다.</div>
+  <div class="sub">★★ <b>이미 있는 전략을 고르면 그 전략의 규칙과 대조한다.</b>
     다르면 거부된다 — 자바에서 <code>RSI &lt; 30</code> 을 보고 여기에
     <code>RSI &lt; 70</code> 으로 잘못 적어도, 붙여넣지 않으면 아무도 모른다.
     이 워크플로가 막으려던 것이 바로 그것이다. 비워 두면 통과하지만
@@ -1637,15 +1648,24 @@ $("dl-form").onsubmit = async (e) => {
 async function loadBacktest() {
   // 백테스트 실행은 자바가 한다. 여기 남은 것은 **자바 결과 가져오기** 뿐이다.
   const presets = await api("/api/presets");
-  $("imp-preset").innerHTML = presets.length
-    ? presets.map(p => {
-        const src = !p.backtest ? " · 미검증"
-          : p.backtest.source === "java" ? " · 자바 검증됨"
-          : " · 출처 없음(시작 불가)";
-        return `<option value="${esc(p.name)}">${esc(p.label || p.name)}` +
-          ` (${esc(p.timeframe)})${src}</option>`;
-      }).join("")
-    : '<option disabled>전략이 없다 — "전략 만들기" 탭에서 먼저 만들 것</option>';
+  // ★ 맨 위에 "새로 만들기". 자바 규칙 JSON 만 있으면 전략을 손으로 만들 필요가
+  // 없다 — 옮겨 적는 단계가 없으면 오타가 날 자리도 없다.
+  const NEW = "__new__";
+  $("imp-preset").innerHTML =
+    `<option value="${NEW}">➕ 자바 규칙으로 새 전략 만들기</option>` +
+    presets.map(p => {
+      const src = !p.backtest ? " · 미검증"
+        : p.backtest.source === "java" ? " · 자바 검증됨"
+        : " · 출처 없음(시작 불가)";
+      return `<option value="${esc(p.name)}">${esc(p.label || p.name)}` +
+        ` (${esc(p.timeframe)})${src}</option>`;
+    }).join("");
+  if (!$("imp-new-tf").options.length) fillTfSelect($("imp-new-tf"), "1d");
+  const syncNew = () => {
+    $("imp-new-box").style.display = $("imp-preset").value === NEW ? "" : "none";
+  };
+  $("imp-preset").onchange = syncNew;
+  syncNew();
 }
 
 // -- 데이터 -----------------------------------------------------------
@@ -1758,7 +1778,13 @@ $("imp-form").onsubmit = async (e) => {
     const r = await api("/api/presets/import-backtest", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        preset: val("imp-preset"), symbol: val("imp-symbol"),
+        // "새로 만들기"면 입력한 이름으로 만든다. 서버가 없는 이름을 보면
+        // 규칙 JSON 으로 전략을 만들고 검증 기록까지 붙인다.
+        preset: val("imp-preset") === "__new__" ? val("imp-new-name") : val("imp-preset"),
+        timeframe: val("imp-new-tf"),
+        // 화면은 퍼센트, 저장은 소수 (5 -> 0.05).
+        stop_pct: val("imp-new-stop") ? String(Number(val("imp-new-stop")) / 100) : "",
+        symbol: val("imp-symbol"),
         bars: val("imp-bars"), fills: val("imp-fills"),
         total_return_pct: val("imp-ret"), max_drawdown_pct: val("imp-mdd"),
         win_rate_pct: val("imp-win"), sharpe: val("imp-sharpe"),
@@ -1766,7 +1792,9 @@ $("imp-form").onsubmit = async (e) => {
         // 빈 문자열이면 서버가 "대조 안 함"으로 처리한다.
         rules: val("imp-rules"),
       })});
-    const matched = r.rules_matched
+    const matched = r.created
+      ? '<span class="ok">자바 규칙으로 전략을 만들었다 — 옮겨 적기 자체가 없다</span>'
+      : r.rules_matched
       ? '<span class="ok">규칙 대조됨</span>'
       : '<span class="warn">규칙 대조 안 됨 — 옮겨 적기가 맞는지 아무도 확인하지 않았다</span>';
     st.innerHTML = ` <span class="ok">${esc(r.preset)} 검증됨 (출처 ${esc(r.source)})` +

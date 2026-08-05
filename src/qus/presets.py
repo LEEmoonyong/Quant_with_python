@@ -132,6 +132,16 @@ def path_of(name: str, directory: str | Path = DEFAULT_PRESET_DIR) -> Path:
     return Path(directory) / f"{validate_name(name)}.yaml"
 
 
+def exists(name: str, directory: str | Path = DEFAULT_PRESET_DIR) -> bool:
+    """그 이름의 프리셋이 있는가.
+
+    `load` 를 try/except 로 감싸 쓰지 않는 이유: 파일이 있는데 **YAML 이 깨진**
+    경우까지 "없다"로 삼키게 된다. 그러면 자바 규칙으로 새로 만들어 덮어써서
+    사용자가 고치던 파일이 사라진다. 있는지만 묻는 질문에는 있는지만 답한다.
+    """
+    return path_of(name, directory).exists()
+
+
 def load(name: str, directory: str | Path = DEFAULT_PRESET_DIR) -> Preset:
     p = path_of(name, directory)
     if not p.exists():
