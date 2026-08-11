@@ -188,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     web = commands.add_parser(
         "web",
-        help="로컬 대시보드를 띄운다 (읽기 전용 + 백테스트. 주문 기능 없음)",
+        help="로컬 대시보드를 띄운다 (조회 + 수동 주문 + 자동매매 그룹 실행)",
     )
     web.add_argument(
         "--host", default=WEB_DEFAULT_HOST, help=f"바인딩 주소 (기본 {WEB_DEFAULT_HOST})"
@@ -1350,7 +1350,9 @@ def _cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         "\n".join(
             [
                 f"dashboard  http://{host}:{port}",
-                "  읽기 전용 + 백테스트. 주문 기능 없음 (세션 시작은 `cli paper`).",
+                "  조회 · 전략 만들기 · 수동 주문 · 자동매매 그룹 시작/중지.",
+                "  백테스트는 자바가 한다 (D-019). 여기서는 그 결과를 가져온다.",
+                "  ★ 떠 있는 동안 죽은 세션을 되살린다 — 끄면 되살리지 못한다.",
                 f"  리포트 디렉터리: {args.report}",
                 "  멈추려면 Ctrl+C.",
                 "",
