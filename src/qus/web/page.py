@@ -61,6 +61,15 @@ GROUP_FORM = """  <details><summary>그룹 만들기 / 수정</summary>
           매도 조건을 <b>전부 끄면 저장되지 않는다</b> — 들어간 뒤 나올 방법이 없다.</div>
       </fieldset>
 
+      <fieldset><legend>검증 건너뛰기 (모의계좌 전용)</legend>
+        <label><input type="checkbox" name="allow_unvalidated">
+          자바 검증 없이 이 그룹을 돌린다</label>
+        <div class="sub">평소에는 <b>자바에서 검증한 전략만</b> 자동매매에 들어간다.
+          이걸 켜면 그 확인을 건너뛴다 — 방금 만든 전략의 <b>배선을 바로 확인할 때</b>
+          쓴다. <b>실계좌에서는 켜져 있어도 거부된다.</b>
+          켜고 돌린 세션은 화면에 <b>검증 건너뜀</b>으로 표시된다.</div>
+      </fieldset>
+
       <button type="submit">저장</button>
       <span data-group-status></span>
     </form>
@@ -783,7 +792,10 @@ async function loadGroups(env) {
       <td>${esc(g.timeframes.join(" "))}</td>
       <td>${esc(g.start)}${g.start === g.end ? " (하루)" : " ~ " + esc(g.end)}</td>
       <td>${g.issues.length ? `<span class="bad">${esc(g.issues.join(", "))}</span>`
-                            : '<span class="ok">준비됨</span>'}</td>
+                            : '<span class="ok">준비됨</span>'}${
+        // ★ 검증을 건너뛴 그룹은 목록에서 바로 보여야 한다. 안 보이면 검증된
+        //   전략으로 4주 돌렸다고 착각한 채 DoD 를 통과시키게 된다.
+        g.allow_unvalidated ? '<br><span class="bad">검증 건너뜀</span>' : ""}</td>
       <td><button data-check-group="${esc(g.name)}">확인</button>
           <button data-start-group="${esc(g.name)}"
             ${st.running || g.issues.length ? "disabled" : ""}>시작</button>
@@ -816,10 +828,15 @@ async function loadGroups(env) {
         : `\n\n※ 오늘 새로 매수할 수 있는 티커가 없다 (종료일이 지났거나 오늘이다).` +
           `\n   종료일은 정리하는 날이라 그날부터는 새로 사지 않는다.` +
           `\n   계속 매매하려면 종료일을 미룰 것.`;
+      // ★ 검증을 건너뛰고 통과한 것이면 "통과"라고만 말하면 안 된다.
+      const skipped = (c.unvalidated_presets && c.unvalidated_presets.length)
+        ? `\n\n※ 검증을 건너뛴 전략: ${c.unvalidated_presets.join(", ")}` +
+          `\n   자바에서 확인한 성적이 없다. 배선 점검용으로만 쓸 것.`
+        : "";
       alert(`돌릴 수 있다\n\n환경: ${c.env}\n실전: ${c.is_live}\n` +
             `티커: ${c.symbols.join(", ")}\n거래소: ${JSON.stringify(c.exchanges)}\n` +
             `기간: ${c.window} (남은 ${c.days_left}일)\n주문유형: ${c.order_type}` +
-            entry + needs);
+            entry + needs + skipped);
     } catch (err) { alert("돌릴 수 없다\\n\\n" + err.message); }
   });
 
@@ -889,6 +906,7 @@ async function wireGroupForm(env) {
     form.elements["name"].value = g.name || "";
     form.elements["label"].value = g.label || "";
     form.elements["cash"].value = g.cash || "100000";
+    form.elements["allow_unvalidated"].checked = !!g.allow_unvalidated;
     const tickers = g.tickers || [];
     if (tickers.length) {
       form.elements["timeframe"].value = tickers[0].timeframe || "1d";
@@ -918,6 +936,9 @@ async function wireGroupForm(env) {
             start: f("start"), end: f("end"), weight_pct: f("weight_pct"),
           },
           tickers: readTickers(form),
+          // 체크박스는 **불리언으로** 보낸다. 서버가 문자열을 거부하므로
+          // (`_flag`) 여기서 `"on"` 을 흘려보내면 저장이 실패한다.
+          allow_unvalidated: form.elements["allow_unvalidated"].checked,
         })});
       status.innerHTML = ' <span class="ok">저장됨</span>';
       loadGroups(env);

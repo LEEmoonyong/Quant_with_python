@@ -28,6 +28,7 @@
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -63,6 +64,21 @@ ORDER_TYPES: dict[str, OrderType] = {
     "LIMIT": OrderType.LIMIT,
     "MARKETABLE_LIMIT": OrderType.MARKETABLE_LIMIT,
 }
+
+
+def is_validated(preset: Any) -> bool:  # noqa: ANN401 - qus.presets.Preset
+    """검증 기록이 있고 그 **출처가 자바인가** (D-019).
+
+    파이썬 백테스트는 없앴다. 그런데 그 엔진이 남긴 기록은 프리셋 파일에 그대로
+    남아 있고, `backtest is None` 만 보면 **없앤 엔진의 성적으로 게이트를
+    통과한다.** 믿지 않기로 한 근거로 자동매매를 돌리는 셈이다.
+
+    새 기록은 `service.import_backtest` 만 만들고 항상 `source: "java"` 다.
+    그러니 출처가 없다는 것은 곧 "없앤 엔진에서 나왔다"는 뜻이다.
+    """
+    if preset.backtest is None:
+        return False
+    return str(preset.backtest.get("source", "")).strip() == _VALID_BACKTEST_SOURCE
 
 
 def talib_installed() -> bool:
@@ -277,6 +293,19 @@ class Group:
     created_at: datetime
     enabled: bool = True
 
+    allow_unvalidated: bool = False
+    """★ 게이트 5(프리셋 검증)를 건너뛴다. **모의계좌에서만 켤 수 있다.**
+
+    왜 있나: 파이썬에서 방금 만든 전략을 자바까지 왕복하지 않고 바로 돌려 보고
+    싶을 때가 있다 — 배선이 도는지 보는 단계에서는 성적이 아니라 "신호가 나고
+    주문이 나가는가"만 궁금하다.
+
+    왜 실계좌에서는 못 켜나: 이건 **성적을 확인하지 않은 전략에 주문을 맡기는
+    것**이다. 모의계좌에서 그러는 것은 관찰이고 실계좌에서 그러는 것은 도박이다.
+    `.env` 를 실계좌로 바꾸는 것만으로 우회로가 새면 안 되므로 `check_runnable`
+    이 `env == "live"` 면 켜져 있어도 거부한다 (CLAUDE.md 규칙 6).
+    """
+
     # -- 파생 속성 ------------------------------------------------------
     # 기존 호출부(게이트·CLI·화면)가 그룹 단위로 묻던 것들. 티커별 설정에서
     # 계산해 돌려주므로 진실의 원천은 언제나 `tickers` 하나다.
@@ -347,6 +376,7 @@ class Group:
             "tickers": [t.to_dict() for t in self.tickers],
             "created_at": self.created_at.isoformat(),
             "enabled": self.enabled,
+            "allow_unvalidated": self.allow_unvalidated,
         }
 
 
@@ -582,7 +612,20 @@ def build(body: dict[str, Any], *, now: datetime) -> Group:
         tickers=tuple(tickers),
         created_at=now,
         enabled=bool(body.get("enabled", True)),
+        allow_unvalidated=_flag(body, "allow_unvalidated"),
     )
+
+
+def _flag(body: Mapping[str, Any], key: str) -> bool:
+    """`true`/`false` 만 받는다 — 문자열 `"false"` 가 참이 되면 안 된다.
+
+    안전장치를 끄는 스위치라 `bool()` 로 흘려 받지 않는다. 화면이 문자열을
+    보내는 실수가 조용히 "켜짐"이 되는 것이 가장 나쁘다.
+    """
+    value = body.get(key, False)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} 는 true/false 여야 한다: {value!r}")
+    return value
 
 
 def _to_group(raw: dict[str, Any], where: Path) -> Group:
@@ -700,27 +743,37 @@ def check_runnable(
     # 5. 프리셋 검증 — ★ 백테스트 안 된 전략이 자동으로 주문을 내면 안 된다
     #    TF 비교는 **티커별**로 한다. 전략은 자기 TF 가 아닌 봉이 오면 예외이므로
     #    (`Strategy.ensure_tradable`), 여기서 안 막으면 장중에 세션이 죽는다.
+    #
+    # ★ 우회로: `allow_unvalidated` 를 켜면 검증 기록을 묻지 않는다.
+    #    **모의계좌에서만** 켤 수 있다 — `.env` 를 실계좌로 바꾸는 것만으로
+    #    검증 안 된 전략이 진짜 돈을 쓰게 되면 안 된다 (CLAUDE.md 규칙 6).
+    #    TF 검사는 우회로와 무관하게 계속한다: 그건 성적이 아니라 세션이 장중에
+    #    죽느냐의 문제다.
+    if group.allow_unvalidated and group.env == "live":
+        raise ConfigError(
+            "검증 건너뛰기(allow_unvalidated)는 실계좌에서는 쓸 수 없다. "
+            "성적을 확인하지 않은 전략에 실제 주문을 맡기는 설정이다 — "
+            "모의계좌에서만 켤 것"
+        )
+
     checked: list[dict[str, Any]] = []
     requires_talib: list[str] = []
+    unvalidated: list[str] = []
     max_position_pct = getattr(secrets, "max_position_pct", None)
     for ticker in group.tickers:
         for name in ticker.presets:
             preset = load_preset(name, preset_dir)  # 없으면 ConfigError
-            if preset.backtest is None:
+            if group.allow_unvalidated and not is_validated(preset):
+                if name not in unvalidated:
+                    unvalidated.append(name)
+            elif preset.backtest is None:
                 raise ConfigError(
                     f"검증되지 않은 전략이다: {name}. 검증 기록이 있는 프리셋만 "
-                    "자동매매에 넣을 수 있다 — 전략 검증 탭에서 자바 결과를 가져올 것"
+                    "자동매매에 넣을 수 있다 — 전략 검증 탭에서 자바 결과를 가져올 것. "
+                    "확인 없이 돌려 보려면 그룹에 '검증 건너뛰기'를 켤 것(모의계좌 전용)"
                 )
-            # ★ 검증 기록의 **출처**를 본다 (D-019).
-            #
-            # 파이썬 백테스트는 없앴다. 그런데 그 엔진이 남긴 기록은 프리셋 파일에
-            # 그대로 남아 있고, `backtest is None` 만 보면 **없앤 엔진의 성적으로
-            # 게이트를 통과한다.** 믿지 않기로 한 근거로 자동매매를 돌리는 셈이다.
-            #
-            # 새 기록은 `service.import_backtest` 만 만들고 항상 `source: "java"` 다.
-            # 그러니 출처가 없다는 것은 곧 "없앤 엔진에서 나왔다"는 뜻이다.
-            source = str(preset.backtest.get("source", "")).strip()
-            if source != _VALID_BACKTEST_SOURCE:
+            elif not is_validated(preset):
+                source = str(preset.backtest.get("source", "")).strip()
                 raise ConfigError(
                     f"{name}: 검증 기록의 출처가 '{source or '(없음)'}' 이다. "
                     f"'{_VALID_BACKTEST_SOURCE}' 만 인정한다 — 파이썬 백테스트는 "
@@ -739,8 +792,10 @@ def check_runnable(
                     {
                         "name": name,
                         "label": preset.label,
-                        "digest": preset.backtest.get("digest"),
+                        # 우회로로 들어온 프리셋은 기록이 아예 없을 수 있다.
+                        "digest": (preset.backtest or {}).get("digest"),
                         "requires_talib": name in requires_talib,
+                        "validated": name not in unvalidated,
                     }
                 )
 
@@ -784,6 +839,10 @@ def check_runnable(
         "is_live": group.env == "live" and secrets.live_trading_enabled,
         "presets": checked,
         "requires_talib": requires_talib,
+        # ★ 화면·로그가 이걸 띄운다. 검증을 건너뛴 채 도는 세션은 **눈에 보여야
+        #   한다** — 조용히 돌면 "검증된 전략으로 4주 돌렸다"고 착각하게 된다.
+        "allow_unvalidated": group.allow_unvalidated,
+        "unvalidated_presets": unvalidated,
         "symbols": list(group.symbols),
         "tickers": [t.to_dict() for t in group.tickers],
         "exchanges": exchanges,

@@ -850,6 +850,15 @@ def _resolve_paper_strategy(
         window=summary["window"],
         is_live=summary["is_live"],
     )
+    # ★ 검증을 건너뛴 세션은 **로그에 남아야 한다.** 화면 표시만으로는 나중에
+    #   "이 4주가 검증된 전략으로 돈 것인가"를 되짚을 수 없다.
+    if summary["unvalidated_presets"]:
+        log.warning(
+            "running WITHOUT java validation",
+            group=group.name,
+            presets=summary["unvalidated_presets"],
+            note="allow_unvalidated=true (paper only)",
+        )
 
     # 그룹 설정이 CLI 인자를 덮어쓴다 — 그룹이 진실의 원천이다.
     args.symbols = list(group.symbols)

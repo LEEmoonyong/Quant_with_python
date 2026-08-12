@@ -196,6 +196,70 @@ def test_검증되지_않은_프리셋은_거부한다(tmp_path: Path):
         run_check(tmp_path)
 
 
+# ----------------------------------------------------------------------
+# ★ 검증 없이 돌리기 — 모의계좌 전용 우회로
+# ----------------------------------------------------------------------
+def test_우회로를_켜면_검증_없이도_통과한다(tmp_path: Path):
+    make_preset(tmp_path, validated=False)
+    summary = run_check(tmp_path, g=group(allow_unvalidated=True))
+    assert summary["allow_unvalidated"] is True
+    assert summary["unvalidated_presets"] == ["p1"]
+
+
+def test_우회로는_기본으로_꺼져_있다(tmp_path: Path):
+    """★ 켠 적 없는 그룹이 검증을 건너뛰면 안 된다."""
+    make_preset(tmp_path, validated=False)
+    assert group().allow_unvalidated is False
+    with pytest.raises(ConfigError, match="검증되지 않은 전략"):
+        run_check(tmp_path)
+
+
+def test_우회로를_켜도_실계좌에서는_거부한다(tmp_path: Path):
+    """★ 여기서 막지 않으면 모의계좌용 우회로가 실전으로 샌다 (CLAUDE.md 규칙 6).
+
+    `.env` 를 실계좌로 바꾸는 것만으로 검증 안 된 전략이 진짜 돈을 쓰게 된다.
+    """
+    make_preset(tmp_path, validated=False)
+    with pytest.raises(ConfigError, match="실계좌에서는 쓸 수 없다"):
+        run_check(
+            tmp_path,
+            g=group(env="live", allow_unvalidated=True),
+            secrets=secrets(tmp_path, env="live", live=True),
+        )
+
+
+def test_우회로를_켜도_출처가_없는_기록을_통과시킨다(tmp_path: Path):
+    """없앤 파이썬 엔진의 기록도 "검증 없음"과 같은 취급이다 — 켠 사람의 판단이다."""
+    with_source(tmp_path, {"fills": 3})
+    summary = run_check(tmp_path, g=group(allow_unvalidated=True))
+    assert summary["unvalidated_presets"] == ["p1"]
+
+
+def test_우회로를_켜도_TF_불일치는_막는다(tmp_path: Path):
+    """★ TF 는 검증과 무관하다 — 안 맞으면 세션이 장중에 죽는다."""
+    make_preset(tmp_path, validated=False, tf="5m")
+    with pytest.raises(ConfigError, match="타임프레임"):
+        run_check(tmp_path, g=group(allow_unvalidated=True))
+
+
+def test_우회로는_저장되고_다시_읽힌다(tmp_path: Path):
+    g = group(allow_unvalidated=True)
+    assert g.to_dict()["allow_unvalidated"] is True
+    assert build(g.to_dict(), now=NOW).allow_unvalidated is True
+
+
+def test_우회로가_불리언이_아니면_거부한다(tmp_path: Path):
+    with pytest.raises(ConfigError, match="allow_unvalidated"):
+        group(allow_unvalidated="yes")
+
+
+def test_검증된_프리셋은_우회로를_켜도_목록에_없다(tmp_path: Path):
+    make_preset(tmp_path)
+    summary = run_check(tmp_path, g=group(allow_unvalidated=True))
+    assert summary["unvalidated_presets"] == []
+    assert summary["presets"][0]["validated"] is True
+
+
 def test_없는_프리셋은_거부한다(tmp_path: Path):
     with pytest.raises(ConfigError, match="프리셋이 없다"):
         run_check(tmp_path)

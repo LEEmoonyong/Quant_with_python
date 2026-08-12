@@ -1,0 +1,45 @@
+name: ema-vol-5m
+label: EMA 5/20 교차 + 거래량 (배선 점검용)
+rules:
+  entry:
+  - left:
+      kind: indicator
+      name: ema
+      args:
+        period: 5
+    op: cross_above
+    right:
+      kind: indicator
+      name: ema
+      args:
+        period: 20
+  - left:
+      kind: price
+      name: volume
+    op: '>='
+    right:
+      kind: window
+      name: avg_volume
+      args:
+        period: 20
+      mult: 1.1
+  exit:
+  - left:
+      kind: indicator
+      name: ema
+      args:
+        period: 5
+    op: cross_below
+    right:
+      kind: indicator
+      name: ema
+      args:
+        period: 20
+timeframe: 5m
+symbols: []
+cash: '100000'
+stop_pct: '0.015'
+created_at: '2026-08-11T14:15:55.481335+00:00'
+start: ''
+end: ''
+backtest: null

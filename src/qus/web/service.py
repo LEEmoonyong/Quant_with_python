@@ -881,6 +881,7 @@ def list_groups(directory: str | Path, *, preset_dir: str | Path) -> list[dict[s
     각 그룹의 프리셋이 **검증됐는지**를 함께 보여준다. 화면이 "이 그룹은 못 돈다"를
     시작 버튼을 누르기 전에 알려줄 수 있어야 한다.
     """
+    from qus.groups import is_validated
     from qus.groups import list_groups as load_all
     from qus.presets import load as load_preset
 
@@ -892,7 +893,12 @@ def list_groups(directory: str | Path, *, preset_dir: str | Path) -> list[dict[s
             for name in ticker.presets:
                 try:
                     preset = load_preset(name, preset_dir)
-                    if preset.backtest is None:
+                    # ★ 게이트 5와 **같은 판정**을 써야 한다. 예전에는 여기서
+                    #   `backtest is None` 만 봐서, 출처 없는 기록을 가진 그룹이
+                    #   목록에서 "준비됨"으로 보이는데 시작하면 거부됐다.
+                    #   `allow_unvalidated` 도 같이 본다 — 안 그러면 우회로를 켜도
+                    #   목록이 "미검증"이라며 시작 버튼을 잠근다.
+                    if not is_validated(preset) and not g.allow_unvalidated:
                         issues.append(f"{name}: 미검증")
                     elif preset.timeframe != ticker.timeframe:
                         issues.append(f"{ticker.symbol}/{name}: TF 불일치({preset.timeframe})")
